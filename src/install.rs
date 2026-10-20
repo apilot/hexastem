@@ -20,6 +20,7 @@ use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
@@ -229,6 +230,15 @@ impl InstallPlan {
     }
 }
 
+#[cfg(test)]
+impl InstallPlan {
+    /// Тестовая сборка плана (поля приватны для продакшен-кода — план
+    /// строится только из редист-JSON; тестам TUI достаточно заглушек).
+    pub fn from_components(components: Vec<ComponentPlan>) -> Self {
+        Self { components }
+    }
+}
+
 /// Строит план из текстов двух редист-JSON (чистая функция, БЕЗ сети).
 ///
 /// # Errors
@@ -330,6 +340,26 @@ pub fn cuda12_install_dir() -> Result<PathBuf, String> {
     .map(|base| base.join(INSTALL_SUBDIR))
 }
 
+/// Канонические имена компонентов полного плана CUDA EP (порядок preload):
+/// `["cuda_cudart", "cublas", "curand", "cudnn"]` — первый ключ-кандидат
+/// каждого [`ComponentKind`] (совпадает с `ComponentPlan::name`).
+pub fn full_plan_names() -> [&'static str; 4] {
+    let mut names = [""; 4];
+    for (slot, kind) in names.iter_mut().zip(ComponentKind::ALL) {
+        *slot = kind.json_keys()[0];
+    }
+    names
+}
+
+/// Проверяет, что в манифесте присутствуют ВСЕ компоненты полного плана
+/// ([`full_plan_names`]). Используется TUI, чтобы не предлагать установку,
+/// когда она уже выполнена.
+pub fn manifest_complete(manifest: &Manifest) -> bool {
+    let wanted = full_plan_names();
+    let have: Vec<&str> = manifest.components.iter().map(|c| c.name.as_str()).collect();
+    wanted.iter().all(|name| have.contains(name))
+}
+
 /// Чистое ядро [`cuda12_install_dir`]: XDG → `~/.local/share` → Err.
 fn resolve_data_home(xdg: Option<&str>, home: Option<&str>) -> Result<PathBuf, String> {
     if let Some(xdg) = xdg.filter(|v| !v.trim().is_empty()) {
@@ -345,17 +375,25 @@ fn resolve_data_home(xdg: Option<&str>, home: Option<&str>) -> Result<PathBuf, S
 /// `on_progress(done, total)` после каждого чанка. `total` — Content-Length,
 /// `0` если сервер его не отдал. Возвращает фактически скачанные байты.
 ///
+/// `cancelled` — флаг отмены (TUI): проверяется перед запросом и после
+/// каждого чанка; при отмене — [`AppError::Install`] «скачивание отменено»,
+/// недокачанный файл удаляет вызывающий код.
+///
 /// Таймауты: соединение 30 с, чтение тела 120 с на операцию (глобальный
 /// таймаут нельзя — тарболлы по ~1 ГБ на медленных каналах).
 ///
 /// # Errors
-/// [`AppError::Install`]: HTTP-ошибки (в т.ч. 4xx/5xx — дефолт ureq),
+/// [`AppError::Install`]: отмена, HTTP-ошибки (в т.ч. 4xx/5xx — дефолт ureq),
 /// сетевые/таймаут-сбои, ошибка записи файла.
 pub fn download_with_progress(
     url: &str,
     dest: &Path,
     mut on_progress: impl FnMut(u64, u64),
+    cancelled: &AtomicBool,
 ) -> Result<u64, AppError> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(AppError::Install(format!("скачивание {url}: отменено до запроса")));
+    }
     let agent = http_agent();
     let response = agent
         .get(url)
@@ -374,6 +412,9 @@ pub fn download_with_progress(
     let mut chunk = [0u8; 64 * 1024];
     let mut done: u64 = 0;
     loop {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(AppError::Install(format!("скачивание {url}: отменено")));
+        }
         let n = reader
             .read(&mut chunk)
             .map_err(|e| AppError::Install(format!("скачивание {url}: чтение тела: {e}")))?;
@@ -404,6 +445,17 @@ pub fn fetch_text(url: &str) -> Result<String, AppError> {
         .into_body()
         .read_to_string()
         .map_err(|e| AppError::Install(format!("чтение {url}: {e}")))
+}
+
+/// Собирает полный план установки CUDA 12: оба редист-JSON по сети →
+/// [`build_cuda12_plan`]. Точка вызова TUI («i» на табе «Устройства»).
+///
+/// # Errors
+/// [`AppError::Install`]: сеть/таймаут или формат редист-JSON.
+pub fn fetch_cuda12_plan() -> Result<InstallPlan, AppError> {
+    let cuda_json = fetch_text(CUDA_REDIST_JSON_URL)?;
+    let cudnn_json = fetch_text(CUDNN_REDIST_JSON_URL)?;
+    build_cuda12_plan(&cuda_json, &cudnn_json)
 }
 
 /// HTTP-агент: rustls (без openssl), таймауты, честный User-Agent.
@@ -486,6 +538,10 @@ fn keep_so_entry(path: &Path) -> Option<String> {
 /// распаковать `lib/*.so*` → в конце записать манифест. Прогресс —
 /// `on_progress(component_idx, done, total)` суммарно по компонентам.
 ///
+/// `cancelled` — флаг отмены: передаётся в скачивание; при отмене/ошибке
+/// недокачанные временные файлы удаляются, манифест НЕ пишется (установка
+/// остаётся «всё или ничего», повторный вызов — идемпотентен).
+///
 /// # Errors
 /// [`AppError::Install`]/[`AppError::Io`]: любое скачивание/распаковка/запись.
 /// Промежуточные временные файлы удаляются по ходу; манифест появляется
@@ -494,6 +550,22 @@ pub fn install(
     plan: &InstallPlan,
     install_dir: &Path,
     mut on_progress: impl FnMut(usize, u64, u64),
+    cancelled: &AtomicBool,
+) -> Result<Manifest, AppError> {
+    let result = install_inner(plan, install_dir, &mut on_progress, cancelled);
+    if result.is_err() {
+        // Частично скачанные тарболлы больше не нужны; манифест не писался.
+        let _ = fs::remove_dir_all(install_dir.join("tmp"));
+    }
+    result
+}
+
+/// Тело [`install`] без политики очистки.
+fn install_inner(
+    plan: &InstallPlan,
+    install_dir: &Path,
+    on_progress: &mut impl FnMut(usize, u64, u64),
+    cancelled: &AtomicBool,
 ) -> Result<Manifest, AppError> {
     let lib_dir = install_dir.join("lib");
     let tmp_dir = install_dir.join("tmp");
@@ -515,7 +587,7 @@ pub fn install(
             let effective = if total == 0 { fallback_total } else { total };
             on_progress(idx, done, effective);
         };
-        let downloaded = download_with_progress(&comp.url, &dest, &mut wrap)?;
+        let downloaded = download_with_progress(&comp.url, &dest, &mut wrap, cancelled)?;
         // Размер из JSON мог быть неточным — для манифеста верим факту скачивания.
         let size = if downloaded > 0 {
             downloaded
@@ -906,6 +978,111 @@ mod tests {
         let err = Manifest::read(&root).unwrap_err();
         assert!(matches!(err, AppError::Install(_)));
         assert!(err.to_string().contains("манифест"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn full_plan_names_matches_component_order() {
+        assert_eq!(
+            full_plan_names(),
+            ["cuda_cudart", "cublas", "curand", "cudnn"]
+        );
+    }
+
+    #[test]
+    fn manifest_complete_requires_all_full_plan_components() {
+        let make = |names: &[&str]| Manifest {
+            install: ManifestMeta {
+                installed_unix: 0,
+                total_bytes: 0,
+                installer_version: "t".to_string(),
+            },
+            components: names
+                .iter()
+                .map(|n| ManifestComponent {
+                    name: (*n).to_string(),
+                    version: "1".to_string(),
+                    url: String::new(),
+                    sha256: None,
+                    size: 0,
+                    files: vec![],
+                })
+                .collect(),
+        };
+        assert!(manifest_complete(&make(&[
+            "cuda_cudart",
+            "cublas",
+            "curand",
+            "cudnn"
+        ])));
+        assert!(manifest_complete(&make(&[
+            "cublas",
+            "cuda_cudart",
+            "cudnn",
+            "curand",
+            "extra"
+        ])));
+        // Нет хотя бы одного — не полная.
+        assert!(!manifest_complete(&make(&["cuda_cudart", "cublas"])));
+        assert!(!manifest_complete(&make(&[])));
+    }
+
+    #[test]
+    fn download_cancelled_before_request_aborts_without_network() {
+        let cancelled = AtomicBool::new(true);
+        let err = download_with_progress(
+            "http://127.0.0.1:9/nope.tar.xz",
+            Path::new("/tmp/hexastem_never.tar.xz"),
+            |_, _| {},
+            &cancelled,
+        )
+        .unwrap_err();
+        assert!(matches!(err, AppError::Install(_)), "реально: {err}");
+        assert!(err.to_string().contains("отменено"));
+    }
+
+    #[test]
+    fn install_failure_cleans_temp_and_writes_no_manifest() {
+        let root = std::env::temp_dir().join(format!("hexastem_install_fail_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // Недостижимый порт: connect refused — быстро и без сети.
+        let plan = InstallPlan {
+            components: vec![ComponentPlan {
+                name: "cuda_cudart".to_string(),
+                version: "0".to_string(),
+                url: "http://127.0.0.1:9/cuda_cudart.tar.xz".to_string(),
+                size: 10,
+                sha256: None,
+            }],
+        };
+        let cancelled = AtomicBool::new(false);
+        let err = install(&plan, &root, |_, _, _| {}, &cancelled).unwrap_err();
+        assert!(matches!(err, AppError::Install(_)), "реально: {err}");
+        // Частично скачанное удалено, манифест не появлялся.
+        assert!(!root.join("tmp").exists(), "tmp должен быть убран");
+        assert!(!root.join(MANIFEST_FILE).exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_cancelled_midway_writes_no_manifest() {
+        let root =
+            std::env::temp_dir().join(format!("hexastem_install_cancel_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let plan = InstallPlan {
+            components: vec![ComponentPlan {
+                name: "cuda_cudart".to_string(),
+                version: "0".to_string(),
+                url: "http://127.0.0.1:9/cuda_cudart.tar.xz".to_string(),
+                size: 10,
+                sha256: None,
+            }],
+        };
+        // Флаг ставится ДО вызова — install() обязан выйти Err с «отменено».
+        let cancelled = AtomicBool::new(true);
+        let err = install(&plan, &root, |_, _, _| {}, &cancelled).unwrap_err();
+        assert!(err.to_string().contains("отменено"), "реально: {err}");
+        assert!(!root.join(MANIFEST_FILE).exists());
         let _ = fs::remove_dir_all(&root);
     }
 

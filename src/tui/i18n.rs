@@ -121,9 +121,6 @@ pub struct StrTable {
     pub devices_gpu_none: &'static str,
     pub devices_vram: fn(f64) -> String,
     pub devices_vram_unknown: &'static str,
-    pub devices_cuda: &'static str,
-    pub devices_cuda_available: &'static str,
-    pub devices_cuda_missing: &'static str,
     pub devices_cuda_note: &'static str,
     pub devices_model: &'static str,
     pub devices_model_missing: &'static str,
@@ -137,6 +134,33 @@ pub struct StrTable {
     pub reco_cuda_fp32_why: &'static str,
     pub reco_cuda_fp16_why: &'static str,
     pub reco_cpu_fp32_why: &'static str,
+    pub reco_after_install: &'static str,
+
+    // --- установка CUDA-библиотек (клавиша i, таб «Устройства») ---
+    pub devices_cuda_driver: &'static str,
+    pub devices_driver_present: &'static str,
+    pub devices_driver_missing: &'static str,
+    pub devices_cuda_libs: &'static str,
+    pub devices_libs_installed: fn(&str) -> String,
+    pub devices_libs_system: &'static str,
+    pub devices_libs_absent: &'static str,
+    pub devices_libs_none: &'static str,
+    pub devices_install_hint: &'static str,
+    pub install_planning: &'static str,
+    pub install_already: &'static str,
+    pub install_done_notice: &'static str,
+    pub install_cancelled: &'static str,
+    pub install_failed: fn(&str) -> String,
+    pub install_popup_title: &'static str,
+    pub install_components: &'static str,
+    pub install_total: fn(&str) -> String,
+    pub install_dest: fn(&str) -> String,
+    pub install_disclaimer: fn(&str) -> String,
+    pub install_network: &'static str,
+    pub install_confirm_hints: &'static str,
+    pub install_progressing: &'static str,
+    pub install_overall: &'static str,
+    pub fmt_size: fn(u64) -> String,
 
     // --- таб Dedup ---
     pub dedup_title: &'static str,
@@ -310,9 +334,6 @@ static RU: StrTable = StrTable {
     devices_gpu_none: "GPU NVIDIA не обнаружена",
     devices_vram: |gb| format!("VRAM: {gb:.1} ГБ"),
     devices_vram_unknown: "VRAM: неизвестно",
-    devices_cuda: "CUDA",
-    devices_cuda_available: "доступна (предварительно)",
-    devices_cuda_missing: "не обнаружена",
     devices_cuda_note: "финальный вердикт — при старте движка (см. журнал)",
     devices_model: "Модель",
     devices_model_missing: "файл не найден",
@@ -326,6 +347,47 @@ static RU: StrTable = StrTable {
     reco_cuda_fp32_why: "VRAM ≥ 8 ГБ — fp32 помещается в видеопамять",
     reco_cuda_fp16_why: "VRAM 4–8 ГБ — fp16 вместо fp32",
     reco_cpu_fp32_why: "нет CUDA или мало VRAM — считаем на CPU",
+    reco_after_install: "после установки библиотек",
+
+    devices_cuda_driver: "Драйвер CUDA",
+    devices_driver_present: "есть",
+    devices_driver_missing: "нет",
+    devices_cuda_libs: "CUDA-библиотеки",
+    devices_libs_installed: |list| format!("установлены ({list})"),
+    devices_libs_system: "есть (системные)",
+    devices_libs_absent: "отсутствуют — i установит (~1.9 ГиБ)",
+    devices_libs_none: "нет",
+    devices_install_hint: "i — установить CUDA-библиотеки",
+    install_planning: "сборка плана установки (сеть)…",
+    install_already: "CUDA-библиотеки уже установлены",
+    install_done_notice: "готово — CUDA будет использована при следующем прогоне",
+    install_cancelled: "установка отменена",
+    install_failed: |err| format!("ошибка установки: {err}"),
+    install_popup_title: " Установка CUDA-библиотек ",
+    install_components: "Компоненты:",
+    install_total: |size| format!("Всего: ~{size}"),
+    install_dest: |dir| format!("Куда: {dir} (lib/ + manifest.toml)"),
+    install_disclaimer: |size| {
+        format!(
+            "hexastem скачает {size} с серверов NVIDIA, распакует и будет \
+             загружать эти библиотеки при прогонах; настройки — манифест установки"
+        )
+    },
+    install_network: "требуется сеть",
+    install_confirm_hints: "Enter — установить · Esc — отмена",
+    install_progressing: "Установка:",
+    install_overall: "всего",
+    fmt_size: |bytes| {
+        let gib = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        let mib = bytes as f64 / (1024.0 * 1024.0);
+        if gib >= 1.0 {
+            format!("{gib:.1} ГиБ")
+        } else if mib >= 10.0 {
+            format!("{mib:.0} МиБ")
+        } else {
+            format!("{mib:.1} МиБ")
+        }
+    },
 
     dedup_title: " Дубли ",
     dedup_empty: "дублей не найдено",
@@ -497,9 +559,6 @@ static EN: StrTable = StrTable {
     devices_gpu_none: "NVIDIA GPU not detected",
     devices_vram: |gb| format!("VRAM: {gb:.1} GB"),
     devices_vram_unknown: "VRAM: unknown",
-    devices_cuda: "CUDA",
-    devices_cuda_available: "available (preliminary)",
-    devices_cuda_missing: "not detected",
     devices_cuda_note: "final verdict — at engine start (see log)",
     devices_model: "Model",
     devices_model_missing: "file not found",
@@ -513,6 +572,47 @@ static EN: StrTable = StrTable {
     reco_cuda_fp32_why: "VRAM ≥ 8 GB — fp32 fits in video memory",
     reco_cuda_fp16_why: "VRAM 4–8 GB — fp16 instead of fp32",
     reco_cpu_fp32_why: "no CUDA or low VRAM — CPU does the work",
+    reco_after_install: "after installing libraries",
+
+    devices_cuda_driver: "CUDA driver",
+    devices_driver_present: "present",
+    devices_driver_missing: "missing",
+    devices_cuda_libs: "CUDA libraries",
+    devices_libs_installed: |list| format!("installed ({list})"),
+    devices_libs_system: "present (system)",
+    devices_libs_absent: "missing — press i to install (~1.9 GiB)",
+    devices_libs_none: "none",
+    devices_install_hint: "i — install CUDA libraries",
+    install_planning: "building install plan (network)…",
+    install_already: "CUDA libraries are already installed",
+    install_done_notice: "done — CUDA will be used on the next run",
+    install_cancelled: "installation cancelled",
+    install_failed: |err| format!("installation failed: {err}"),
+    install_popup_title: " Install CUDA libraries ",
+    install_components: "Components:",
+    install_total: |size| format!("Total: ~{size}"),
+    install_dest: |dir| format!("Destination: {dir} (lib/ + manifest.toml)"),
+    install_disclaimer: |size| {
+        format!(
+            "hexastem will download {size} from NVIDIA servers, unpack it and \
+             load these libraries on every run; configuration is the install manifest"
+        )
+    },
+    install_network: "network connection required",
+    install_confirm_hints: "Enter — install · Esc — cancel",
+    install_progressing: "Installing:",
+    install_overall: "overall",
+    fmt_size: |bytes| {
+        let gib = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        let mib = bytes as f64 / (1024.0 * 1024.0);
+        if gib >= 1.0 {
+            format!("{gib:.1} GiB")
+        } else if mib >= 10.0 {
+            format!("{mib:.0} MiB")
+        } else {
+            format!("{mib:.1} MiB")
+        }
+    },
 
     dedup_title: " Dedup ",
     dedup_empty: "no duplicates found",

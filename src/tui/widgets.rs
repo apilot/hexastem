@@ -17,13 +17,14 @@ use ratatui::style::{Modifier, Style};
 use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::canvas::{Canvas, Painter, Shape};
-use ratatui::widgets::{Block, BorderType, Cell, Paragraph, Row, Table, TableState, Widget};
+use ratatui::widgets::{Block, BorderType, Cell, Paragraph, Row, Table, TableState, Widget, Wrap};
 use ratatui::Frame;
 
 use crate::dedup::{KeeperReason, PairReport};
 use crate::envelope::StereoEnvelope;
+use crate::install::InstallPlan;
 use crate::pipeline::EXPECTED_STEM_COUNT;
-use crate::tui::devices::{recommend, DeviceSnapshot, Recommendation};
+use crate::tui::devices::{recommend, CudaInstall, DeviceSnapshot, InstalledLib, Recommendation};
 use crate::tui::i18n::StrTable;
 use crate::tui::log::{LogBuffer, LogEntry};
 use crate::tui::theme::{self, Theme};
@@ -342,6 +343,33 @@ impl Tab {
     }
 }
 
+/// Фаза установщика для рендера (ослабленный взгляд на `App::InstallPhase`):
+/// попап рисует mod.rs отдельно, здесь важны планирование/загрузка.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum InstallPhaseUi {
+    /// Установщик неактивен.
+    #[default]
+    Idle,
+    /// Собирается план (сеть) — строка в панели.
+    Planning,
+    /// Открыт попап (панель продолжает показывать карточку).
+    Confirm,
+    /// Скачивание/распаковка идёт — строка прогресса в панели.
+    Running,
+}
+
+/// Взгляд панели устройств на установщик (заполняет mod.rs из `App`).
+#[derive(Debug, Clone, Default)]
+pub struct InstallPanelView {
+    pub phase: InstallPhaseUi,
+    /// `(компонент, pct компонента, pct общий)`; `None` — прогресса нет.
+    pub progress: Option<(String, f64, f64)>,
+    /// Одноразовое уведомление («уже установлены», «готово», «отменено»).
+    pub notice: Option<String>,
+    /// Ошибка последней попытки.
+    pub error: Option<String>,
+}
+
 /// Взгляд на весь кадр (собирает seq 03+ из состояния `App`).
 #[derive(Debug, Clone, Default)]
 pub struct ScreenView {
@@ -373,6 +401,8 @@ pub struct ScreenView {
     pub devices: Option<DeviceSnapshot>,
     /// Идёт сканирование устройств (индикатор на пустой панели).
     pub devices_scanning: bool,
+    /// Установщик CUDA: фаза/прогресс/уведомления (строки в панели Devices).
+    pub install: InstallPanelView,
 }
 
 /// Прямоугольники зон кадра (рендер и мышь используют одни значения).
@@ -1126,6 +1156,7 @@ fn render_devices(
     area: Rect,
     devices: Option<&DeviceSnapshot>,
     scanning: bool,
+    install: &InstallPanelView,
     t: &Theme,
     tr: &StrTable,
 ) {
@@ -1149,9 +1180,87 @@ fn render_devices(
         // Повторный скан поверх уже показанных данных — строкой в конце.
         lines.push(Line::from(Span::styled(tr.devices_scanning, dim(t))));
     }
+    lines.extend(install_lines(install, t, tr));
     lines.push(Line::from(String::new()));
-    lines.push(Line::from(Span::styled(tr.devices_rescan_hint, hint(t))));
+    // Подсказки клавиш: рескан всегда, установка — когда есть что ставить.
+    let mut hints = vec![Span::styled(tr.devices_rescan_hint, hint(t))];
+    if install_offer_available(snapshot) {
+        hints.push(Span::styled(format!(" · {}", tr.devices_install_hint), hint(t)));
+    }
+    lines.push(Line::from(hints));
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Панель предлагает установку (`i` в подсказке): GPU есть И полный набор
+/// hexastem-библиотек ещё не установлен. Без GPU клавиша недоступна.
+fn install_offer_available(snapshot: &DeviceSnapshot) -> bool {
+    snapshot.gpu.is_some() && !snapshot.cuda_installed_full()
+}
+
+/// Строки установщика в панели: планирование / прогресс / уведомление / ошибка.
+fn install_lines(
+    install: &InstallPanelView,
+    t: &Theme,
+    tr: &StrTable,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    match install.phase {
+        InstallPhaseUi::Planning => {
+            lines.push(Line::from(Span::styled(tr.install_planning, dim(t))));
+        }
+        InstallPhaseUi::Running => {
+            if let Some((component, pct, overall)) = install.progress.as_ref() {
+                let bar = progress_bar(*pct, PROGRESS_BAR_WIDTH);
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{} ", tr.install_progressing), header(t)),
+                    Span::styled(
+                        format!("{component} {bar} {pct:.0}%"),
+                        filled(t),
+                    ),
+                    Span::styled(
+                        format!(" · {} {overall:.0}%", tr.install_overall),
+                        dim(t),
+                    ),
+                ]));
+            }
+        }
+        InstallPhaseUi::Idle | InstallPhaseUi::Confirm => {}
+    }
+    if let Some(notice) = install.notice.as_deref() {
+        lines.push(Line::from(Span::styled(notice.to_string(), Style::new().fg(t.ok))));
+    }
+    if let Some(error) = install.error.as_deref() {
+        lines.push(Line::from(Span::styled(error.to_string(), Style::new().fg(t.warn))));
+    }
+    lines
+}
+
+/// Имя компонента для показа: `cuda_cudart` → `cudart` (префикс `cuda_` —
+/// технический ключ редист-JSON).
+pub fn display_component_name(name: &str) -> &str {
+    name.strip_prefix("cuda_").unwrap_or(name)
+}
+
+/// Версия до двух сегментов: `12.9.79` → `12.9`, `9.10.2.21` → `9.10`
+/// (полные длинные версии в панели не нужны).
+fn short_version(version: &str) -> String {
+    version.split('.').take(2).collect::<Vec<_>>().join(".")
+}
+
+/// Список установленных компонентов для панели: `cudart 12.9, cublas 12.9`.
+fn installed_libs_list(libs: &[InstalledLib], tr: &StrTable) -> String {
+    let list = libs
+        .iter()
+        .map(|lib| {
+            format!(
+                "{} {}",
+                display_component_name(&lib.name),
+                short_version(&lib.version)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    (tr.devices_libs_installed)(&list)
 }
 
 /// Строки карточки устройств (без рамки и подсказки клавиши). Компактно:
@@ -1173,16 +1282,30 @@ fn device_lines(snapshot: &DeviceSnapshot, t: &Theme, tr: &StrTable) -> Vec<Line
         }
         None => (tr.devices_gpu_none.to_string(), dim(t)),
     };
-    let (cuda_value, cuda_style) = if snapshot.cuda_preliminary {
-        (tr.devices_cuda_available, Style::new().fg(t.ok))
+    // Честное состояние CUDA: драйвер и библиотеки — независимые факты.
+    let (driver_value, driver_style) = if snapshot.cuda_driver {
+        (tr.devices_driver_present, Style::new().fg(t.ok))
     } else {
-        (tr.devices_cuda_missing, dim(t))
+        (tr.devices_driver_missing, dim(t))
+    };
+    let (libs_value, libs_style) = match &snapshot.cuda_install {
+        CudaInstall::Installed(libs) => {
+            (installed_libs_list(libs, tr), Style::new().fg(t.ok))
+        }
+        CudaInstall::Absent if snapshot.cuda_libs_system => {
+            (tr.devices_libs_system.to_string(), filled(t))
+        }
+        CudaInstall::Absent if snapshot.gpu.is_some() => {
+            (tr.devices_libs_absent.to_string(), Style::new().fg(t.warn))
+        }
+        CudaInstall::Absent => (tr.devices_libs_none.to_string(), dim(t)),
     };
 
     let mut lines = vec![
         label_value(tr.devices_cpu, &cpu_value, filled(t), t),
         label_value(tr.devices_gpu, &gpu_value, gpu_style, t),
-        label_value(tr.devices_cuda, cuda_value, cuda_style, t),
+        label_value(tr.devices_cuda_driver, driver_value, driver_style, t),
+        label_value(tr.devices_cuda_libs, &libs_value, libs_style, t),
         Line::from(Span::styled(tr.devices_cuda_note, dim(t))),
     ];
     if snapshot.model.present {
@@ -1207,7 +1330,11 @@ fn device_lines(snapshot: &DeviceSnapshot, t: &Theme, tr: &StrTable) -> Vec<Line
     lines
 }
 
-/// Строка рекомендации (значение + честная пометка fp16) и строка-объяснение.
+/// Строка рекомендации (значение + честные пометки) и строка-объяснение.
+///
+/// Матрица не меняется: если драйвер есть, а библиотек — нет (ни манифеста,
+/// ни системных), рекомендация остаётся CUDA — с подписью «после установки
+/// библиотек» (реальный вердикт даст движок при старте).
 fn reco_lines(snapshot: &DeviceSnapshot, t: &Theme, tr: &StrTable) -> Vec<Line<'static>> {
     let (value, why, note) = match recommend(snapshot) {
         Recommendation::CudaFp32 => (tr.reco_cuda_fp32, tr.reco_cuda_fp32_why, None),
@@ -1222,6 +1349,12 @@ fn reco_lines(snapshot: &DeviceSnapshot, t: &Theme, tr: &StrTable) -> Vec<Line<'
     ];
     if let Some(note) = note {
         spans.push(Span::styled(format!(" — {note}"), Style::new().fg(t.warn)));
+    }
+    if snapshot.cuda_driver && !snapshot.cuda_libs_available() {
+        spans.push(Span::styled(
+            format!(" — {}", tr.reco_after_install),
+            Style::new().fg(t.warn),
+        ));
     }
     vec![Line::from(spans), Line::from(Span::styled(why, dim(t)))]
 }
@@ -1435,6 +1568,51 @@ pub fn render_confirm(frame: &mut Frame, area: Rect, t: &Theme, tr: &StrTable) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+/// Попап-предупреждение установки CUDA-библиотек (клавиша `i`, таб
+/// «Устройства»): состав и объёмы — из плана (не хардкод), честный
+/// дисклеймер про сеть/NVIDIA/манифест. Enter=установить, Esc=отмена —
+/// клавиши разбирает `App` (модальная фаза установщика).
+pub fn render_install_confirm(
+    frame: &mut Frame,
+    area: Rect,
+    plan: &InstallPlan,
+    t: &Theme,
+    tr: &StrTable,
+) {
+    let popup = centered(area, 74, 60);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(filled(t))
+        .title(tr.install_popup_title);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.is_empty() {
+        return;
+    }
+    let total = (tr.fmt_size)(plan.total_bytes());
+    let mut lines = vec![Line::from(Span::styled(tr.install_components, header(t)))];
+    for comp in plan.components() {
+        lines.push(Line::from(vec![
+            Span::raw(display_component_name(&comp.name).to_string()),
+            Span::styled(format!(" — {}", (tr.fmt_size)(comp.size)), dim(t)),
+        ]));
+    }
+    lines.push(Line::from(Span::styled((tr.install_total)(&total), filled(t))));
+    if let Ok(dir) = crate::install::cuda12_install_dir() {
+        lines.push(Line::from(Span::styled(
+            (tr.install_dest)(&dir.to_string_lossy()),
+            dim(t),
+        )));
+    }
+    lines.push(Line::from(String::new()));
+    lines.push(Line::from((tr.install_disclaimer)(&total)));
+    lines.push(Line::from(Span::styled(tr.install_network, Style::new().fg(t.warn))));
+    lines.push(Line::from(String::new()));
+    lines.push(Line::from(Span::styled(tr.install_confirm_hints, hint(t))));
+    // Длинные строки (дисклеймер, путь назначения) переносятся — попап узкий.
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
 /// Центрированный прямоугольник в процентах от площади (паттерн popup.rs).
 fn centered(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
     let side_y = (100 - percent_y) / 2;
@@ -1483,6 +1661,7 @@ pub fn render_screen(frame: &mut Frame, area: Rect, view: &ScreenView, t: &Theme
                 zones.content,
                 view.devices.as_ref(),
                 view.devices_scanning,
+                &view.install,
                 t,
                 tr,
             );
@@ -1651,7 +1830,7 @@ pub fn file_row_at(y: u16, table_area: Rect) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::devices::{CpuInfo, DeviceGpu, ModelInfo};
+    use crate::tui::devices::{CpuInfo, CudaInstall, DeviceGpu, InstalledLib, ModelInfo};
     use crate::tui::i18n::{self, Lang};
     use ratatui::Terminal;
     use ratatui::style::Color;
@@ -2774,7 +2953,9 @@ mod tests {
         DeviceSnapshot {
             cpu: CpuInfo { model: Some("Intel Test CPU".into()), cores: 12 },
             gpu: Some(DeviceGpu { name: "RTX 4090".into(), vram_mib: Some(24564) }),
-            cuda_preliminary: true,
+            cuda_driver: true,
+            cuda_libs_system: true,
+            cuda_install: CudaInstall::Absent,
             model: ModelInfo {
                 path: PathBuf::from("/models/bs_roformer.onnx"),
                 present: true,
@@ -2794,12 +2975,108 @@ mod tests {
         assert!(text.contains("ядер: 12"));
         assert!(text.contains("GPU: RTX 4090"));
         assert!(text.contains("VRAM: 24.0 ГБ"));
-        assert!(text.contains("CUDA: доступна (предварительно)"));
+        // Честное состояние: драйвер и библиотеки — отдельные строки.
+        assert!(text.contains("Драйвер CUDA: есть"));
+        assert!(text.contains("CUDA-библиотеки: есть (системные)"));
+        assert!(!text.contains("предварительно"), "старой формулировки быть не должно");
         assert!(text.contains("финальный вердикт — при старте движка"));
         assert!(text.contains("Модель: bs_roformer.onnx"));
         assert!(text.contains("1.2 ГБ"));
         assert!(text.contains("Рекомендация: CUDA + fp32 (текущая модель)"));
         assert!(text.contains("r — пересканировать устройства"), "подсказка клавиши");
+        // GPU есть, полного манифеста нет — панель предлагает установку.
+        assert!(text.contains("i — установить CUDA-библиотеки"));
+    }
+
+    #[test]
+    fn devices_tab_manifest_installed_shows_components_and_no_offer() {
+        let mut snap = device_snapshot_fixture();
+        snap.cuda_libs_system = false;
+        snap.cuda_install = CudaInstall::Installed(vec![
+            InstalledLib { name: "cuda_cudart".into(), version: "12.9.79".into() },
+            InstalledLib { name: "cublas".into(), version: "12.9.1.4".into() },
+            InstalledLib { name: "curand".into(), version: "10.3.10.19".into() },
+            InstalledLib { name: "cudnn".into(), version: "9.10.2.21".into() },
+        ]);
+        let view = tab_view(Tab::Devices, |v| v.devices = Some(snap));
+        let terminal = render_frame(110, 30, |f, area| render_screen(f, area, &view, t(), tr()));
+        let text = buffer_text(&terminal);
+
+        // Зелёная строка из манифеста: имена без технического префикса cuda_,
+        // версии до двух сегментов.
+        assert!(text.contains("CUDA-библиотеки: установлены (cudart 12.9, cublas 12.9, curand 10.3, cudnn 9.10)"));
+        // Полный набор — предложение установки не рисуется.
+        assert!(!text.contains("i — установить"));
+        assert!(text.contains("r — пересканировать устройства"));
+    }
+
+    #[test]
+    fn devices_tab_absent_libs_offer_install_and_tag_recommendation() {
+        let mut snap = device_snapshot_fixture();
+        snap.cuda_libs_system = false; // GPU есть, библиотек нет вовсе
+        let view = tab_view(Tab::Devices, |v| v.devices = Some(snap));
+        let terminal = render_frame(110, 30, |f, area| render_screen(f, area, &view, t(), tr()));
+        let text = buffer_text(&terminal);
+
+        assert!(text.contains("CUDA-библиотеки: отсутствуют — i установит (~1.9 ГиБ)"));
+        assert!(text.contains("i — установить CUDA-библиотеки"));
+        // Матрица НЕ меняется — только подпись.
+        assert!(text.contains("Рекомендация: CUDA + fp32 (текущая модель) — после установки библиотек"));
+    }
+
+    #[test]
+    fn install_panel_lines_render_progress_notice_error() {
+        let mut view = tab_view(Tab::Devices, |v| v.devices = Some(device_snapshot_fixture()));
+        view.install = InstallPanelView {
+            phase: InstallPhaseUi::Running,
+            progress: Some(("cublas".to_string(), 50.0, 25.0)),
+            notice: Some("готово — CUDA будет использована при следующем прогоне".to_string()),
+            error: Some("сеть недоступна".to_string()),
+        };
+        // Высота 40: панель Devices должна вместить все строки установщика.
+        let terminal = render_frame(110, 40, |f, area| render_screen(f, area, &view, t(), tr()));
+        let text = buffer_text(&terminal);
+
+        // 50% из 12 сегментов — 6 заполненных.
+        assert!(text.contains("Установка: cublas ██████░░░░░░ 50% · всего 25%"), "прогресс-строка: {text}");
+        assert!(text.contains("готово — CUDA будет использована при следующем прогоне"));
+        assert!(text.contains("сеть недоступна"), "ошибка видна текстом");
+    }
+
+    #[test]
+    fn install_confirm_popup_renders_plan_components_and_disclaimer() {
+        let plan = InstallPlan::from_components(vec![
+            crate::install::ComponentPlan {
+                name: "cuda_cudart".into(),
+                version: "12.9.79".into(),
+                url: String::new(),
+                size: 1_400_000, // 1.4 МиБ
+                sha256: None,
+            },
+            crate::install::ComponentPlan {
+                name: "cublas".into(),
+                version: "12.9.1.4".into(),
+                url: String::new(),
+                size: 933_000_000, // ~890 МиБ
+                sha256: None,
+            },
+        ]);
+        let terminal =
+            render_frame(100, 30, |f, area| render_install_confirm(f, area, &plan, t(), tr()));
+        let text = buffer_text(&terminal);
+
+        assert!(text.contains(" Установка CUDA-библиотек "), "заголовок попапа");
+        assert!(text.contains("Компоненты:"));
+        assert!(text.contains("cudart — 1.3 МиБ"), "размер из плана");
+        assert!(text.contains("cublas — 890 МиБ"), "размер из плана");
+        assert!(text.contains("Всего: ~891 МиБ"), "сумма из плана: {text}");
+        assert!(text.contains("Куда: "), "каталог установки");
+        assert!(text.contains("manifest.toml"), "файл манифеста в назначении");
+        // Длинный дисклеймер переносится — проверяем начало и конец фразы.
+        assert!(text.contains("hexastem скачает 891 МиБ"), "начало дисклеймера");
+        assert!(text.contains("манифест установки"), "конец дисклеймера");
+        assert!(text.contains("требуется сеть"));
+        assert!(text.contains("Enter — установить · Esc — отмена"));
     }
 
     #[test]
@@ -2823,7 +3100,8 @@ mod tests {
         let view = tab_view(Tab::Devices, |v| {
             v.devices = Some(DeviceSnapshot {
                 gpu: None,
-                cuda_preliminary: false,
+                cuda_driver: false,
+                cuda_libs_system: false,
                 model: ModelInfo {
                     path: PathBuf::from("/models/bs_roformer.onnx"),
                     present: false,
@@ -2836,7 +3114,9 @@ mod tests {
         let text = buffer_text(&terminal);
 
         assert!(text.contains("GPU NVIDIA не обнаружена"));
-        assert!(text.contains("CUDA: не обнаружена"));
+        assert!(text.contains("Драйвер CUDA: нет"));
+        assert!(text.contains("CUDA-библиотеки: нет"), "без GPU — «нет», не предложение");
+        assert!(!text.contains("i — установить"), "без GPU клавиша недоступна");
         assert!(text.contains("Модель: файл не найден"));
         assert!(text.contains("Рекомендация: CPU + текущая модель fp32"));
     }
@@ -2875,9 +3155,11 @@ mod tests {
         assert!(text.contains(" Devices "));
         assert!(text.contains("cores: 12"));
         assert!(text.contains("VRAM: 24.0 GB"));
-        assert!(text.contains("available (preliminary)"));
+        assert!(text.contains("CUDA driver: present"));
+        assert!(text.contains("CUDA libraries: present (system)"));
         assert!(text.contains("Recommendation: CUDA + fp32 (current model)"));
         assert!(text.contains("r — rescan devices"));
+        assert!(text.contains("i — install CUDA libraries"));
     }
 
     #[test]

@@ -176,6 +176,33 @@ pub enum AppEvent {
     /// Огибающая файла посчитана (после download, ровно 1 раз на файл);
     /// при терминальном статусе файла-адресата отбрасывается.
     Envelope { path: PathBuf, envelope: Arc<StereoEnvelope> },
+    /// План установки CUDA собран (spawn_blocking, сеть): `Ok` — показать
+    /// попап-предупреждение; `Err` — текст ошибки в панели устройств.
+    InstallPlanned { outcome: Result<Box<crate::install::InstallPlan>, String> },
+    /// Прогресс скачивания компонента установки (spawn_blocking):
+    /// `done`/`total` — байты текущего компонента.
+    InstallProgress { component: String, done: u64, total: u64 },
+    /// Установка CUDA завершена: все компоненты скачаны/распакованы и
+    /// манифест записан — либо отмена/ошибка (манифест не тронут).
+    InstallDone { outcome: Result<InstallSummary, InstallFailure> },
+}
+
+/// Итог успешной установки CUDA-библиотек (для журнала/панели).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallSummary {
+    /// Число установленных компонентов.
+    pub components: usize,
+    /// Суммарный объём скачанных тарболлов, байт.
+    pub total_bytes: u64,
+}
+
+/// Причина незавершённой установки.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallFailure {
+    /// Пользователь отменил (Esc в прогрессе) — это НЕ ошибка.
+    Cancelled,
+    /// Сеть/распаковка/запись — текст для панели и журнала.
+    Failed(String),
 }
 
 impl From<Event> for AppEvent {

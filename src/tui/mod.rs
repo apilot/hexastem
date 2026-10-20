@@ -34,6 +34,7 @@ pub mod theme;
 pub mod widgets;
 
 use std::io::{self};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -52,11 +53,13 @@ use tokio::task::JoinHandle;
 
 use crate::config::default_onnx_model;
 use crate::engine::native::NativeEngine;
+use crate::error::AppError;
+use crate::install;
 use crate::local_fs::LocalFs;
 use crate::pipeline::{EngineOps, SmbOps};
 use crate::smb::SmbClient;
 use crate::tui::event::{
-    spawn_input_thread, AppEvent, BatchOutcome, RunSpec, Stage,
+    spawn_input_thread, AppEvent, BatchOutcome, InstallFailure, InstallSummary, RunSpec, Stage,
 };
 use crate::tui::gpu::GpuEvent;
 use crate::tui::i18n::{tr, Lang, StrTable};
@@ -64,10 +67,11 @@ use crate::tui::persist::TuiSettings;
 use crate::tui::theme::Theme;
 use crate::tui::runner::{RunnerHandle, RunnerOptions};
 use crate::tui::widgets::{
-    CurrentFileView, FileBadge, FileRowView, FooterView, HeaderView, ScreenView, WaveformView,
+    CurrentFileView, FileBadge, FileRowView, FooterView, HeaderView, InstallPanelView,
+    InstallPhaseUi, ScreenView, WaveformView,
 };
 
-use app::{App, FileOutcome, FileView, State};
+use app::{App, FileOutcome, FileView, InstallPhase, State};
 
 /// Минимально поддерживаемый размер терминала.
 pub const MIN_WIDTH: u16 = 80;
@@ -128,6 +132,9 @@ async fn event_loop(mut terminal: DefaultTerminal) -> io::Result<i32> {
     let mut run: Option<ActiveRun> = None;
     let mut popup_open = false;
     let mut quit = false;
+    // Флаг отмены активной установки CUDA (Esc в прогрессе): живёт ровно
+    // одну установку — фазы guard'ятся в App, второй одновременно не бывает.
+    let mut install_cancel: Option<Arc<AtomicBool>> = None;
 
     while !quit {
         terminal.draw(|frame| draw(frame, &app, &theme))?;
@@ -187,6 +194,21 @@ async fn event_loop(mut terminal: DefaultTerminal) -> io::Result<i32> {
         // результат приходит событием DevicesScanned.
         if app.take_devices_rescan() {
             spawn_devices_scan(tx_events.clone());
+        }
+        // Установка CUDA (`i` на Devices): сбор плана (сеть) → попап;
+        // подтверждение → spawn_blocking-скачивание с прогрессом и отменой.
+        if app.take_install_plan_request() {
+            spawn_install_plan(tx_events.clone());
+        }
+        if let Some(plan) = app.take_install_confirm() {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            install_cancel = Some(Arc::clone(&cancelled));
+            spawn_install(plan, cancelled, tx_events.clone());
+        }
+        if app.take_install_cancel() {
+            if let Some(flag) = install_cancel.as_ref() {
+                flag.store(true, Ordering::Relaxed);
+            }
         }
         // Старт-страж: запрос старта учитывается только вне прогона
         // (App::on_key уже не пускает 's'/Enter в Running — двойная защита).
@@ -255,6 +277,15 @@ fn event_log_messages(event: &AppEvent, table: &StrTable) -> Vec<String> {
         // Строки `[engine]` (прогресс/сводка движка) — как есть в таб Log.
         AppEvent::EngineLog { line } => vec![line.clone()],
         AppEvent::BatchFinished { outcome } => batch_log_messages(outcome, table),
+        // Установка CUDA: успех — итоговая строка, ошибка — с префиксом,
+        // отмена пользователем — без журнального шума (видна в панели).
+        AppEvent::InstallDone { outcome: Ok(_) } => {
+            vec![table.install_done_notice.to_string()]
+        }
+        AppEvent::InstallDone { outcome: Err(InstallFailure::Failed(error)) } => {
+            vec![format!("{} установка CUDA: {error}", table.error_log_prefix)]
+        }
+        AppEvent::InstallDone { outcome: Err(InstallFailure::Cancelled) } => Vec::new(),
         _ => Vec::new(),
     }
 }
@@ -390,6 +421,72 @@ fn spawn_devices_scan(tx: UnboundedSender<AppEvent>) {
     });
 }
 
+/// Сбор плана установки CUDA (оба редист-JSON — сеть) в spawn_blocking:
+/// `Ok(план)` → попап-предупреждение, `Err(текст)` → строка в панели.
+fn spawn_install_plan(tx: UnboundedSender<AppEvent>) {
+    tokio::spawn(async move {
+        let outcome = match tokio::task::spawn_blocking(install::fetch_cuda12_plan).await {
+            Ok(Ok(plan)) => Ok(Box::new(plan)),
+            Ok(Err(err)) => Err(err.to_string()),
+            Err(err) => Err(format!("задача плана установки упала: {err}")),
+        };
+        let _ = tx.send(AppEvent::InstallPlanned { outcome });
+    });
+}
+
+/// Установка по плану в spawn_blocking: прогресс компонентов транслируется
+/// в `InstallProgress`, итог — в `InstallDone` (отмена проверяется по флагу:
+/// [`install::install`] сам убирает temp и не пишет манифест).
+fn spawn_install(
+    plan: install::InstallPlan,
+    cancelled: Arc<AtomicBool>,
+    tx: UnboundedSender<AppEvent>,
+) {
+    tokio::spawn(async move {
+        // Куда ставить: без XDG_DATA_HOME/HOME установка невозможна.
+        let Ok(dir) = install::cuda12_install_dir() else {
+            let _ = tx.send(AppEvent::InstallDone {
+                outcome: Err(InstallFailure::Failed(
+                    "не определён каталог установки (XDG_DATA_HOME/HOME)".to_string(),
+                )),
+            });
+            return;
+        };
+        let names: Vec<String> =
+            plan.components().iter().map(|comp| comp.name.clone()).collect();
+        let tx_progress = tx.clone();
+        let worker_cancelled = Arc::clone(&cancelled);
+        let result = tokio::task::spawn_blocking(move || {
+            install::install(
+                &plan,
+                &dir,
+                |idx, done, total| {
+                    let _ = tx_progress.send(AppEvent::InstallProgress {
+                        component: names.get(idx).cloned().unwrap_or_default(),
+                        done,
+                        total,
+                    });
+                },
+                &worker_cancelled,
+            )
+        })
+        .await
+        .unwrap_or_else(|err| {
+            Err(AppError::Install(format!("задача установки упала: {err}")))
+        });
+        let outcome = match result {
+            Ok(manifest) => Ok(InstallSummary {
+                components: manifest.components.len(),
+                total_bytes: manifest.install.total_bytes,
+            }),
+            // Флаг взведён → это отмена, а не сеть: манифест не писался.
+            Err(_) if cancelled.load(Ordering::Relaxed) => Err(InstallFailure::Cancelled),
+            Err(err) => Err(InstallFailure::Failed(err.to_string())),
+        };
+        let _ = tx.send(AppEvent::InstallDone { outcome });
+    });
+}
+
 /// Проверки спеки: `Ok(N)` — всё в порядке, N — .wav найдено листингом;
 /// `Err(текст)` — ошибка для попапа (на языке `lang`). Публично для
 /// интеграционных тестов (та же валидация, что перед стартом).
@@ -474,6 +571,7 @@ pub fn handle_mouse(app: &mut App, mouse: MouseEvent, area: Rect) {
         || is_too_small(area)
         || app.state() == State::Config
         || app.confirm_open()
+        || app.install_confirm_plan().is_some()
     {
         return;
     }
@@ -518,6 +616,10 @@ pub fn draw(frame: &mut Frame, app: &App, theme: &Theme) {
             popup::render_popup(frame, area, &popup, theme, table);
         }
     }
+    // Попап установки CUDA (клавиша `i` на Devices) — поверх экрана.
+    if let Some(plan) = app.install_confirm_plan() {
+        widgets::render_install_confirm(frame, area, plan, theme, table);
+    }
     // Confirm выхода — поверх всего (и попапа невозможен: Running ≠ Config).
     if app.confirm_open() {
         widgets::render_confirm(frame, area, theme, table);
@@ -540,6 +642,34 @@ fn screen_view(app: &App, theme: &Theme) -> ScreenView {
         .log_filter_input()
         .map(|field| (field.as_str().to_string(), field.cursor()));
     let tick = app.tick_count();
+    let install_total = match app.install_phase() {
+        InstallPhase::Running { total } => *total,
+        _ => 0,
+    };
+    let install = InstallPanelView {
+        phase: match app.install_phase() {
+            InstallPhase::Idle => InstallPhaseUi::Idle,
+            InstallPhase::Planning => InstallPhaseUi::Planning,
+            InstallPhase::Confirm(_) => InstallPhaseUi::Confirm,
+            InstallPhase::Running { .. } => InstallPhaseUi::Running,
+        },
+        // Проценты: компонент = done/total, общий = (завершённые + done)/план.
+        progress: app.install_progress().map(|p| {
+            let component = if p.total > 0 {
+                p.done as f64 * 100.0 / p.total as f64
+            } else {
+                0.0
+            };
+            let overall = if install_total > 0 {
+                (p.overall_done + p.done) as f64 * 100.0 / install_total as f64
+            } else {
+                0.0
+            };
+            (p.component.clone(), component, overall)
+        }),
+        notice: app.install_notice_text().map(str::to_string),
+        error: app.install_error().map(str::to_string),
+    };
     ScreenView {
         header: header_view(app),
         tab: app.active_tab(),
@@ -559,6 +689,7 @@ fn screen_view(app: &App, theme: &Theme) -> ScreenView {
         current: current_file_view(app, table),
         devices: app.devices().cloned(),
         devices_scanning: app.devices_scanning(),
+        install,
     }
 }
 
@@ -1479,12 +1610,15 @@ mod tests {
         assert!(text.contains("ФАЙЛЫ"), "фон (таблица Files) жив под оверлеем");
     }
 
-    /// Мок-снимок устройств: GPU 24 ГБ + CUDA → рекомендация CUDA+fp32.
+    /// Мок-снимок устройств: GPU 24 ГБ + драйвер + системные библиотеки
+    /// → рекомендация CUDA+fp32 без предложения установки.
     fn devices_fixture() -> devices::DeviceSnapshot {
         devices::DeviceSnapshot {
             cpu: devices::CpuInfo { model: Some("Mock CPU".into()), cores: 8 },
             gpu: Some(devices::DeviceGpu { name: "Mock GPU".into(), vram_mib: Some(24564) }),
-            cuda_preliminary: true,
+            cuda_driver: true,
+            cuda_libs_system: true,
+            cuda_install: devices::CudaInstall::Absent,
             model: devices::ModelInfo {
                 path: std::path::PathBuf::from("/models/mock.onnx"),
                 present: true,

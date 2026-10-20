@@ -14,9 +14,12 @@ use std::time::Instant;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::envelope::StereoEnvelope;
+use crate::install::InstallPlan;
 use crate::pipeline::{FileStatus, EXPECTED_STEM_COUNT};
 use crate::tui::devices::DeviceSnapshot;
-use crate::tui::event::{AppEvent, BatchOutcome, PlanSummary, RunSpec, Stage};
+use crate::tui::event::{
+    AppEvent, BatchOutcome, InstallFailure, InstallSummary, PlanSummary, RunSpec, Stage,
+};
 use crate::tui::gpu::{GpuEvent, GpuInfo};
 use crate::tui::i18n::{tr, Lang, StrTable};
 use crate::tui::log::{format_hhmmss, now_unix_secs, LogBuffer, PAGE_LINES};
@@ -449,6 +452,50 @@ impl ConfigState {
     }
 }
 
+/// Живёт уведомление панели устройств (мигание «уже установлено»/итогов):
+/// тиков при 250 мс ≈ 3 с.
+const INSTALL_NOTICE_TICKS: u64 = 12;
+
+/// Фаза установщика CUDA-библиотек (клавиша `i` на табе «Устройства»).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum InstallPhase {
+    /// Установщик неактивен.
+    #[default]
+    Idle,
+    /// Собирается план установки (сеть: оба редист-JSON).
+    Planning,
+    /// Открыт модальный попап-предупреждение: Enter=установить, Esc=отмена.
+    Confirm(InstallPlan),
+    /// Скачивание/распаковка идёт; `total` — суммарный объём плана, байт.
+    Running { total: u64 },
+}
+
+/// Прогресс установки для панели устройств: текущий компонент плюс
+/// аккумулированный объём уже завершённых компонентов («всего»).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InstallProgressView {
+    /// Имя компонента из плана (`cublas`, …); пусто — ещё не пришёл прогресс.
+    pub component: String,
+    /// Скачано байт текущего компонента.
+    pub done: u64,
+    /// Размер текущего компонента (Content-Length или оценка из JSON).
+    pub total: u64,
+    /// Байты завершённых компонентов (для общего процента).
+    pub overall_done: u64,
+}
+
+/// Одноразовое уведомление панели устройств (мигание в течение
+/// [`INSTALL_NOTICE_TICKS`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstallNotice {
+    /// Манифест уже полный — устанавливать нечего.
+    Already,
+    /// Установка завершилась успехом.
+    Done,
+    /// Пользователь отменил (Esc в прогрессе).
+    Cancelled,
+}
+
 /// Состояние приложения: экран, модель прогона, управляющие флаги.
 #[derive(Debug, Default)]
 pub struct App {
@@ -518,6 +565,20 @@ pub struct App {
     log: LogBuffer,
     /// Режим ввода фильтра журнала (`Some` — клавиши идут в поле).
     log_filter_input: Option<TextField>,
+    /// Установщик CUDA: фаза (Idle/Planning/Confirm/Running).
+    install_phase: InstallPhase,
+    /// Прогресс текущего компонента установки (только в фазе Running).
+    install_progress: Option<InstallProgressView>,
+    /// Одноразовое уведомление + тик, когда оно появилось.
+    install_notice: Option<(InstallNotice, u64)>,
+    /// Текст последней ошибки установки (до следующей попытки).
+    install_error: Option<String>,
+    /// Запрошен сбор плана (drain → spawn_install_plan).
+    install_plan_requested: bool,
+    /// Подтверждённый план (drain → spawn_install).
+    install_confirm: Option<InstallPlan>,
+    /// Запрошена отмена установки (drain → AtomicBool для загрузчика).
+    install_cancel_requested: bool,
 }
 
 impl App {
@@ -738,6 +799,79 @@ impl App {
         self.devices_rescan = true;
     }
 
+    /// Фаза установщика CUDA (рендер панели устройств и попапа).
+    pub fn install_phase(&self) -> &InstallPhase {
+        &self.install_phase
+    }
+
+    /// План в модальном попапе (`Some` — рисуем предупреждение поверх).
+    pub fn install_confirm_plan(&self) -> Option<&InstallPlan> {
+        match &self.install_phase {
+            InstallPhase::Confirm(plan) => Some(plan),
+            _ => None,
+        }
+    }
+
+    /// Прогресс установки (`None` — не идёт).
+    pub fn install_progress(&self) -> Option<&InstallProgressView> {
+        self.install_progress.as_ref()
+    }
+
+    /// Текст последней ошибки установки (до следующей попытки).
+    pub fn install_error(&self) -> Option<&str> {
+        self.install_error.as_deref()
+    }
+
+    /// Текст одноразового уведомления панели (`None` — истёк/нет).
+    pub fn install_notice_text(&self) -> Option<&'static str> {
+        let (kind, started) = self.install_notice?;
+        if self.tick_count.saturating_sub(started) >= INSTALL_NOTICE_TICKS {
+            return None;
+        }
+        let table = tr(self.lang);
+        Some(match kind {
+            InstallNotice::Already => table.install_already,
+            InstallNotice::Done => table.install_done_notice,
+            InstallNotice::Cancelled => table.install_cancelled,
+        })
+    }
+
+    /// Клавиша `i`: попросить установку. Гварды: фаза занята — нет; нет
+    /// снимка/GPU — нет (панель не предлагает); полный манифест — мигнуть
+    /// «уже установлено»; иначе фаза Planning + запрос плана (drain).
+    pub fn request_install(&mut self) {
+        if !matches!(self.install_phase, InstallPhase::Idle) {
+            return; // планирование/попап/загрузка уже идут
+        }
+        let Some(snapshot) = self.devices.as_ref() else {
+            return; // скана ещё не было — клавиша ничего не обещает
+        };
+        if snapshot.gpu.is_none() {
+            return; // нет NVIDIA GPU — устанавливать не для чего
+        }
+        if snapshot.cuda_installed_full() {
+            self.install_notice = Some((InstallNotice::Already, self.tick_count));
+            return;
+        }
+        self.install_phase = InstallPhase::Planning;
+        self.install_plan_requested = true;
+    }
+
+    /// Запрошен сбор плана установки (очищается).
+    pub fn take_install_plan_request(&mut self) -> bool {
+        std::mem::take(&mut self.install_plan_requested)
+    }
+
+    /// Подтверждённый план установки (очищается: скачивание — event loop).
+    pub fn take_install_confirm(&mut self) -> Option<InstallPlan> {
+        self.install_confirm.take()
+    }
+
+    /// Запрошена отмена установки (очищается: выставить AtomicBool).
+    pub fn take_install_cancel(&mut self) -> bool {
+        std::mem::take(&mut self.install_cancel_requested)
+    }
+
     /// Открыт ли модальный confirm выхода (рендер поверх экрана).
     pub fn confirm_open(&self) -> bool {
         self.confirm_quit
@@ -843,9 +977,68 @@ impl App {
             AppEvent::EngineLog { .. } => {}
             AppEvent::BatchFinished { outcome } => self.on_batch_finished(outcome),
             AppEvent::Envelope { path, envelope } => self.on_envelope(path, envelope.clone()),
+            // --- установщик CUDA (клавиша i, таб «Устройства») ---
+            AppEvent::InstallPlanned { outcome } => {
+                // Принимаем план только в фазе Planning (пользователь мог
+                // уже уйти — поздний ответ игнорируем).
+                if matches!(self.install_phase, InstallPhase::Planning) {
+                    match outcome {
+                        Ok(plan) => self.install_phase = InstallPhase::Confirm((**plan).clone()),
+                        Err(error) => {
+                            self.install_phase = InstallPhase::Idle;
+                            self.install_error = Some(error.clone());
+                        }
+                    }
+                }
+            }
+            AppEvent::InstallProgress { component, done, total } => {
+                self.on_install_progress(component, *done, *total);
+            }
+            AppEvent::InstallDone { outcome } => self.on_install_done(outcome),
             // Тик двигает анимации; Resize/Ignored на автомат не влияют.
             AppEvent::Tick => self.tick_count += 1,
             AppEvent::Resize { .. } | AppEvent::Ignored => {}
+        }
+    }
+
+    /// Прогресс установки: смена компонента закрывает предыдущий целиком
+    /// (overall_done += его total) — общий процент монотонен без скорости.
+    fn on_install_progress(&mut self, component: &str, done: u64, total: u64) {
+        let Some(view) = self.install_progress.as_mut() else {
+            return; // прогресс вне фазы Running игнорируем
+        };
+        if view.component != component {
+            view.overall_done += view.total;
+            view.component = component.to_string();
+            view.done = 0;
+            view.total = 0;
+        }
+        view.done = done;
+        view.total = total;
+    }
+
+    /// Итог установки: успех — уведомление + автоскан устройств (панель
+    /// должна показать «установлены»); отмена — уведомление; ошибка — строка
+    /// в панели. Манифест при отмене/ошибке не писался (см. install.rs).
+    fn on_install_done(&mut self, outcome: &Result<InstallSummary, InstallFailure>) {
+        match outcome {
+            Ok(_) => {
+                self.install_phase = InstallPhase::Idle;
+                self.install_progress = None;
+                self.install_error = None;
+                self.install_notice = Some((InstallNotice::Done, self.tick_count));
+                self.request_devices_rescan();
+            }
+            Err(InstallFailure::Cancelled) => {
+                self.install_phase = InstallPhase::Idle;
+                self.install_progress = None;
+                self.install_notice = Some((InstallNotice::Cancelled, self.tick_count));
+            }
+            Err(InstallFailure::Failed(error)) => {
+                self.install_phase = InstallPhase::Idle;
+                self.install_progress = None;
+                self.install_error = Some(error.clone());
+            }
         }
     }
 
@@ -866,6 +1059,22 @@ impl App {
         // Ввод фильтра журнала — тоже модальный режим.
         if self.log_filter_input.is_some() {
             self.on_key_log_filter(key);
+            return;
+        }
+        // Модальный попап установки: Enter=установить, Esc=отмена, остальные
+        // клавиши поглощаются (как confirm выхода).
+        if let InstallPhase::Confirm(plan) = self.install_phase.clone() {
+            match key.code {
+                KeyCode::Enter => {
+                    let total = plan.total_bytes();
+                    self.install_confirm = Some(plan);
+                    self.install_phase = InstallPhase::Running { total };
+                    self.install_progress = Some(InstallProgressView::default());
+                    self.install_error = None;
+                }
+                KeyCode::Esc => self.install_phase = InstallPhase::Idle,
+                _ => {}
+            }
             return;
         }
         if self.on_key_global(key) {
@@ -960,6 +1169,22 @@ impl App {
             // retry в Running/Finished обрабатывается позже, только не на Devices).
             KeyCode::Char('r') if self.active_tab == Tab::Devices => {
                 self.request_devices_rescan();
+                return true;
+            }
+            // Установка CUDA-библиотек — на своём табе (i вне модальных
+            // состояний: попап Config/confirm/фильтр журнала обработаны выше).
+            KeyCode::Char('i') if self.active_tab == Tab::Devices => {
+                self.request_install();
+                return true;
+            }
+            // Esc во время установки — отмена между чанками (не прогона:
+            // при активном прогоне Esc уходит в confirm выхода).
+            KeyCode::Esc
+                if self.active_tab == Tab::Devices
+                    && self.state != State::Running
+                    && matches!(self.install_phase, InstallPhase::Running { .. }) =>
+            {
+                self.install_cancel_requested = true;
                 return true;
             }
             KeyCode::Tab => {
@@ -1362,7 +1587,7 @@ fn gpu_view(info: &GpuInfo, history: &VecDeque<u8>) -> GpuView {
 mod tests {
     use super::*;
     use crate::pipeline::FileResult;
-    use crate::tui::devices::{CpuInfo, DeviceGpu, ModelInfo};
+    use crate::tui::devices::{CpuInfo, CudaInstall, DeviceGpu, ModelInfo};
     use crate::tui::event::BatchOutcome;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::path::PathBuf;
@@ -2349,13 +2574,268 @@ mod tests {
         DeviceSnapshot {
             cpu: CpuInfo { model: Some("Test CPU".into()), cores: 8 },
             gpu: Some(DeviceGpu { name: "RTX 4090".into(), vram_mib: Some(24564) }),
-            cuda_preliminary: true,
+            cuda_driver: true,
+            cuda_libs_system: true,
+            cuda_install: CudaInstall::Absent,
             model: ModelInfo {
                 path: PathBuf::from("/tmp/model.onnx"),
                 present: true,
                 size_gb: Some(1.2),
             },
         }
+    }
+
+    // --- установщик CUDA (клавиша i, попап, прогресс, отмена) ---------------------
+
+    fn install_plan_fixture() -> InstallPlan {
+        InstallPlan::from_components(vec![
+            crate::install::ComponentPlan {
+                name: "cuda_cudart".to_string(),
+                version: "12.9".to_string(),
+                url: String::new(),
+                size: 1_400_000,
+                sha256: None,
+            },
+            crate::install::ComponentPlan {
+                name: "cublas".to_string(),
+                version: "12.9".to_string(),
+                url: String::new(),
+                size: 890_000_000,
+                sha256: None,
+            },
+        ])
+    }
+
+    fn inject_devices(app: &mut App) {
+        app.handle(&AppEvent::DevicesScanned {
+            snapshot: Box::new(device_snapshot_fixture()),
+        });
+    }
+
+    fn open_confirm(app: &mut App) {
+        app.handle(&AppEvent::InstallPlanned {
+            outcome: Ok(Box::new(install_plan_fixture())),
+        });
+    }
+
+    #[test]
+    fn install_key_without_gpu_is_noop() {
+        let mut app = App::new();
+        // Снимка ещё нет.
+        app.handle(&press(KeyCode::Char('i')));
+        assert_eq!(*app.install_phase(), InstallPhase::Idle);
+        assert!(!app.take_install_plan_request());
+        // Скан есть, GPU нет — клавиша недоступна (панель не предлагает).
+        let mut snap = device_snapshot_fixture();
+        snap.gpu = None;
+        app.handle(&AppEvent::DevicesScanned { snapshot: Box::new(snap) });
+        app.handle(&press(KeyCode::Char('i')));
+        assert_eq!(*app.install_phase(), InstallPhase::Idle);
+        assert!(!app.take_install_plan_request());
+    }
+
+    #[test]
+    fn install_key_with_full_manifest_blinks_already() {
+        let mut app = App::new();
+        app.handle(&press(KeyCode::Char('5')));
+        let mut snap = device_snapshot_fixture();
+        snap.cuda_install = CudaInstall::Installed(vec![
+            crate::tui::devices::InstalledLib { name: "cuda_cudart".into(), version: "12.9".into() },
+            crate::tui::devices::InstalledLib { name: "cublas".into(), version: "12.9".into() },
+            crate::tui::devices::InstalledLib { name: "curand".into(), version: "10.3".into() },
+            crate::tui::devices::InstalledLib { name: "cudnn".into(), version: "9.10".into() },
+        ]);
+        app.handle(&AppEvent::DevicesScanned { snapshot: Box::new(snap) });
+        app.handle(&press(KeyCode::Char('i')));
+
+        assert_eq!(*app.install_phase(), InstallPhase::Idle);
+        assert!(!app.take_install_plan_request());
+        assert_eq!(app.install_notice_text(), Some("CUDA-библиотеки уже установлены"));
+    }
+
+    #[test]
+    fn install_key_opens_planning_and_popup_on_plan() {
+        let mut app = App::new();
+        app.handle(&press(KeyCode::Char('5'))); // таб Devices (автоскан)
+        inject_devices(&mut app);
+        app.handle(&press(KeyCode::Char('i')));
+
+        assert_eq!(*app.install_phase(), InstallPhase::Planning);
+        assert!(app.take_install_plan_request());
+        // Планирование идёт — повторное i не создаёт второй запрос.
+        app.handle(&press(KeyCode::Char('i')));
+        assert!(!app.take_install_plan_request());
+
+        open_confirm(&mut app);
+        assert_eq!(*app.install_phase(), InstallPhase::Confirm(install_plan_fixture()));
+        assert!(app.install_confirm_plan().is_some());
+    }
+
+    #[test]
+    fn install_planned_error_shows_in_panel() {
+        let mut app = App::new();
+        app.handle(&press(KeyCode::Char('5')));
+        inject_devices(&mut app);
+        app.handle(&press(KeyCode::Char('i')));
+        app.handle(&AppEvent::InstallPlanned {
+            outcome: Err("сеть недоступна".to_string()),
+        });
+
+        assert_eq!(*app.install_phase(), InstallPhase::Idle);
+        assert_eq!(app.install_error(), Some("сеть недоступна"));
+    }
+
+    #[test]
+    fn install_popup_enter_confirms_and_esc_cancels() {
+        let mut app = App::new();
+        app.handle(&press(KeyCode::Char('5')));
+        inject_devices(&mut app);
+        app.handle(&press(KeyCode::Char('i')));
+        open_confirm(&mut app);
+
+        // Enter: фаза Running + план уходит в event loop (drain).
+        app.handle(&press(KeyCode::Enter));
+        assert_eq!(
+            *app.install_phase(),
+            InstallPhase::Running { total: install_plan_fixture().total_bytes() }
+        );
+        assert_eq!(app.take_install_confirm(), Some(install_plan_fixture()));
+        assert!(app.install_progress().is_some());
+
+        // Повторный попап: Esc — откат в Idle, план не уходит.
+        app.install_phase = InstallPhase::Confirm(install_plan_fixture());
+        app.handle(&press(KeyCode::Esc));
+        assert_eq!(*app.install_phase(), InstallPhase::Idle);
+        assert!(app.take_install_confirm().is_none());
+    }
+
+    #[test]
+    fn install_popup_is_modal_and_swallows_keys() {
+        let mut app = App::new();
+        app.handle(&press(KeyCode::Char('5')));
+        inject_devices(&mut app);
+        app.handle(&press(KeyCode::Char('i')));
+        open_confirm(&mut app);
+
+        // 'q' в модальном попапе НЕ выходит, 'l' НЕ переключает язык.
+        app.handle(&press(KeyCode::Char('q')));
+        assert!(!app.should_quit());
+        app.handle(&press(KeyCode::Char('l')));
+        assert_eq!(app.lang(), Lang::Ru);
+        assert_eq!(*app.install_phase(), InstallPhase::Confirm(install_plan_fixture()));
+    }
+
+    #[test]
+    fn install_progress_accumulates_overall_across_components() {
+        let mut app = App::new();
+        app.handle(&press(KeyCode::Char('5')));
+        inject_devices(&mut app);
+        app.handle(&press(KeyCode::Char('i')));
+        open_confirm(&mut app);
+        app.handle(&press(KeyCode::Enter));
+
+        app.handle(&AppEvent::InstallProgress {
+            component: "cuda_cudart".to_string(),
+            done: 700_000,
+            total: 1_400_000,
+        });
+        let view = app.install_progress().unwrap();
+        assert_eq!(view.component, "cuda_cudart");
+        assert_eq!(view.overall_done, 0);
+
+        // Смена компонента: предыдущий закрыт целиком.
+        app.handle(&AppEvent::InstallProgress {
+            component: "cublas".to_string(),
+            done: 445_000_000,
+            total: 890_000_000,
+        });
+        let view = app.install_progress().unwrap();
+        assert_eq!(view.component, "cublas");
+        assert_eq!(view.overall_done, 1_400_000);
+        assert_eq!(view.done, 445_000_000);
+        assert_eq!(view.total, 890_000_000);
+    }
+    #[test]
+    fn install_done_triggers_notice_and_devices_rescan() {
+        let mut app = App::new();
+        app.handle(&press(KeyCode::Char('5')));
+        inject_devices(&mut app);
+        app.handle(&press(KeyCode::Char('i')));
+        open_confirm(&mut app);
+        app.handle(&press(KeyCode::Enter));
+        app.handle(&AppEvent::InstallProgress {
+            component: "cublas".to_string(),
+            done: 1,
+            total: 2,
+        });
+        app.handle(&AppEvent::InstallDone {
+            outcome: Ok(InstallSummary { components: 2, total_bytes: 891_400_000 }),
+        });
+
+        assert_eq!(*app.install_phase(), InstallPhase::Idle);
+        assert!(app.install_progress().is_none());
+        assert!(app.install_error().is_none());
+        assert_eq!(
+            app.install_notice_text(),
+            Some("готово — CUDA будет использована при следующем прогоне")
+        );
+        // Автоскан: панель перерисует состояния из нового манифеста.
+        assert!(app.devices_scanning());
+        assert!(app.take_devices_rescan());
+    }
+
+    #[test]
+    fn install_cancel_and_failure_reset_phase() {
+        let mut app = App::new();
+        app.handle(&press(KeyCode::Char('5')));
+        inject_devices(&mut app);
+        app.handle(&press(KeyCode::Char('i')));
+        open_confirm(&mut app);
+        app.handle(&press(KeyCode::Enter));
+
+        // Esc в фазе Running (вне прогона) — запрос отмены (drain event loop'ом).
+        app.handle(&press(KeyCode::Esc));
+        assert!(app.take_install_cancel());
+
+        app.handle(&AppEvent::InstallDone {
+            outcome: Err(InstallFailure::Cancelled),
+        });
+        assert_eq!(*app.install_phase(), InstallPhase::Idle);
+        assert_eq!(app.install_notice_text(), Some("установка отменена"));
+
+        // Ошибка сети: строка в панели, манифест не писался (install.rs).
+        app.handle(&press(KeyCode::Char('i')));
+        open_confirm(&mut app);
+        app.handle(&press(KeyCode::Enter));
+        app.handle(&AppEvent::InstallDone {
+            outcome: Err(InstallFailure::Failed("connection refused".to_string())),
+        });
+        assert_eq!(*app.install_phase(), InstallPhase::Idle);
+        assert_eq!(app.install_error(), Some("connection refused"));
+        // Уведомление «отменено» ещё живёт (свои 12 тиков) — ошибка видна строкой.
+        assert_eq!(app.install_notice_text(), Some("установка отменена"));
+    }
+
+    #[test]
+    fn install_notice_expires_after_ticks() {
+        let mut app = App::new();
+        app.handle(&press(KeyCode::Char('5')));
+        inject_devices(&mut app);
+        let mut snap = device_snapshot_fixture();
+        snap.cuda_install = CudaInstall::Installed(vec![
+            crate::tui::devices::InstalledLib { name: "cuda_cudart".into(), version: "1".into() },
+            crate::tui::devices::InstalledLib { name: "cublas".into(), version: "1".into() },
+            crate::tui::devices::InstalledLib { name: "curand".into(), version: "1".into() },
+            crate::tui::devices::InstalledLib { name: "cudnn".into(), version: "1".into() },
+        ]);
+        app.handle(&AppEvent::DevicesScanned { snapshot: Box::new(snap) });
+        app.handle(&press(KeyCode::Char('i')));
+        assert!(app.install_notice_text().is_some());
+
+        for _ in 0..INSTALL_NOTICE_TICKS {
+            app.handle(&AppEvent::Tick);
+        }
+        assert!(app.install_notice_text().is_none());
     }
 
     #[test]

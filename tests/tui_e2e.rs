@@ -885,36 +885,28 @@ fn e2e_devices_tab_autoscan_rescan_and_recommendation() {
     assert_eq!(app.active_tab(), hexastem::tui::widgets::Tab::Devices);
     assert!(app.devices_scanning(), "первый вход — автоскан запрошен");
 
-    // Скан завершается (в живом цикле — spawn_devices_scan): снимок мока.
-    let snapshot = hexastem::tui::devices::DeviceSnapshot {
-        cpu: hexastem::tui::devices::CpuInfo {
-            model: Some("Mock Ryzen 9".into()),
-            cores: 16,
-        },
-        gpu: Some(hexastem::tui::devices::DeviceGpu {
-            name: "Mock RTX 4070".into(),
-            vram_mib: Some(12288),
-        }),
-        cuda_preliminary: true,
-        model: hexastem::tui::devices::ModelInfo {
-            path: PathBuf::from("/models/mock.onnx"),
-            present: true,
-            size_gb: Some(1.2),
-        },
-    };
+    // Скан завершается (в живом цикле — spawn_devices_scan): снимок мока
+    // с системными библиотеками (установка не предлагается — другой сценарий).
+    let mut snapshot = device_snapshot_fixture();
+    snapshot.cuda_libs_system = true;
     apply_event(
         &mut app,
         &AppEvent::DevicesScanned { snapshot: Box::new(snapshot) },
     );
 
-    // Панель: CPU, GPU, VRAM, предварительная CUDA и рекомендация (RU).
+    // Панель: CPU, GPU, VRAM, драйвер+библиотеки и рекомендация (RU).
     let text = render(&app);
     assert!(text.contains("CPU: Mock Ryzen 9"), "{text}");
     assert!(text.contains("GPU: Mock RTX 4070"));
     assert!(text.contains("VRAM: 12.0 ГБ"));
-    assert!(text.contains("CUDA: доступна (предварительно)"));
+    assert!(text.contains("Драйвер CUDA: есть"));
+    assert!(text.contains("CUDA-библиотеки: есть (системные)"));
+    assert!(!text.contains("предварительно"), "старой строки быть не должно");
     assert!(text.contains("Рекомендация: CUDA + fp32"), "{text}");
     assert!(text.contains("r — пересканировать устройства"));
+    // Системных библиотек достаточно для показа «есть (системные)», но
+    // полный манифест hexastem отсутствует — подсказка установки остаётся.
+    assert!(text.contains("i — установить CUDA-библиотеки"));
 
     // Повторный вход не пересканирует (данные уже есть)...
     app.handle(&key(KeyCode::Char('1')));
@@ -930,5 +922,219 @@ fn e2e_devices_tab_autoscan_rescan_and_recommendation() {
     let text = render(&app);
     assert!(text.contains("cores: 16"), "{text}");
     assert!(text.contains("VRAM: 12.0 GB"));
+    assert!(text.contains("CUDA driver: present"), "{text}");
+    assert!(text.contains("CUDA libraries: present (system)"), "{text}");
     assert!(text.contains("Recommendation: CUDA + fp32"), "{text}");
+}
+
+/// Мок-снимок устройств для установочных сценариев: GPU 12 ГБ, драйвер есть,
+/// библиотек нет (манифест-путь НЕ трогаем — состояние живёт в снапшоте).
+fn device_snapshot_fixture() -> hexastem::tui::devices::DeviceSnapshot {
+    hexastem::tui::devices::DeviceSnapshot {
+        cpu: hexastem::tui::devices::CpuInfo {
+            model: Some("Mock Ryzen 9".into()),
+            cores: 16,
+        },
+        gpu: Some(hexastem::tui::devices::DeviceGpu {
+            name: "Mock RTX 4070".into(),
+            vram_mib: Some(12288),
+        }),
+        cuda_driver: true,
+        cuda_libs_system: false,
+        cuda_install: hexastem::tui::devices::CudaInstall::Absent,
+        model: hexastem::tui::devices::ModelInfo {
+            path: PathBuf::from("/models/mock.onnx"),
+            present: true,
+            size_gb: Some(1.2),
+        },
+    }
+}
+
+/// План установки из тестовых редист-JSON (как в src/install.rs): размеры
+/// компонентов и суммы в попапе — из плана, не хардкод.
+fn install_plan_fixture() -> hexastem::install::InstallPlan {
+    const CUDA_JSON: &str = r#"{
+        "cuda_cudart": { "version": "12.9.79",
+            "linux-x86_64": { "relative_path": "a/cudart.tar.xz", "size": "1500000" } },
+        "cublas": { "version": "12.9.1.4",
+            "linux-x86_64": { "relative_path": "a/cublas.tar.xz", "size": "933502976" } },
+        "libcurand": { "version": "10.3.10.19",
+            "linux-x86_64": { "relative_path": "a/curand.tar.xz", "size": "89582256" } }
+    }"#;
+    const CUDNN_JSON: &str = r#"{
+        "cudnn": { "version": "9.10.2.21",
+            "linux-x86_64": { "cuda12": {
+                "relative_path": "a/cudnn.tar.xz", "size": "1003149584" } } }
+    }"#;
+    hexastem::install::build_cuda12_plan(CUDA_JSON, CUDNN_JSON).expect("тестовый план")
+}
+
+/// Полный e2e-флоу `i`: попап с составом/объёмом → Esc (отказ) → панель без
+/// изменений; повторное `i` доступно (idempotent).
+#[test]
+fn e2e_install_popup_decline_leaves_panel_unchanged() {
+    let mut app = App::new();
+    app.handle(&key(KeyCode::Char('5')));
+    apply_event(
+        &mut app,
+        &AppEvent::DevicesScanned { snapshot: Box::new(device_snapshot_fixture()) },
+    );
+    let before = render(&app);
+
+    // i → Planning + запрос плана (drain'ится event loop'ом).
+    app.handle(&key(KeyCode::Char('i')));
+    assert_eq!(*app.install_phase(), hexastem::tui::app::InstallPhase::Planning);
+    assert!(app.take_install_plan_request());
+
+    // Планировщик вернул план (в живом цикле — fetch_cuda12_plan): попап.
+    apply_event(
+        &mut app,
+        &AppEvent::InstallPlanned { outcome: Ok(Box::new(install_plan_fixture())) },
+    );
+    let text = render(&app);
+    assert!(text.contains(" Установка CUDA-библиотек "), "попап поверх: {text}");
+    assert!(text.contains("cudart — 1.4 МиБ"), "компонент и размер из плана");
+    assert!(text.contains("cublas — 890 МиБ"));
+    assert!(text.contains("curand — 85 МиБ"));
+    assert!(text.contains("cudnn — 957 МиБ"));
+    assert!(text.contains("Всего: ~1.9 ГиБ"), "сумма из плана");
+    assert!(text.contains("Куда: "), "каталог установки");
+    assert!(text.contains("lib/ + manifest.toml"));
+    assert!(text.contains("hexastem скачает 1.9 ГиБ с серверов NVIDIA"));
+    assert!(text.contains("требуется сеть"));
+    assert!(text.contains("Enter — установить · Esc — отмена"));
+
+    // Esc — отказ: фаза Idle, панель ровно та же, что до попапа.
+    app.handle(&key(KeyCode::Esc));
+    assert_eq!(*app.install_phase(), hexastem::tui::app::InstallPhase::Idle);
+    assert!(app.take_install_confirm().is_none());
+    assert_eq!(render(&app), before, "панель без изменений после отказа");
+
+    // Повторное i доступно (установка идемпотентна).
+    app.handle(&key(KeyCode::Char('i')));
+    assert_eq!(*app.install_phase(), hexastem::tui::app::InstallPhase::Planning);
+}
+
+/// Прогресс установки: события `InstallProgress` рисуют компонент, бар,
+/// процент компонента и общий процент; «Установка» видна в панели.
+#[test]
+fn e2e_install_progress_renders_overall_and_component() {
+    let mut app = App::new();
+    app.handle(&key(KeyCode::Char('5')));
+    apply_event(
+        &mut app,
+        &AppEvent::DevicesScanned { snapshot: Box::new(device_snapshot_fixture()) },
+    );
+    app.handle(&key(KeyCode::Char('i')));
+    apply_event(
+        &mut app,
+        &AppEvent::InstallPlanned { outcome: Ok(Box::new(install_plan_fixture())) },
+    );
+    app.handle(&key(KeyCode::Enter));
+    assert_eq!(
+        *app.install_phase(),
+        hexastem::tui::app::InstallPhase::Running { total: install_plan_fixture().total_bytes() }
+    );
+
+    // cudart закрыт, cublas на середине: общий % копится в App.
+    apply_event(
+        &mut app,
+        &AppEvent::InstallProgress {
+            component: "cuda_cudart".into(),
+            done: 1_500_000,
+            total: 1_500_000,
+        },
+    );
+    apply_event(
+        &mut app,
+        &AppEvent::InstallProgress {
+            component: "cublas".into(),
+            done: 466_751_488,
+            total: 933_502_976,
+        },
+    );
+    let text = render(&app);
+    assert!(text.contains("Установка: cublas"), "компонент в строке: {text}");
+    assert!(text.contains("50%"), "половина cublas");
+    assert!(text.contains("всего 23%"), "cudart + половина cublas ≈ 23%");
+    assert!(text.contains("█"), "бар рисуется");
+}
+
+/// Успешная установка: уведомление «готово», автоскан устройств; при
+/// подложенном манифесте панель показывает «установлены (…из манифеста…)».
+#[test]
+fn e2e_install_done_shows_notice_then_installed_manifest_state() {
+    let mut app = App::new();
+    app.handle(&key(KeyCode::Char('5')));
+    apply_event(
+        &mut app,
+        &AppEvent::DevicesScanned { snapshot: Box::new(device_snapshot_fixture()) },
+    );
+    app.handle(&key(KeyCode::Char('i')));
+    apply_event(
+        &mut app,
+        &AppEvent::InstallPlanned { outcome: Ok(Box::new(install_plan_fixture())) },
+    );
+    app.handle(&key(KeyCode::Enter));
+    apply_event(
+        &mut app,
+        &AppEvent::InstallDone {
+            outcome: Ok(hexastem::tui::event::InstallSummary {
+                components: 4,
+                total_bytes: 2_027_858_020,
+            }),
+        },
+    );
+
+    let text = render(&app);
+    assert!(text.contains("готово — CUDA будет использована при следующем прогоне"));
+    assert!(app.devices_scanning(), "автоскан после установки");
+    assert!(app.take_devices_rescan());
+
+    // Скан после установки принёс манифест-состояние (мок-путь не трогаем:
+    // состояние инъецируется снапшотом, как в живом цикле после реальной
+    // установки Manifest::read увидел бы записанный манифест).
+    let mut snapshot = device_snapshot_fixture();
+    snapshot.cuda_install = hexastem::tui::devices::CudaInstall::Installed(vec![
+        hexastem::tui::devices::InstalledLib {
+            name: "cuda_cudart".into(),
+            version: "12.9.79".into(),
+        },
+        hexastem::tui::devices::InstalledLib { name: "cublas".into(), version: "12.9.1.4".into() },
+        hexastem::tui::devices::InstalledLib {
+            name: "curand".into(),
+            version: "10.3.10.19".into(),
+        },
+        hexastem::tui::devices::InstalledLib { name: "cudnn".into(), version: "9.10.2.21".into() },
+    ]);
+    apply_event(
+        &mut app,
+        &AppEvent::DevicesScanned { snapshot: Box::new(snapshot) },
+    );
+    let text = render(&app);
+    assert!(
+        text.contains("CUDA-библиотеки: установлены (cudart 12.9, cublas 12.9, curand 10.3, cudnn 9.10)"),
+        "зелёная строка из манифеста: {text}"
+    );
+    assert!(!text.contains("i — установить"), "полный набор — предложения нет");
+}
+
+/// Клавиша `i` без GPU — no-op (панель не предлагает установку).
+#[test]
+fn e2e_install_key_without_gpu_is_unavailable() {
+    let mut app = App::new();
+    app.handle(&key(KeyCode::Char('5')));
+    let mut snapshot = device_snapshot_fixture();
+    snapshot.gpu = None;
+    apply_event(
+        &mut app,
+        &AppEvent::DevicesScanned { snapshot: Box::new(snapshot) },
+    );
+    let before = render(&app);
+
+    app.handle(&key(KeyCode::Char('i')));
+    assert_eq!(*app.install_phase(), hexastem::tui::app::InstallPhase::Idle);
+    assert!(!app.take_install_plan_request());
+    assert_eq!(render(&app), before, "панель не изменилась");
+    assert!(!before.contains("i — установить"), "подсказки нет без GPU");
 }

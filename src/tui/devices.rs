@@ -7,13 +7,19 @@
 //! [`recommend`] (матрица hardware-aware, см.
 //! docs/tasks/2026-10-20-hardware-aware-model-selection.md).
 //!
-//! Важно про честность: CUDA-проверка — «предварительная» (наличие
-//! libcuda/libcublas в системе, без построения сессии ONNX Runtime).
-//! Финальный вердикт даёт движок при старте (событие `device`, шапка/журнал).
+//! Честность CUDA-состояния — три независимых факта вместо прежнего
+//! «предварительно»:
+//! 1. драйвер — `libcuda.so*` в системе (CUDA EP возможен только с ним);
+//! 2. системные библиотеки — `libcublas*` вне установки hexastem;
+//! 3. установка hexastem — манифест `~/.local/share/hexastem/cuda12/manifest.toml`
+//!    (см. [`crate::install`]).
+//!
+//! Финальный вердикт всё равно даёт движок при старте (событие `device`).
 
 use std::path::{Path, PathBuf};
 
 use crate::config::default_onnx_model;
+use crate::install::{cuda12_install_dir, full_plan_names, Manifest};
 
 /// Гибибайт в байтах (в UI подписываем «ГБ» — общепринятое упрощение).
 const GIB: f64 = 1_073_741_824.0;
@@ -41,6 +47,25 @@ pub struct DeviceGpu {
     pub vram_mib: Option<u32>,
 }
 
+/// Установленный компонент из манифеста hexastem (для панели «Устройства»).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledLib {
+    /// Каноническое имя компонента (`cuda_cudart`, `cublas`, …).
+    pub name: String,
+    /// Версия из редист-JSON на момент установки.
+    pub version: String,
+}
+
+/// Состояние установки CUDA-библиотек hexastem'ом (по манифесту).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CudaInstall {
+    /// Манифеста нет (или не читается) — hexastem библиотеки не ставил.
+    #[default]
+    Absent,
+    /// Манифест есть: список компонентов в порядке preload.
+    Installed(Vec<InstalledLib>),
+}
+
 /// ONNX-модель по умолчанию: путь, наличие, размер.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ModelInfo {
@@ -58,9 +83,32 @@ pub struct DeviceSnapshot {
     pub cpu: CpuInfo,
     /// `None` — NVIDIA GPU не обнаружена (нет nvidia-smi/ошибка/пустой вывод).
     pub gpu: Option<DeviceGpu>,
-    /// CUDA-библиотеки найдены в системе (предварительно, без сессии).
-    pub cuda_preliminary: bool,
+    /// Драйвер CUDA (`libcuda.so*` в системе) — без него CUDA EP не поднимется.
+    pub cuda_driver: bool,
+    /// Системные CUDA-библиотеки (`libcublas*` вне установки hexastem).
+    pub cuda_libs_system: bool,
+    /// Установка hexastem по манифесту (`…/hexastem/cuda12/manifest.toml`).
+    pub cuda_install: CudaInstall,
     pub model: ModelInfo,
+}
+
+impl DeviceSnapshot {
+    /// Установлен ли ПОЛНЫЙ набор hexastem-библиотек (все компоненты
+    /// полного плана есть в манифесте). Путь ФС не трогаем: состояние уже
+    /// в снапшоте (инъекция для тестов).
+    pub fn cuda_installed_full(&self) -> bool {
+        let CudaInstall::Installed(libs) = &self.cuda_install else {
+            return false;
+        };
+        let have: Vec<&str> = libs.iter().map(|lib| lib.name.as_str()).collect();
+        full_plan_names().iter().all(|name| have.contains(name))
+    }
+
+    /// Библиотеки, доступные загрузке прямо сейчас: манифест hexastem
+    /// или системные (`libcublas*`).
+    pub fn cuda_libs_available(&self) -> bool {
+        self.cuda_libs_system || matches!(self.cuda_install, CudaInstall::Installed(_))
+    }
 }
 
 /// Рекомендация бэкенда и варианта модели (матрица hardware-aware).
@@ -80,14 +128,18 @@ pub trait DeviceSource {
     fn cpuinfo(&self) -> Option<String>;
     /// Снимок nvidia-smi; `None` — GPU не обнаружена.
     fn nvidia_gpu(&self) -> Option<DeviceGpu>;
-    /// Есть ли libcuda/libcublas в системе (предварительная CUDA-проверка).
-    fn cuda_libraries(&self) -> bool;
+    /// Драйвер CUDA: `libcuda.so*` в системе.
+    fn cuda_driver(&self) -> bool;
+    /// Системные CUDA-библиотеки: `libcublas*` вне установки hexastem.
+    fn cuda_system_libs(&self) -> bool;
+    /// Установленные hexastem компоненты (из манифеста); `None` — установки нет.
+    fn cuda_manifest(&self) -> Option<Vec<InstalledLib>>;
     /// Путь к ONNX-модели по умолчанию.
     fn model_path(&self) -> PathBuf;
 }
 
 /// Продакшен-источник: /proc/cpuinfo, nvidia-smi, ldconfig+LD_LIBRARY_PATH,
-/// `default_onnx_model()`.
+/// манифест установки hexastem, `default_onnx_model()`.
 pub struct SystemSource;
 
 impl DeviceSource for SystemSource {
@@ -107,10 +159,19 @@ impl DeviceSource for SystemSource {
         parse_nvidia_smi_static(&String::from_utf8_lossy(&output.stdout))
     }
 
-    fn cuda_libraries(&self) -> bool {
+    fn cuda_driver(&self) -> bool {
         // ldconfig — быстрый и системный; если недоступен (минимальный образ)
         // — прямой скан стандартных путей и LD_LIBRARY_PATH.
-        cuda_via_ldconfig() || cuda_via_dirs()
+        cuda_via_ldconfig("libcuda.so") || cuda_via_dirs("libcuda.so")
+    }
+
+    fn cuda_system_libs(&self) -> bool {
+        cuda_via_ldconfig("libcublas") || cuda_via_dirs("libcublas")
+    }
+
+    fn cuda_manifest(&self) -> Option<Vec<InstalledLib>> {
+        let dir = cuda12_install_dir().ok()?;
+        manifest_libs(&dir)
     }
 
     fn model_path(&self) -> PathBuf {
@@ -126,9 +187,27 @@ pub fn collect(source: &dyn DeviceSource) -> DeviceSnapshot {
     DeviceSnapshot {
         cpu,
         gpu: source.nvidia_gpu(),
-        cuda_preliminary: source.cuda_libraries(),
+        cuda_driver: source.cuda_driver(),
+        cuda_libs_system: source.cuda_system_libs(),
+        cuda_install: source
+            .cuda_manifest()
+            .map(CudaInstall::Installed)
+            .unwrap_or_default(),
         model: model_info(&source.model_path()),
     }
+}
+
+/// Компоненты манифеста из каталога установки → [`InstalledLib`] (порядок
+/// preload сохраняется). `None` — манифеста нет или он не читается.
+fn manifest_libs(install_dir: &Path) -> Option<Vec<InstalledLib>> {
+    let manifest = Manifest::read(install_dir).ok()?;
+    Some(
+        manifest
+            .components
+            .into_iter()
+            .map(|comp| InstalledLib { name: comp.name, version: comp.version })
+            .collect(),
+    )
 }
 
 /// Парсер /proc/cpuinfo — чистая функция.
@@ -163,13 +242,11 @@ pub fn parse_nvidia_smi_static(output: &str) -> Option<DeviceGpu> {
     Some(DeviceGpu { name: name.to_string(), vram_mib })
 }
 
-/// Есть ли в выводе `ldconfig -p` строки libcuda/libcublas — чистая функция.
-/// Записи ldconfig начинаются с таба: «\tlibcuda.so.1 (libc6,x86-64) => …».
-pub fn parse_ldconfig_cuda(output: &str) -> bool {
-    output.lines().any(|line| {
-        let line = line.trim_start();
-        line.starts_with("libcuda.so") || line.starts_with("libcublas")
-    })
+/// Есть ли в выводе `ldconfig -p` записи с префиксом `prefix` («\tlib…»)
+/// — чистая функция. Записи ldconfig начинаются с таба:
+/// «\tlibcuda.so.1 (libc6,x86-64) => …».
+pub fn parse_ldconfig_entry(output: &str, prefix: &str) -> bool {
+    output.lines().any(|line| line.trim_start().starts_with(prefix))
 }
 
 /// Каталоги поиска CUDA-библиотек: стандартные пути + LD_LIBRARY_PATH
@@ -186,34 +263,34 @@ pub fn cuda_search_dirs(ld_library_path: &str) -> Vec<PathBuf> {
     dirs
 }
 
-/// Есть ли в каталоге файл libcuda.so*/libcublas* (заголовка достаточно —
-/// проверка «предварительная», без линковки).
-pub fn dir_has_cuda_lib(dir: &Path) -> bool {
+/// Есть ли в каталоге файл с префиксом `prefix` (например `libcuda.so` —
+/// заголовка достаточно, без линковки).
+pub fn dir_has_lib(dir: &Path, prefix: &str) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
     };
     entries.flatten().any(|entry| {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        name.starts_with("libcuda.so") || name.starts_with("libcublas")
+        name.starts_with(prefix)
     })
 }
 
-/// CUDA-библиотеки через `ldconfig -p`.
-fn cuda_via_ldconfig() -> bool {
+/// CUDA-библиотеки через `ldconfig -p` (по префиксу).
+fn cuda_via_ldconfig(prefix: &str) -> bool {
     std::process::Command::new("ldconfig")
         .arg("-p")
         .output()
         .ok()
         .filter(|output| output.status.success())
-        .map(|output| parse_ldconfig_cuda(&String::from_utf8_lossy(&output.stdout)))
+        .map(|output| parse_ldconfig_entry(&String::from_utf8_lossy(&output.stdout), prefix))
         .unwrap_or(false)
 }
 
 /// CUDA-библиотеки прямым сканом стандартных путей + LD_LIBRARY_PATH.
-fn cuda_via_dirs() -> bool {
+fn cuda_via_dirs(prefix: &str) -> bool {
     let ld = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
-    cuda_search_dirs(&ld).iter().any(|dir| dir_has_cuda_lib(dir))
+    cuda_search_dirs(&ld).iter().any(|dir| dir_has_lib(dir, prefix))
 }
 
 /// Карточка модели по пути: наличие + размер (чистая от источника — ввод
@@ -231,14 +308,17 @@ pub fn model_info(path: &Path) -> ModelInfo {
 
 /// Рекомендация по матрице hardware-aware — чистая функция.
 ///
-/// Логика «CUDA есть» опирается на `cuda_preliminary` (наличие libcuda):
-/// nvidia-smi может работать, а CUDA Runtime — нет (нет библиотек) — тогда
-/// честно CPU. VRAM неизвестна → CPU (не можем гарантировать fp32/fp16).
+/// Логика «CUDA есть» опирается на `cuda_driver` (наличие libcuda):
+/// nvidia-smi может работать, а драйвер — нет — тогда честно CPU.
+/// Системные/установленные библиотеки на выбор бэкенда НЕ влияют
+/// (движок сам решает при старте; отсутствие библиотек помечается
+/// в UI подписью «после установки», матрица не меняется).
+/// VRAM неизвестна → CPU (не можем гарантировать fp32/fp16).
 pub fn recommend(snapshot: &DeviceSnapshot) -> Recommendation {
     let Some(vram_mib) = snapshot.gpu.as_ref().and_then(|gpu| gpu.vram_mib) else {
         return Recommendation::CpuFp32;
     };
-    if !snapshot.cuda_preliminary {
+    if !snapshot.cuda_driver {
         return Recommendation::CpuFp32;
     }
     if vram_mib >= VRAM_FP32_MIN_MIB {
@@ -327,19 +407,24 @@ flags\t\t: fpu vme";
     // --- ldconfig / каталоги -------------------------------------------------
 
     #[test]
-    fn ldconfig_detects_cuda_entries() {
+    fn ldconfig_driver_and_libs_split() {
         let output = "\
 \tlibacl.so.1 (libc6,x86-64) => /lib/x86_64-linux-gnu/libacl.so.1
 \tlibcuda.so.1 (libc6,x86-64) => /usr/lib/x86_64-linux-gnu/libcuda.so.1
 \tlibcublas.so.12 (libc6,x86-64) => /usr/local/cuda/lib64/libcublas.so.12";
-        assert!(parse_ldconfig_cuda(output));
+        assert!(parse_ldconfig_entry(output, "libcuda.so"));
+        assert!(parse_ldconfig_entry(output, "libcublas"));
+        // Драйвер есть, системных библиотек нет (и наоборот) — независимые факты.
+        assert!(parse_ldconfig_entry(output, "libcuda.so"));
+        assert!(!parse_ldconfig_entry("\tlibcuda.so.1 …\n", "libcublas"));
+        assert!(!parse_ldconfig_entry("\tlibcublas.so.12 …\n", "libcuda.so"));
     }
 
     #[test]
     fn ldconfig_without_cuda_is_negative() {
         let output = "\tlibacl.so.1 (libc6,x86-64) => /lib/x86_64-linux-gnu/libacl.so.1\n";
-        assert!(!parse_ldconfig_cuda(output));
-        assert!(!parse_ldconfig_cuda(""));
+        assert!(!parse_ldconfig_entry(output, "libcuda.so"));
+        assert!(!parse_ldconfig_entry("", "libcublas"));
     }
 
     #[test]
@@ -357,11 +442,14 @@ flags\t\t: fpu vme";
     }
 
     #[test]
-    fn dir_scan_finds_fake_libcuda() {
+    fn dir_scan_finds_fake_libcuda_and_cublas() {
         let dir = temp_dir("cuda");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("libcuda.so.1"), b"fake").unwrap();
-        assert!(dir_has_cuda_lib(&dir));
+        assert!(dir_has_lib(&dir, "libcuda.so"));
+        assert!(!dir_has_lib(&dir, "libcublas"));
+        std::fs::write(dir.join("libcublas.so.12"), b"fake").unwrap();
+        assert!(dir_has_lib(&dir, "libcublas"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -369,8 +457,8 @@ flags\t\t: fpu vme";
     fn dir_scan_negative_for_empty_and_missing() {
         let dir = temp_dir("cuda_empty");
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(!dir_has_cuda_lib(&dir));
-        assert!(!dir_has_cuda_lib(&temp_dir("cuda_absent")));
+        assert!(!dir_has_lib(&dir, "libcuda.so"));
+        assert!(!dir_has_lib(&temp_dir("cuda_absent"), "libcuda.so"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -395,13 +483,58 @@ flags\t\t: fpu vme";
         assert_eq!(info.size_gb, None);
     }
 
+    // --- CudaInstall / cuda_installed_full ------------------------------------
+
+    fn installed_libs(names: &[&str]) -> Vec<InstalledLib> {
+        names
+            .iter()
+            .map(|name| InstalledLib { name: (*name).to_string(), version: "1.0".into() })
+            .collect()
+    }
+
+    #[test]
+    fn installed_full_requires_all_four_components() {
+        let mut snap = DeviceSnapshot::default();
+        assert!(!snap.cuda_installed_full()); // Absent
+        snap.cuda_install = CudaInstall::Installed(installed_libs(&["cuda_cudart"]));
+        assert!(!snap.cuda_installed_full());
+        snap.cuda_install = CudaInstall::Installed(installed_libs(&[
+            "cuda_cudart",
+            "cublas",
+            "curand",
+            "cudnn",
+        ]));
+        assert!(snap.cuda_installed_full());
+        // Порядок в манифесте не важен для полноты.
+        snap.cuda_install = CudaInstall::Installed(installed_libs(&[
+            "cudnn",
+            "curand",
+            "cublas",
+            "cuda_cudart",
+        ]));
+        assert!(snap.cuda_installed_full());
+    }
+
+    #[test]
+    fn libs_available_manifest_or_system() {
+        let mut snap = DeviceSnapshot::default();
+        assert!(!snap.cuda_libs_available());
+        snap.cuda_libs_system = true;
+        assert!(snap.cuda_libs_available());
+        snap.cuda_libs_system = false;
+        snap.cuda_install = CudaInstall::Installed(installed_libs(&["cuda_cudart"]));
+        assert!(snap.cuda_libs_available());
+    }
+
     // --- recommend ------------------------------------------------------------
 
-    fn snapshot(gpu: Option<DeviceGpu>, cuda: bool) -> DeviceSnapshot {
+    fn snapshot(gpu: Option<DeviceGpu>, driver: bool) -> DeviceSnapshot {
         DeviceSnapshot {
             cpu: CpuInfo { model: Some("CPU".into()), cores: 8 },
             gpu,
-            cuda_preliminary: cuda,
+            cuda_driver: driver,
+            cuda_libs_system: false,
+            cuda_install: CudaInstall::Absent,
             model: ModelInfo { path: PathBuf::from("m.onnx"), present: true, size_gb: Some(1.0) },
         }
     }
@@ -425,10 +558,18 @@ flags\t\t: fpu vme";
     }
 
     #[test]
-    fn reco_cpu_without_cuda_even_with_gpu() {
+    fn reco_cpu_without_driver_even_with_gpu() {
         // nvidia-smi работает, libcuda нет → CUDA EP не поднимется.
         let gpu = DeviceGpu { name: "RTX 4090".into(), vram_mib: Some(24564) };
         assert_eq!(recommend(&snapshot(Some(gpu), false)), Recommendation::CpuFp32);
+    }
+
+    #[test]
+    fn reco_ignores_missing_libs_matrix_unchanged() {
+        // Драйвер есть, библиотек нет → матрица НЕ меняется (подпись «после
+        // установки библиотек» — забота UI, не recommend).
+        let gpu = DeviceGpu { name: "RTX 4090".into(), vram_mib: Some(24564) };
+        assert_eq!(recommend(&snapshot(Some(gpu), true)), Recommendation::CudaFp32);
     }
 
     #[test]
@@ -449,8 +590,14 @@ flags\t\t: fpu vme";
         fn nvidia_gpu(&self) -> Option<DeviceGpu> {
             Some(DeviceGpu { name: "RTX 4090".into(), vram_mib: Some(24564) })
         }
-        fn cuda_libraries(&self) -> bool {
+        fn cuda_driver(&self) -> bool {
             true
+        }
+        fn cuda_system_libs(&self) -> bool {
+            false
+        }
+        fn cuda_manifest(&self) -> Option<Vec<InstalledLib>> {
+            Some(installed_libs(&["cuda_cudart", "cublas", "curand", "cudnn"]))
         }
         fn model_path(&self) -> PathBuf {
             PathBuf::from("/nonexistent/model.onnx")
@@ -462,31 +609,98 @@ flags\t\t: fpu vme";
         let snap = collect(&MockSource);
         assert_eq!(snap.cpu.cores, 2);
         assert_eq!(snap.gpu.as_ref().unwrap().name, "RTX 4090");
-        assert!(snap.cuda_preliminary);
+        assert!(snap.cuda_driver);
+        assert!(!snap.cuda_libs_system);
+        assert_eq!(
+            snap.cuda_install,
+            CudaInstall::Installed(installed_libs(&[
+                "cuda_cudart",
+                "cublas",
+                "curand",
+                "cudnn"
+            ]))
+        );
+        assert!(snap.cuda_installed_full());
         assert!(!snap.model.present);
         assert_eq!(recommend(&snap), Recommendation::CudaFp32);
     }
 
     #[test]
-    fn collect_tolerates_unreadable_cpuinfo() {
-        struct NoCpu;
-        impl DeviceSource for NoCpu {
+    fn collect_without_manifest_is_absent() {
+        struct NoManifest;
+        impl DeviceSource for NoManifest {
             fn cpuinfo(&self) -> Option<String> {
                 None
             }
             fn nvidia_gpu(&self) -> Option<DeviceGpu> {
                 None
             }
-            fn cuda_libraries(&self) -> bool {
+            fn cuda_driver(&self) -> bool {
                 false
+            }
+            fn cuda_system_libs(&self) -> bool {
+                false
+            }
+            fn cuda_manifest(&self) -> Option<Vec<InstalledLib>> {
+                None
             }
             fn model_path(&self) -> PathBuf {
                 PathBuf::from("/nonexistent.onnx")
             }
         }
-        let snap = collect(&NoCpu);
+        let snap = collect(&NoManifest);
         assert_eq!(snap.cpu, CpuInfo::default());
         assert_eq!(snap.gpu, None);
-        assert!(!snap.cuda_preliminary);
+        assert!(!snap.cuda_driver);
+        assert_eq!(snap.cuda_install, CudaInstall::Absent);
+    }
+
+    // --- manifest_libs: реальный манифест во временном каталоге -----------------
+
+    #[test]
+    fn manifest_libs_reads_written_manifest() {
+        use crate::install::{Manifest, ManifestComponent, ManifestFile, ManifestMeta};
+        let dir = temp_dir("manifest_read");
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = Manifest {
+            install: ManifestMeta {
+                installed_unix: 0,
+                total_bytes: 10,
+                installer_version: "t".into(),
+            },
+            components: vec![
+                ManifestComponent {
+                    name: "cuda_cudart".into(),
+                    version: "12.9.79".into(),
+                    url: String::new(),
+                    sha256: None,
+                    size: 4,
+                    files: vec![ManifestFile {
+                        path: "lib/libcudart.so.12".into(),
+                        size: 4,
+                    }],
+                },
+                ManifestComponent {
+                    name: "cublas".into(),
+                    version: "12.9.1".into(),
+                    url: String::new(),
+                    sha256: None,
+                    size: 6,
+                    files: vec![ManifestFile { path: "lib/libcublas.so.12".into(), size: 6 }],
+                },
+            ],
+        };
+        manifest.write(&dir).unwrap();
+        let libs = manifest_libs(&dir).unwrap();
+        assert_eq!(
+            libs,
+            vec![
+                InstalledLib { name: "cuda_cudart".into(), version: "12.9.79".into() },
+                InstalledLib { name: "cublas".into(), version: "12.9.1".into() },
+            ]
+        );
+        // Нет манифеста → None.
+        assert_eq!(manifest_libs(&temp_dir("manifest_absent")), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
