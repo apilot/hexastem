@@ -17,7 +17,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::canvas::{Canvas, Painter, Shape};
-use ratatui::widgets::{Block, BorderType, Cell, Paragraph, Row, Table, TableState, Widget, Wrap};
+use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table, TableState, Widget};
 use ratatui::Frame;
 
 use crate::dedup::{KeeperReason, PairReport};
@@ -1579,6 +1579,12 @@ pub fn render_confirm(frame: &mut Frame, area: Rect, t: &Theme, tr: &StrTable) {
 /// «Устройства»): состав и объёмы — из плана (не хардкод), честный
 /// дисклеймер про сеть/NVIDIA/манифест. Enter=установить, Esc=отмена —
 /// клавиши разбирает `App` (модальная фаза установщика).
+///
+/// Геометрия по содержимому: ширина — самая длинная строка состава + рамки и
+/// паддинги (зажата в [40; 90% ширины экрана]), высота — точное число строк
+/// после переноса по словам длинных строк («Куда:», дисклеймер). Область
+/// попапа перед рендером очищается ([`Clear`]) — иначе сквозь него
+/// просвечивает панель устройств (паттерн popup.rs).
 pub fn render_install_confirm(
     frame: &mut Frame,
     area: Rect,
@@ -1586,16 +1592,6 @@ pub fn render_install_confirm(
     t: &Theme,
     tr: &StrTable,
 ) {
-    let popup = centered(area, 74, 60);
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(filled(t))
-        .title(tr.install_popup_title);
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
-    if inner.is_empty() {
-        return;
-    }
     let total = (tr.fmt_size)(plan.total_bytes());
     let mut lines = vec![Line::from(Span::styled(tr.install_components, header(t)))];
     for comp in plan.components() {
@@ -1605,19 +1601,101 @@ pub fn render_install_confirm(
         ]));
     }
     lines.push(Line::from(Span::styled((tr.install_total)(&total), filled(t))));
-    if let Ok(dir) = crate::install::cuda12_install_dir() {
-        lines.push(Line::from(Span::styled(
-            (tr.install_dest)(&dir.to_string_lossy()),
-            dim(t),
-        )));
+    // «Куда:» с длинным путём может не влезть — переносится, как дисклеймер.
+    let dest = crate::install::cuda12_install_dir()
+        .ok()
+        .map(|dir| (tr.install_dest)(&dir.to_string_lossy()));
+
+    // Ширина: контент + рамки/паддинги, зажим [40; 90% экрана] и не шире экрана.
+    let content_w = lines.iter().map(Line::width).max().unwrap_or(0);
+    let dest_w = dest.as_deref().map(|text| text.chars().count()).unwrap_or(0);
+    let width = (content_w.max(dest_w) + POPUP_PADDING_TOTAL)
+        .max(MIN_POPUP_WIDTH)
+        .min((area.width * 9 / 10) as usize)
+        .max(40.min(area.width) as usize)
+        .min(area.width as usize);
+
+    // Высота: точное число строк после переноса по словам — без обрезки.
+    let text_w = width.saturating_sub(POPUP_PADDING_TOTAL).max(1);
+    let dest_rows = dest.as_deref().map(|text| word_wrap(text, text_w)).unwrap_or_default();
+    let disc_rows = word_wrap(&(tr.install_disclaimer)(&total), text_w);
+    let height = (2
+        + lines.len()
+        + dest_rows.len()
+        + 1 // пустая строка перед дисклеймером
+        + disc_rows.len()
+        + 1 // «требуется сеть»
+        + 1 // пустая строка перед подсказкой
+        + 1 // подсказка
+    )
+    .min(area.height as usize) as u16;
+
+    let popup = Rect {
+        x: area.x + area.width.saturating_sub(width as u16) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width: width as u16,
+        height,
+    };
+    frame.render_widget(Clear, popup);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(filled(t))
+        .title(tr.install_popup_title)
+        .style(Style::new().bg(t.bg).fg(t.fg));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.is_empty() {
+        return;
     }
-    lines.push(Line::from(String::new()));
-    lines.push(Line::from((tr.install_disclaimer)(&total)));
+    lines.extend(dest_rows.iter().map(|row| Line::from(Span::styled(row.clone(), dim(t)))));
+    lines.push(Line::default());
+    lines.extend(disc_rows.iter().map(|row| Line::from(Span::styled(row.clone(), dim(t)))));
     lines.push(Line::from(Span::styled(tr.install_network, Style::new().fg(t.warn))));
-    lines.push(Line::from(String::new()));
-    lines.push(Line::from(Span::styled(tr.install_confirm_hints, hint(t))));
-    // Длинные строки (дисклеймер, путь назначения) переносятся — попап узкий.
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(tr.install_confirm_hints, accent(t))));
+    // Текстовая зона: боковой паддинг внутри рамки (вертикальный — как в popup.rs).
+    let text_area = Rect { x: inner.x + 1, width: inner.width.saturating_sub(2), ..inner };
+    frame.render_widget(Paragraph::new(lines), text_area);
+}
+
+/// Горизонтальный запас попапа установки: рамка (2) + боковые паддинги (2).
+const POPUP_PADDING_TOTAL: usize = 4;
+/// Минимальная ширина попапа установки (уже — нечитаемо).
+const MIN_POPUP_WIDTH: usize = 40;
+
+/// Перенос текста по словам на ширину `width`: жадная упаковка пробелом-
+/// разделённых слов; слово шире строки (путь без пробелов) — добивает
+/// текущую строку своей головой и режется на целые строки. Возвращает
+/// строки с длиной ≤ `width` — высота попапа по ним точна по построению.
+fn word_wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut rows: Vec<String> = Vec::new();
+    let mut row = String::new();
+    for word in text.split(' ') {
+        let len = word.chars().count();
+        if len > width {
+            if !row.is_empty() && row.chars().count() + 1 < width {
+                row.push(' ');
+            }
+            let head: String = word.chars().take(width - row.chars().count()).collect();
+            row.push_str(&head);
+            rows.push(std::mem::take(&mut row));
+            let rest: Vec<char> = word.chars().skip(head.chars().count()).collect();
+            rows.extend(rest.chunks(width).map(|chunk| chunk.iter().collect()));
+        } else if row.chars().count() + len + usize::from(!row.is_empty()) > width {
+            rows.push(std::mem::take(&mut row));
+            row.push_str(word);
+        } else {
+            if !row.is_empty() {
+                row.push(' ');
+            }
+            row.push_str(word);
+        }
+    }
+    if !row.is_empty() {
+        rows.push(row);
+    }
+    rows
 }
 
 /// Центрированный прямоугольник в процентах от площади (паттерн popup.rs).
@@ -3051,9 +3129,9 @@ mod tests {
         assert!(text.contains("сеть недоступна"), "ошибка видна текстом");
     }
 
-    #[test]
-    fn install_confirm_popup_renders_plan_components_and_disclaimer() {
-        let plan = InstallPlan::from_components(vec![
+    /// Фикстура плана установки: два компонента, суммарно ~891 МиБ.
+    fn install_plan_fixture() -> InstallPlan {
+        InstallPlan::from_components(vec![
             crate::install::ComponentPlan {
                 name: "cuda_cudart".into(),
                 version: "12.9.79".into(),
@@ -3068,7 +3146,12 @@ mod tests {
                 size: 933_000_000, // ~890 МиБ
                 sha256: None,
             },
-        ]);
+        ])
+    }
+
+    #[test]
+    fn install_confirm_popup_renders_plan_components_and_disclaimer() {
+        let plan = install_plan_fixture();
         let terminal =
             render_frame(100, 30, |f, area| render_install_confirm(f, area, &plan, t(), tr()));
         let text = buffer_text(&terminal);
@@ -3080,11 +3163,72 @@ mod tests {
         assert!(text.contains("Всего: ~891 МиБ"), "сумма из плана: {text}");
         assert!(text.contains("Куда: "), "каталог установки");
         assert!(text.contains("manifest.toml"), "файл манифеста в назначении");
-        // Длинный дисклеймер переносится — проверяем начало и конец фразы.
-        assert!(text.contains("hexastem скачает 891 МиБ"), "начало дисклеймера");
-        assert!(text.contains("манифест установки"), "конец дисклеймера");
+        // Длинный дисклеймер переносится по словам (слова не рвутся) —
+        // начало и хвост присутствуют в кадре целиком.
+        assert!(text.contains("hexastem скачает 891 МиБ"), "начало дисклеймера: {text}");
+        assert!(
+            text.contains("манифест") && text.contains("установки"),
+            "хвост дисклеймера: {text}"
+        );
         assert!(text.contains("требуется сеть"));
         assert!(text.contains("Enter — установить · Esc — отмена"));
+    }
+
+    /// Фон не просвечивает: подложка-строка на всей площади экрана, попап
+    /// очищает свою область ([`Clear`]) — в его центре подложки быть не должно.
+    #[test]
+    fn install_confirm_clears_backdrop_under_popup() {
+        let plan = install_plan_fixture();
+        let backdrop = "ФОН".repeat(40); // 120 символов — шире тестового экрана
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|frame| {
+                let rows: Vec<Line> =
+                    (0..frame.area().height).map(|_| Line::from(backdrop.clone())).collect();
+                frame.render_widget(Paragraph::new(rows), frame.area());
+                render_install_confirm(frame, frame.area(), &plan, t(), tr());
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        // Центр 100×30 заведомо внутри попапа: ширина ≥ 40 (x ∈ [30..70] и шире),
+        // высота ≥ 13, центрирование ⇒ область 45..55 × 13..16 всегда внутренняя.
+        for y in 13..17 {
+            for x in 45..56 {
+                assert_ne!(buffer[(x, y)].symbol(), "Ф", "фон просвечивает в ({x}, {y})");
+            }
+        }
+    }
+
+    /// Узкий экран: дисклеймер заведомо шире попапа — переносится по словам
+    /// и виден целиком (хвост в кадре); ничего не обрезано и не наложено:
+    /// сетевая строка и подсказка на месте после перенесённых строк.
+    #[test]
+    fn install_confirm_wraps_long_disclaimer_without_clipping() {
+        let plan = install_plan_fixture();
+        let terminal =
+            render_frame(46, 24, |f, area| render_install_confirm(f, area, &plan, t(), tr()));
+        let text = buffer_text(&terminal);
+        assert!(text.contains("hexastem скачает 891 МиБ"), "начало дисклеймера: {text}");
+        assert!(text.contains("установки"), "хвост дисклеймера виден: {text}");
+        assert!(text.contains("требуется сеть"), "строка сети на месте: {text}");
+        assert!(
+            text.contains("Enter — установить · Esc — отмена"),
+            "подсказка не вытеснена переносом: {text}"
+        );
+    }
+
+    /// Перенос по словам: жадная упаковка без разрыва слов; слово шире
+    /// строки (путь без пробелов) режется жёстко; вырожденная ширина — без паники.
+    #[test]
+    fn word_wrap_packs_words_and_hard_splits_overlong_tokens() {
+        assert_eq!(word_wrap("альфа бета", 10), vec!["альфа бета"]);
+        assert_eq!(word_wrap("альфа бета гамма", 11), vec!["альфа бета", "гамма"]);
+        assert_eq!(word_wrap("альфа бета гамма", 6), vec!["альфа", "бета", "гамма"]);
+        assert_eq!(
+            word_wrap("/very/long/path/without/spaces", 9),
+            vec!["/very/lon", "g/path/wi", "thout/spa", "ces"]
+        );
+        assert_eq!(word_wrap("abc", 1), vec!["a", "b", "c"]);
     }
 
     #[test]
