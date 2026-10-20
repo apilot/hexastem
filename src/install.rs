@@ -1,0 +1,925 @@
+//! Установщик CUDA-зависимостей: официальный NVIDIA redist → `~/.local/share/hexastem/cuda12/`.
+//!
+//! Пайплайн (см. `docs/tasks/2026-10-20-cuda-deps-installer.md`): редист-JSON
+//! (<https://developer.download.nvidia.com/compute/cuda/redist/…> и
+//! <https://developer.download.nvidia.com/compute/cudnn/redist/…>) → план
+//! компонентов ([cuda_cudart, libcublas, libcurand, cudnn]) → потоковое
+//! скачивание `.tar.xz` ([`download_with_progress`], ureq+rustls, без openssl)
+//! → распаковка только `lib/*.so*` ([`unpack_so_files`], tar+xz2) →
+//! манифест [`Manifest`] рядом с библиотеками.
+//!
+//! Движок затем делает preload этих библиотек по полным путям
+//! ([`crate::engine::ort_session::preload_cuda_libs`]) — soname'ы уже в
+//! памяти к моменту загрузки CUDA-провайдера ORT; LD_LIBRARY_PATH и sudo
+//! не нужны.
+//!
+//! Честно вне скоупа E1: проверка sha256 (хэш из JSON сохраняется в манифесте
+//! для будущей верификации), резюм докачки, удаление старой установки.
+
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Deserialize;
+
+use crate::error::AppError;
+
+/// CUDA-редист: линейка 12.x (живой URL проверен 2026-10-20, HTTP 200).
+pub const CUDA_REDIST_JSON_URL: &str =
+    "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.9.1.json";
+/// База для `relative_path` из CUDA-редист-JSON.
+pub const CUDA_REDIST_BASE_URL: &str = "https://developer.download.nvidia.com/compute/cuda/redist/";
+/// cuDNN-редист: свежая 9.x (живой URL проверен 2026-10-20, HTTP 200).
+pub const CUDNN_REDIST_JSON_URL: &str =
+    "https://developer.download.nvidia.com/compute/cudnn/redist/redistrib_9.10.2.json";
+/// База для `relative_path` из cuDNN-редист-JSON.
+pub const CUDNN_REDIST_BASE_URL: &str =
+    "https://developer.download.nvidia.com/compute/cudnn/redist/";
+
+/// Имя подкаталога в `$XDG_DATA_HOME` (по умолчанию `~/.local/share`).
+const INSTALL_SUBDIR: &str = "hexastem/cuda12";
+/// Имя файла манифеста в корне установки.
+pub const MANIFEST_FILE: &str = "manifest.toml";
+
+/// Компонент плана установки CUDA EP (порядок = порядок preload).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComponentKind {
+    /// CUDA Runtime (libcudart.so.12) — грузится первым при preload.
+    Cudart,
+    /// cuBLAS + cuBLASLt (12.x) — NEEDED у CUDA-провайдера ORT.
+    Cublas,
+    /// cuRAND (10.x) — NEEDED у CUDA-провайдера ORT.
+    Curand,
+    /// cuDNN 9.x (cuda12-вариант тарболла) — грузится ORT в рантайме.
+    Cudnn,
+}
+
+impl ComponentKind {
+    /// Полный план для CUDA EP: порядок фиксирован (cudart первым).
+    pub const ALL: [ComponentKind; 4] = [
+        ComponentKind::Cudart,
+        ComponentKind::Cublas,
+        ComponentKind::Curand,
+        ComponentKind::Cudnn,
+    ];
+
+    /// Ключи компонента в редист-JSON: разные поколения JSON используют
+    /// разные имена (в 12.9.1 — `libcublas`, в старых — `cublas`).
+    fn json_keys(self) -> &'static [&'static str] {
+        match self {
+            ComponentKind::Cudart => &["cuda_cudart", "cudart"],
+            ComponentKind::Cublas => &["cublas", "libcublas", "cuda_cublas"],
+            ComponentKind::Curand => &["curand", "libcurand", "cuda_curand"],
+            ComponentKind::Cudnn => &["cudnn"],
+        }
+    }
+
+    /// Какой редист-JSON содержит компонент.
+    fn redist(self) -> Redist {
+        match self {
+            ComponentKind::Cudnn => Redist::Cudnn,
+            _ => Redist::Cuda,
+        }
+    }
+}
+
+/// Какой редист-JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Redist {
+    Cuda,
+    Cudnn,
+}
+
+impl Redist {
+    fn json_url(self) -> &'static str {
+        match self {
+            Redist::Cuda => CUDA_REDIST_JSON_URL,
+            Redist::Cudnn => CUDNN_REDIST_JSON_URL,
+        }
+    }
+
+    fn base_url(self) -> &'static str {
+        match self {
+            Redist::Cuda => CUDA_REDIST_BASE_URL,
+            Redist::Cudnn => CUDNN_REDIST_BASE_URL,
+        }
+    }
+}
+
+/// Ссылка на тарболл компонента для платформы (формат NVIDIA redist).
+///
+/// Реальные JSON неоднородны: у CUDA 12.9.1 поля лежат прямо в объекте
+/// платформы (`relative_path`/`sha256`/`size`, размер — СТРОКОЙ), у cuDNN 9.x
+/// внутри платформы варианты `cuda11`/`cuda12`. Поля `Option` + ручной выбор
+/// варианта покрывают оба формата (и легаси-обёртку `archive` на всякий случай).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+struct PlatformRef {
+    #[serde(default)]
+    relative_path: Option<String>,
+    #[serde(default)]
+    sha256: Option<String>,
+    /// Размер в байтах; NVIDIA отдаёт и строкой, и числом — [`de_lenient_u64`].
+    #[serde(default, deserialize_with = "de_lenient_u64")]
+    size: Option<u64>,
+    /// Легаси-формат: метаданные внутри `"archive": {…}`.
+    #[serde(default)]
+    archive: Option<Box<PlatformRef>>,
+    /// Вариант под CUDA 11 (формат cuDNN 9.x).
+    #[serde(default)]
+    cuda11: Option<Box<PlatformRef>>,
+    /// Вариант под CUDA 12 (формат cuDNN 9.x) — предпочтителен.
+    #[serde(default)]
+    cuda12: Option<Box<PlatformRef>>,
+}
+
+impl PlatformRef {
+    /// Разрешает фактическую ссылку: cuda12-вариант → легаси-archive → поля
+    /// прямо в объекте. `Err`, если тарболла для CUDA 12 здесь нет.
+    fn resolve(self) -> Result<(String, Option<String>, Option<u64>), AppError> {
+        let PlatformRef {
+            relative_path,
+            sha256,
+            size,
+            archive,
+            cuda12,
+            ..
+        } = self;
+        // Порядок выбора: явный cuda12 → archive-обёртка → поля самого объекта
+        // (cuda11 осознанно отбрасывается — нам нужен только CUDA 12).
+        let direct = PlatformRef {
+            relative_path,
+            sha256,
+            size,
+            archive: None,
+            cuda11: None,
+            cuda12: None,
+        };
+        let chosen = cuda12.map(|r| *r).or(archive.map(|r| *r)).unwrap_or(direct);
+        // Деструктуризация: sha256 не участвует в match — не перемещается.
+        let PlatformRef {
+            relative_path,
+            sha256,
+            size,
+            ..
+        } = chosen;
+        match (relative_path, size) {
+            (Some(rel), size) => Ok((rel, sha256, size)),
+            // Только cuda11 без cuda12 — этот JSON не подходит под CUDA 12.
+            (None, _) => Err(AppError::Install(
+                "в редист-JSON нет тарболла для CUDA 12 (нет relative_path)".to_string(),
+            )),
+        }
+    }
+}
+
+/// Размер из JSON: NVIDIA пишет и строкой (`"89582256"`), и числом.
+fn de_lenient_u64<'de, D>(de: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(de)?;
+    match v {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Number(n) => Ok(n.as_u64()),
+        serde_json::Value::String(s) => s.trim().parse::<u64>().map(Some).map_err(|_| {
+            serde::de::Error::invalid_value(
+                serde::de::Unexpected::Str(&s),
+                &"десятичное число байтов",
+            )
+        }),
+        other => Err(serde::de::Error::custom(format!(
+            "размер: ожидалась строка или число, получено {other}"
+        ))),
+    }
+}
+
+/// Один компонент плана: где взять и сколько ждать.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComponentPlan {
+    /// Каноническое имя (ключ в редист-JSON, как в 12.9.1: `cuda_cudart`…).
+    pub name: String,
+    /// Версия компонента из JSON (например, `12.9.1.4`).
+    pub version: String,
+    /// Полный URL тарболла (база редиста + `relative_path`).
+    pub url: String,
+    /// Размер из JSON, байт; `0` — если JSON не дал (уточнится Content-Length).
+    pub size: u64,
+    /// sha256 из JSON (сохраняется в манифест; верификация — вне скоупа E1).
+    pub sha256: Option<String>,
+}
+
+/// План установки: компоненты в порядке preload + суммарный объём.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InstallPlan {
+    components: Vec<ComponentPlan>,
+}
+
+impl InstallPlan {
+    /// Компоненты в порядке установки/preload.
+    pub fn components(&self) -> &[ComponentPlan] {
+        &self.components
+    }
+
+    /// Суммарный байт по плану (размеры из JSON; `0`-заглушки не учитываются —
+    /// реальные суммы после Content-Length считает вызывающий код).
+    pub fn total_bytes(&self) -> u64 {
+        self.components.iter().map(|c| c.size).sum()
+    }
+}
+
+/// Строит план из текстов двух редист-JSON (чистая функция, БЕЗ сети).
+///
+/// # Errors
+/// [`AppError::Install`]: JSON не парсится, компонент не найден (все
+/// ключи-кандидаты), у компонента нет `linux-x86_64`/CUDA-12 тарболла.
+pub fn build_cuda12_plan(cuda_json: &str, cudnn_json: &str) -> Result<InstallPlan, AppError> {
+    build_plan_with(cuda_json, cudnn_json, &ComponentKind::ALL)
+}
+
+/// То же с явным подмножеством компонентов (частичный план — для тестов и
+/// будущего «докачать только недостающее»).
+///
+/// # Errors
+/// [`AppError::Install`] — как [`build_cuda12_plan`].
+pub fn build_plan_with(
+    cuda_json: &str,
+    cudnn_json: &str,
+    kinds: &[ComponentKind],
+) -> Result<InstallPlan, AppError> {
+    // Каждый JSON парсим один раз, лениво (частичный план может не требовать cuDNN).
+    let mut caches: [Option<serde_json::Value>; 2] = [None, None];
+    let mut components = Vec::with_capacity(kinds.len());
+    for kind in kinds {
+        let redist = kind.redist();
+        let slot = &mut caches[match redist {
+            Redist::Cuda => 0,
+            Redist::Cudnn => 1,
+        }];
+        if slot.is_none() {
+            let text = match redist {
+                Redist::Cuda => cuda_json,
+                Redist::Cudnn => cudnn_json,
+            };
+            let parsed: serde_json::Value = serde_json::from_str(text).map_err(|e| {
+                AppError::Install(format!("редист-JSON {}: {e}", redist.json_url()))
+            })?;
+            *slot = Some(parsed);
+        }
+        let json = slot.as_ref().expect("кэш заполнен выше");
+        components.push(extract_component(json, redist, *kind)?);
+    }
+    Ok(InstallPlan { components })
+}
+
+/// Достаёт компонент из редист-JSON: ключи-кандидаты → `linux-x86_64` →
+/// разрешение варианта → URL.
+fn extract_component(
+    json: &serde_json::Value,
+    redist: Redist,
+    kind: ComponentKind,
+) -> Result<ComponentPlan, AppError> {
+    let keys = kind.json_keys();
+    let comp = keys.iter().find_map(|k| json.get(k)).ok_or_else(|| {
+        AppError::Install(format!(
+            "в редист-JSON нет ни одного ключа компонента {keys:?} \
+                 (установка невозможна)"
+        ))
+    })?;
+    let version = comp
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    let platform = comp
+        .get("linux-x86_64")
+        .ok_or_else(|| {
+            AppError::Install(format!(
+                "у компонента {:?} версии {version} нет linux-x86_64",
+                keys[0]
+            ))
+        })?
+        .clone();
+    let pref: PlatformRef = serde_json::from_value(platform).map_err(|e| {
+        AppError::Install(format!("компонент {:?}: формат платформы: {e}", keys[0]))
+    })?;
+    let (relative_path, sha256, size) = pref
+        .resolve()
+        .map_err(|e| AppError::Install(format!("компонент {:?} версии {version}: {e}", keys[0])))?;
+    let name = keys[0].to_string();
+    Ok(ComponentPlan {
+        name,
+        version,
+        url: format!("{}{}", redist.base_url(), relative_path),
+        size: size.unwrap_or(0),
+        sha256,
+    })
+}
+
+/// Каталог установки по умолчанию: `$XDG_DATA_HOME/hexastem/cuda12`
+/// (или `~/.local/share/hexastem/cuda12`). Без внешних dirs-крейтов.
+///
+/// # Errors
+/// Строка: не заданы ни `XDG_DATA_HOME`, ни `HOME`.
+pub fn cuda12_install_dir() -> Result<PathBuf, String> {
+    resolve_data_home(
+        std::env::var("XDG_DATA_HOME").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    )
+    .map(|base| base.join(INSTALL_SUBDIR))
+}
+
+/// Чистое ядро [`cuda12_install_dir`]: XDG → `~/.local/share` → Err.
+fn resolve_data_home(xdg: Option<&str>, home: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(xdg) = xdg.filter(|v| !v.trim().is_empty()) {
+        return Ok(PathBuf::from(xdg));
+    }
+    match home.filter(|v| !v.trim().is_empty()) {
+        Some(home) => Ok(PathBuf::from(home).join(".local/share")),
+        None => Err("не заданы XDG_DATA_HOME и HOME: некуда ставить CUDA-библиотеки".to_string()),
+    }
+}
+
+/// Скачивает `url` в `dest` потоково (чанки 64 КиБ), дёргая
+/// `on_progress(done, total)` после каждого чанка. `total` — Content-Length,
+/// `0` если сервер его не отдал. Возвращает фактически скачанные байты.
+///
+/// Таймауты: соединение 30 с, чтение тела 120 с на операцию (глобальный
+/// таймаут нельзя — тарболлы по ~1 ГБ на медленных каналах).
+///
+/// # Errors
+/// [`AppError::Install`]: HTTP-ошибки (в т.ч. 4xx/5xx — дефолт ureq),
+/// сетевые/таймаут-сбои, ошибка записи файла.
+pub fn download_with_progress(
+    url: &str,
+    dest: &Path,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<u64, AppError> {
+    let agent = http_agent();
+    let response = agent
+        .get(url)
+        .call()
+        .map_err(|e| AppError::Install(format!("скачивание {url}: {e}")))?;
+    let total = response
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+
+    let mut reader = response.into_body().into_reader();
+    let file = File::create(dest).map_err(|e| io_install(dest, "создать файл", e))?;
+    let mut out = BufWriter::new(file);
+    let mut chunk = [0u8; 64 * 1024];
+    let mut done: u64 = 0;
+    loop {
+        let n = reader
+            .read(&mut chunk)
+            .map_err(|e| AppError::Install(format!("скачивание {url}: чтение тела: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&chunk[..n])
+            .map_err(|e| io_install(dest, "запись", e))?;
+        done += n as u64;
+        on_progress(done, total);
+    }
+    out.flush().map_err(|e| io_install(dest, "flush", e))?;
+    Ok(done)
+}
+
+/// Мелкие текстовые ресурсы (редист-JSON) — тем же агентом, без прогресса.
+///
+/// # Errors
+/// [`AppError::Install`] — как [`download_with_progress`], плюс ошибка
+/// декодирования UTF-8.
+pub fn fetch_text(url: &str) -> Result<String, AppError> {
+    let agent = http_agent();
+    let response = agent
+        .get(url)
+        .call()
+        .map_err(|e| AppError::Install(format!("запрос {url}: {e}")))?;
+    response
+        .into_body()
+        .read_to_string()
+        .map_err(|e| AppError::Install(format!("чтение {url}: {e}")))
+}
+
+/// HTTP-агент: rustls (без openssl), таймауты, честный User-Agent.
+fn http_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(std::time::Duration::from_secs(30)))
+        .timeout_recv_body(Some(std::time::Duration::from_secs(120)))
+        .user_agent(concat!("hexastem/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .new_agent()
+}
+
+/// Распаковывает `.tar.xz` NVIDIA: берёт ТОЛЬКО `lib/*.so*` / `lib64/*.so*`,
+/// кладёт файлы плоско в `lib_dir` (имя файла = последний сегмент пути —
+/// path traversal исключён по построению), права 0755. Симлинки и не-`lib`
+/// записи пропускаются (soname-файлы `.so.12` — обычные файлы внутри архива).
+/// Возвращает список распакованных файлов (относительно корня установки).
+///
+/// # Errors
+/// [`AppError::Install`]: не читается xz/tar, ошибка записи файла.
+pub fn unpack_so_files(archive_path: &Path, lib_dir: &Path) -> Result<Vec<ManifestFile>, AppError> {
+    let file =
+        File::open(archive_path).map_err(|e| io_install(archive_path, "открыть архив", e))?;
+    let xz = xz2::read::XzDecoder::new(BufReader::new(file));
+    let mut archive = tar::Archive::new(xz);
+    let mut extracted = Vec::new();
+    let entries = archive.entries().map_err(|e| {
+        AppError::Install(format!("архив {}: таблица: {e}", archive_path.display()))
+    })?;
+    for entry in entries {
+        let mut entry = entry.map_err(|e| {
+            AppError::Install(format!("архив {}: запись: {e}", archive_path.display()))
+        })?;
+        if !entry.header().entry_type().is_file() {
+            continue; // каталоги и симлинки не переносим
+        }
+        let raw = entry.path().map_err(|e| {
+            AppError::Install(format!(
+                "архив {}: путь записи: {e}",
+                archive_path.display()
+            ))
+        })?;
+        let name = match keep_so_entry(&raw) {
+            Some(name) => name.to_string(),
+            None => continue,
+        };
+        let dest = lib_dir.join(&name);
+        let mut out = File::create(&dest).map_err(|e| io_install(&dest, "создать", e))?;
+        let size =
+            std::io::copy(&mut entry, &mut out).map_err(|e| io_install(&dest, "распаковка", e))?;
+        // 0755: библиотеки должны быть читаемы+исполнимы любым пользователем
+        // сессии (умолчания umask могут дать 0600).
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))
+            .map_err(|e| io_install(&dest, "chmod 0755", e))?;
+        extracted.push(ManifestFile {
+            path: format!("lib/{name}"),
+            size,
+        });
+    }
+    if extracted.is_empty() {
+        return Err(AppError::Install(format!(
+            "в архиве {} не найдено lib/*.so* — неожиданный формат",
+            archive_path.display()
+        )));
+    }
+    Ok(extracted)
+}
+
+/// Фильтр записей архива: есть сегмент `lib`/`lib64` И имя файла содержит
+/// `.so`. Возвращает плоское имя файла для lib_dir.
+fn keep_so_entry(path: &Path) -> Option<String> {
+    let has_lib = path
+        .components()
+        .any(|c| matches!(c, std::path::Component::Normal(seg) if seg == "lib" || seg == "lib64"));
+    let file_name = path.file_name()?.to_str()?;
+    (has_lib && file_name.contains(".so")).then(|| file_name.to_string())
+}
+
+/// Установка по плану: скачать каждый компонент во временный файл →
+/// распаковать `lib/*.so*` → в конце записать манифест. Прогресс —
+/// `on_progress(component_idx, done, total)` суммарно по компонентам.
+///
+/// # Errors
+/// [`AppError::Install`]/[`AppError::Io`]: любое скачивание/распаковка/запись.
+/// Промежуточные временные файлы удаляются по ходу; манифест появляется
+/// только после успеха всех компонентов (атомарность уровня «установлено всё»).
+pub fn install(
+    plan: &InstallPlan,
+    install_dir: &Path,
+    mut on_progress: impl FnMut(usize, u64, u64),
+) -> Result<Manifest, AppError> {
+    let lib_dir = install_dir.join("lib");
+    let tmp_dir = install_dir.join("tmp");
+    fs::create_dir_all(&lib_dir).map_err(|e| io_install(&lib_dir, "создать каталог", e))?;
+    fs::create_dir_all(&tmp_dir).map_err(|e| io_install(&tmp_dir, "создать каталог", e))?;
+
+    let mut manifest_components = Vec::with_capacity(plan.components().len());
+    for (idx, comp) in plan.components().iter().enumerate() {
+        let file_name = comp
+            .url
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("component.tar.xz");
+        let dest = tmp_dir.join(file_name);
+        // total: Content-Length приоритетнее; если сервер не дал — размер из JSON.
+        let fallback_total = comp.size;
+        let mut wrap = |done: u64, total: u64| {
+            let effective = if total == 0 { fallback_total } else { total };
+            on_progress(idx, done, effective);
+        };
+        let downloaded = download_with_progress(&comp.url, &dest, &mut wrap)?;
+        // Размер из JSON мог быть неточным — для манифеста верим факту скачивания.
+        let size = if downloaded > 0 {
+            downloaded
+        } else {
+            comp.size
+        };
+        let files = unpack_so_files(&dest, &lib_dir)?;
+        // Временный тарболл больше не нужен (лучшее усилие — не валим установку).
+        let _ = fs::remove_file(&dest);
+        manifest_components.push(ManifestComponent {
+            name: comp.name.clone(),
+            version: comp.version.clone(),
+            url: comp.url.clone(),
+            sha256: comp.sha256.clone(),
+            size,
+            files,
+        });
+    }
+    // Каталог tmp пуст → убрать (лучшее усилие).
+    let _ = fs::remove_dir(&tmp_dir);
+
+    let manifest = Manifest {
+        install: ManifestMeta {
+            installed_unix: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            total_bytes: manifest_components.iter().map(|c| c.size).sum(),
+            installer_version: env!("CARGO_PKG_VERSION").to_string(),
+        },
+        components: manifest_components,
+    };
+    manifest.write(install_dir)?;
+    Ok(manifest)
+}
+
+/// Ошибка файловой операции → [`AppError::Install`] с путём и действием.
+fn io_install(path: &Path, action: &str, source: std::io::Error) -> AppError {
+    AppError::Install(format!("{action} `{}`: {source}", path.display()))
+}
+
+/// Метаданные установки (таблица `[install]`).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ManifestMeta {
+    /// Дата установки (unix-секунды; без chrono-зависимости).
+    pub installed_unix: u64,
+    /// Суммарный размер скачанных тарболлов.
+    pub total_bytes: u64,
+    /// Версия hexastem, выполнившая установку.
+    pub installer_version: String,
+}
+
+/// Компонент в манифесте (одна запись `[[components]]`).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ManifestComponent {
+    /// Каноническое имя из редист-JSON (`cuda_cudart`, `libcublas`, …).
+    pub name: String,
+    /// Версия компонента.
+    pub version: String,
+    /// URL тарболла, из которого установлено.
+    pub url: String,
+    /// sha256 из редист-JSON (для будущей верификации).
+    pub sha256: Option<String>,
+    /// Размер скачанного тарболла, байт.
+    pub size: u64,
+    /// Распакованные библиотеки в ПОРЯДКЕ PRELOAD (cudart — первым).
+    pub files: Vec<ManifestFile>,
+}
+
+/// Файл библиотеки: путь относительно корня установки (`lib/libcudart.so.12`).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ManifestFile {
+    /// Путь относительно корня установки.
+    pub path: String,
+    /// Размер файла, байт.
+    pub size: u64,
+}
+
+/// Манифест установки: `manifest.toml` в корне `…/hexastem/cuda12/`.
+///
+/// Порядок `components`/`files` значим: движок грузит `.so` именно в этом
+/// порядке (cudart раньше cublas раньше cudnn).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Manifest {
+    pub install: ManifestMeta,
+    pub components: Vec<ManifestComponent>,
+}
+
+impl Manifest {
+    /// Пишет `manifest.toml` в корень установки.
+    ///
+    /// # Errors
+    /// [`AppError::Install`]: сериализация/запись.
+    pub fn write(&self, install_dir: &Path) -> Result<(), AppError> {
+        let body = toml::to_string_pretty(self)
+            .map_err(|e| AppError::Install(format!("манифест: сериализация: {e}")))?;
+        let path = install_dir.join(MANIFEST_FILE);
+        fs::write(&path, body).map_err(|e| io_install(&path, "запись манифеста", e))
+    }
+
+    /// Читает и парсит `manifest.toml` из корня установки.
+    ///
+    /// # Errors
+    /// [`AppError::Install`]: файл отсутствует, не читается или битый TOML.
+    pub fn read(install_dir: &Path) -> Result<Manifest, AppError> {
+        let path = install_dir.join(MANIFEST_FILE);
+        let body =
+            fs::read_to_string(&path).map_err(|e| io_install(&path, "чтение манифеста", e))?;
+        toml::from_str(&body)
+            .map_err(|e| AppError::Install(format!("манифест `{}`: формат: {e}", path.display())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // --- ФИКСТУРЫ: структура повторяет живые JSON 12.9.1 / 9.10.2
+    // (ключи libcublas/libcurand, размер СТРОКОЙ, у cuDNN варианты cuda11/cuda12).
+    const FIX_CUDA: &str = r#"{
+        "release_label": "12.9.1",
+        "cuda_cudart": {
+            "name": "CUDA Runtime (cudart)",
+            "version": "12.9.79",
+            "linux-x86_64": {
+                "relative_path": "cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-12.9.79-archive.tar.xz",
+                "sha256": "aaa1",
+                "size": "1500000"
+            }
+        },
+        "cublas": {
+            "name": "CUDA cuBLAS",
+            "version": "12.9.1.4",
+            "linux-x86_64": {
+                "relative_path": "libcublas/linux-x86_64/libcublas-linux-x86_64-12.9.1.4-archive.tar.xz",
+                "sha256": "bbb2",
+                "size": "933502976"
+            }
+        },
+        "libcurand": {
+            "name": "CUDA cuRAND",
+            "version": "10.3.10.19",
+            "linux-x86_64": {
+                "relative_path": "libcurand/linux-x86_64/libcurand-linux-x86_64-10.3.10.19-archive.tar.xz",
+                "sha256": "ccc3",
+                "size": "89582256"
+            }
+        }
+    }"#;
+
+    const FIX_CUDNN: &str = r#"{
+        "release_label": "9.10.2",
+        "cudnn": {
+            "name": "NVIDIA CUDA Deep Neural Network library",
+            "version": "9.10.2.21",
+            "linux-x86_64": {
+                "cuda11": {
+                    "relative_path": "cudnn/linux-x86_64/cudnn-linux-x86_64-9.10.2.21_cuda11-archive.tar.xz",
+                    "sha256": "old11",
+                    "size": "524954900"
+                },
+                "cuda12": {
+                    "relative_path": "cudnn/linux-x86_64/cudnn-linux-x86_64-9.10.2.21_cuda12-archive.tar.xz",
+                    "sha256": "new12",
+                    "size": "1003149584"
+                }
+            }
+        }
+    }"#;
+
+    #[test]
+    fn data_home_prefers_xdg() {
+        let got = resolve_data_home(Some("/data/custom"), Some("/home/u")).unwrap();
+        assert_eq!(got, PathBuf::from("/data/custom"));
+    }
+
+    #[test]
+    fn data_home_falls_back_to_home() {
+        let got = resolve_data_home(None, Some("/home/u")).unwrap();
+        assert_eq!(got, PathBuf::from("/home/u/.local/share"));
+        // Пустой XDG считается «не задан».
+        let got = resolve_data_home(Some("  "), Some("/home/u")).unwrap();
+        assert_eq!(got, PathBuf::from("/home/u/.local/share"));
+    }
+
+    #[test]
+    fn data_home_without_both_is_err() {
+        assert!(resolve_data_home(None, None).is_err());
+        assert!(resolve_data_home(Some(""), Some("")).is_err());
+    }
+
+    #[test]
+    fn plan_full_from_fixtures() {
+        let plan = build_cuda12_plan(FIX_CUDA, FIX_CUDNN).unwrap();
+        let names: Vec<&str> = plan.components().iter().map(|c| c.name.as_str()).collect();
+        // Порядок = порядок preload: cudart первым, cudnn последним.
+        // Каноническое имя = первый ключ-кандидат (стабильно между
+        // поколениями JSON: 12.9.1 зовёт компонент "libcublas", старые — "cublas").
+        assert_eq!(names, ["cuda_cudart", "cublas", "curand", "cudnn"]);
+        let cudart = &plan.components()[0];
+        assert_eq!(cudart.version, "12.9.79");
+        assert_eq!(cudart.size, 1_500_000);
+        assert_eq!(
+            cudart.url,
+            format!("{CUDA_REDIST_BASE_URL}cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-12.9.79-archive.tar.xz")
+        );
+        // Ключ-кандидат `cublas` найден в JSON напрямую, каноническое имя сохранено.
+        assert_eq!(plan.components()[1].name, "cublas");
+        // `libcurand` из JSON 12.9.1 нормализован к каноническому `curand`.
+        assert_eq!(plan.components()[2].name, "curand");
+        // cuDNN: выбран cuda12-вариант (не cuda11).
+        let cudnn = &plan.components()[3];
+        assert_eq!(cudnn.version, "9.10.2.21");
+        assert!(cudnn.url.ends_with("_cuda12-archive.tar.xz"));
+        assert_eq!(cudnn.size, 1_003_149_584);
+        assert_eq!(cudnn.sha256.as_deref(), Some("new12"));
+        // Сумма плана = сумма размеров компонентов.
+        assert_eq!(
+            plan.total_bytes(),
+            1_500_000 + 933_502_976 + 89_582_256 + 1_003_149_584
+        );
+    }
+
+    #[test]
+    fn plan_partial_subset_only() {
+        let plan = build_plan_with(
+            FIX_CUDA,
+            FIX_CUDNN,
+            &[ComponentKind::Cudart, ComponentKind::Cudnn],
+        )
+        .unwrap();
+        assert_eq!(plan.components().len(), 2);
+        assert_eq!(plan.components()[0].name, "cuda_cudart");
+        assert_eq!(plan.components()[1].name, "cudnn");
+    }
+
+    #[test]
+    fn plan_missing_component_is_error() {
+        // В CUDA-фикстуре нет cuDNN-ключа в cuDNN-JSON… наоборот: ищем cudnn в cuda-json.
+        let err = build_plan_with(FIX_CUDA, FIX_CUDA, &[ComponentKind::Cudnn]).unwrap_err();
+        assert!(matches!(err, AppError::Install(_)), "реально: {err}");
+        assert!(err.to_string().contains("cudnn"));
+    }
+
+    #[test]
+    fn plan_size_may_be_number_and_broken_json_is_error() {
+        // Числовой размер (не строка) — легально.
+        let json = r#"{ "cuda_cudart": { "version": "12.9.79",
+            "linux-x86_64": { "relative_path": "a/b.tar.xz", "size": 1500 } } }"#;
+        let plan = build_plan_with(json, FIX_CUDNN, &[ComponentKind::Cudart]).unwrap();
+        assert_eq!(plan.components()[0].size, 1500);
+        // Битый JSON — Install-ошибка.
+        let err = build_plan_with("{oops", FIX_CUDNN, &[ComponentKind::Cudart]).unwrap_err();
+        assert!(matches!(err, AppError::Install(_)));
+    }
+
+    #[test]
+    fn unpack_keeps_only_lib_so_files_with_0755() {
+        let root = std::env::temp_dir().join(format!("hexastem_unpack_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let archive_path = root.join("mini.tar.xz");
+        let lib_dir = root.join("out");
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        // Собираем мини-архив: lib/, lib64/, include/, README, симлинк.
+        let tar_xz = File::create(&archive_path).unwrap();
+        let enc = xz2::write::XzEncoder::new(tar_xz, 0);
+        let mut builder = tar::Builder::new(enc);
+        let add = |b: &mut tar::Builder<xz2::write::XzEncoder<File>>, path: &str, data: &[u8]| {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append_data(&mut h, path, data).unwrap();
+        };
+        add(&mut builder, "topdir/lib/libfake.so.1", b"FAKE_ELF_1");
+        add(
+            &mut builder,
+            "topdir/lib64/libfake64.so.2",
+            b"FAKE_ELF_2_LONGER",
+        );
+        add(
+            &mut builder,
+            "topdir/include/dont_copy.h",
+            b"#pragma once\n",
+        );
+        add(&mut builder, "topdir/LICENSE.txt", b"legal\n");
+        let mut h = tar::Header::new_gnu();
+        h.set_size(0);
+        h.set_entry_type(tar::EntryType::Symlink);
+        h.set_mode(0o777);
+        h.set_cksum();
+        builder
+            .append_data(&mut h, "topdir/lib/link.so", std::io::empty())
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+
+        let files = unpack_so_files(&archive_path, &lib_dir).unwrap();
+        let mut paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["lib/libfake.so.1", "lib/libfake64.so.2"]);
+
+        use std::os::unix::fs::PermissionsExt;
+        let f1 = lib_dir.join("libfake.so.1");
+        assert_eq!(fs::read(&f1).unwrap(), b"FAKE_ELF_1");
+        assert_eq!(
+            fs::metadata(&f1).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        let f2 = lib_dir.join("libfake64.so.2");
+        assert_eq!(fs::metadata(&f2).unwrap().len(), 17);
+        assert!(!lib_dir.join("dont_copy.h").exists());
+        assert!(!lib_dir.join("LICENSE.txt").exists());
+        assert!(!lib_dir.join("link.so").exists()); // симлинк пропущен
+                                                    // sizes в манифест-записях совпадают с фактом.
+        let by_name: std::collections::HashMap<_, _> =
+            files.iter().map(|f| (f.path.clone(), f.size)).collect();
+        assert_eq!(by_name["lib/libfake.so.1"], 10);
+        assert_eq!(by_name["lib/libfake64.so.2"], 17);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unpack_archive_without_so_is_error() {
+        let root =
+            std::env::temp_dir().join(format!("hexastem_unpack_empty_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let archive_path = root.join("empty.tar.xz");
+        let tar_xz = File::create(&archive_path).unwrap();
+        let enc = xz2::write::XzEncoder::new(tar_xz, 0);
+        let mut builder = tar::Builder::new(enc);
+        let mut h = tar::Header::new_gnu();
+        h.set_size(4);
+        h.set_mode(0o644);
+        h.set_cksum();
+        builder
+            .append_data(&mut h, "topdir/readme.txt", b"text".as_ref())
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+        let err = unpack_so_files(&archive_path, &root.join("out")).unwrap_err();
+        assert!(matches!(err, AppError::Install(_)), "реально: {err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manifest_round_trip() {
+        let root = std::env::temp_dir().join(format!("hexastem_manifest_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let manifest = Manifest {
+            install: ManifestMeta {
+                installed_unix: 1_760_000_000,
+                total_bytes: 2_027_858_020,
+                installer_version: "0.1.0".to_string(),
+            },
+            components: vec![ManifestComponent {
+                name: "cuda_cudart".to_string(),
+                version: "12.9.79".to_string(),
+                url: format!("{CUDA_REDIST_BASE_URL}cuda_cudart/x.tar.xz"),
+                sha256: Some("deadbeef".to_string()),
+                size: 1_500_000,
+                files: vec![
+                    ManifestFile {
+                        path: "lib/libcudart.so.12".to_string(),
+                        size: 712_544,
+                    },
+                    ManifestFile {
+                        path: "lib/libcudart.so.12.9.79".to_string(),
+                        size: 712_544,
+                    },
+                ],
+            }],
+        };
+        manifest.write(&root).unwrap();
+        let read_back = Manifest::read(&root).unwrap();
+        assert_eq!(read_back, manifest);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manifest_read_missing_is_install_error() {
+        let root =
+            std::env::temp_dir().join(format!("hexastem_manifest_absent_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let err = Manifest::read(&root).unwrap_err();
+        assert!(matches!(err, AppError::Install(_)));
+        assert!(err.to_string().contains("манифест"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // --- ручная smoke-проверка живых URL (в CI и `cargo test` НЕ запускается) ---
+
+    #[test]
+    #[ignore = "требует сеть: живые URL NVIDIA redist"]
+    fn network_smoke_real_redist_jsons_build_plan() {
+        let cuda = fetch_text(CUDA_REDIST_JSON_URL).unwrap();
+        let cudnn = fetch_text(CUDNN_REDIST_JSON_URL).unwrap();
+        let plan = build_cuda12_plan(&cuda, &cudnn).unwrap();
+        let names: Vec<&str> = plan.components().iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["cuda_cudart", "cublas", "curand", "cudnn"]);
+        assert!(plan.total_bytes() > 1_000_000_000, "план подозрительно мал");
+        println!("PLAN {names:?}: {} МиБ", plan.total_bytes() / (1024 * 1024));
+    }
+}

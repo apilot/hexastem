@@ -8,6 +8,7 @@ pub mod dedup;
 pub mod engine;
 pub mod envelope;
 pub mod error;
+pub mod install;
 pub mod local_fs;
 pub mod pipeline;
 pub mod report;

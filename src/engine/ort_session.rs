@@ -13,6 +13,23 @@
 //! Потоки: `Session::run` в ort требует `&mut self`, поэтому сессия обёрнута
 //! в `Mutex` (Session: Send + Sync) — [`OrtSession`] остаётся `Send + Sync`
 //! и отдаёт `run(&self)`.
+//!
+//! ## Preload CUDA-библиотек из установки hexastem
+//!
+//! CUDA-провайдер ORT линкуется на `libcublas.so.12`/`libcurand.so.10`/
+//! `libcudart.so.12` (+cuDNN в рантайме); если в системе стоит CUDA 13 или
+//! нет cuDNN — провайдер не грузится. Установщик ([`crate::install`]) кладёт
+//! библиотеки в `~/.local/share/hexastem/cuda12/`; перед созданием CUDA-сессии
+//! [`preload_cuda_libs`] делает `dlopen` каждого `.so` из манифеста ПО ПОЛНОМУ
+//! пути ([`RTLD_LAZY`]|[`RTLD_GLOBAL`]) и намеренно «протекает» хендлы
+//! (`std::mem::forget`): libloading выгружает библиотеку в Drop, а выгрузка
+//! до конца работы сессии = use-after-free. Загруженный по полному пути файл
+//! регистрирует свой soname, поэтому последующий `dlopen("libcublas.so.12")`
+//! со стороны провайдера получает УЖЕ загруженный хендл (если библиотека
+//! уже есть в системе — dlopen вернёт тот же хендл; безопасно).
+//!
+//! Выключатель для тестов/отладки: `HEXASTEM_NO_PRELOAD=1` — пропуск preload
+//! (любое другое значение/отсутствие — preload включён).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -72,8 +89,96 @@ fn ort_env() -> Result<&'static Environment, AppError> {
         .map_err(|msg| AppError::Dsp(msg.clone()))
 }
 
+/// Выключатель preload ([`maybe_preload_installed_cuda`]): только точное
+/// `HEXASTEM_NO_PRELOAD=1` отключает; `0`, пустое или отсутствие — включён.
+fn preload_disabled(env: Option<&str>) -> bool {
+    matches!(env, Some(v) if v == "1")
+}
+
+/// Preload из стандартной установки (если есть): тихо ничего не делает,
+/// когда установки нет — отсутствие CUDA-пакета НЕ ошибка (машина на CPU).
+fn maybe_preload_installed_cuda() {
+    if preload_disabled(std::env::var("HEXASTEM_NO_PRELOAD").ok().as_deref()) {
+        return;
+    }
+    let Ok(dir) = crate::install::cuda12_install_dir() else {
+        return; // нет ни XDG_DATA_HOME, ни HOME — preload некуда
+    };
+    if !dir.join(crate::install::MANIFEST_FILE).is_file() {
+        return; // установка не выполнялась
+    }
+    match preload_cuda_libs(&dir) {
+        Ok(n) if n > 0 => {
+            eprintln!(
+                "[engine] CUDA preload: загружено {n} библиотек из {}",
+                dir.display()
+            )
+        }
+        Ok(_) => eprintln!("[engine] CUDA preload: ни одна библиотека не загружена"),
+        Err(msg) => eprintln!("[engine] CUDA preload пропущен: {msg}"),
+    }
+}
+
+/// Загружает (dlopen) каждую библиотеку из манифеста установки по ПОЛНОМУ
+/// пути, в порядке манифеста (cudart → cublas → curand → cudnn). Хендлы
+/// намеренно «протекают» (`std::mem::forget`): libloading выгружает при
+/// Drop, а нам нужно держать библиотеки живыми до конца процесса — выгрузка
+/// при живой сессии = use-after-free.
+///
+/// Ошибка ОДНОГО файла — не фатал: логируется и пропуск; возвращается число
+/// реально загруженных. Ошибка манифеста (нет/битый) — `Err`.
+///
+/// # Errors
+/// Строка: манифест отсутствует или не читается.
+pub fn preload_cuda_libs(dir: &Path) -> Result<usize, String> {
+    let manifest = crate::install::Manifest::read(dir).map_err(|e| e.to_string())?;
+    let mut loaded = 0;
+    for component in &manifest.components {
+        for file in &component.files {
+            let full = dir.join(&file.path);
+            if !full.is_file() {
+                eprintln!(
+                    "[engine] CUDA preload: файла нет, пропуск: {}",
+                    full.display()
+                );
+                continue;
+            }
+            // RTLD_LAZY: связи резолвим лениво (порядок cudart→cudnn не строг);
+            // RTLD_GLOBAL: символы NVIDIA-стека доступны последующим dlopen
+            // провайдера. Повторный dlopen уже загруженного soname вернёт тот
+            // же хендл — идемпотентно.
+            // SAFETY: dlopen чужого .so по определению unsafe; путь — из
+            // манифеста, записанного нашей установкой.
+            match unsafe {
+                libloading::os::unix::Library::open(
+                    Some(&full),
+                    libloading::os::unix::RTLD_LAZY | libloading::os::unix::RTLD_GLOBAL,
+                )
+            } {
+                // Leak: Library выгружает при Drop — mem::forget отменяет выгрузку.
+                Ok(lib) => {
+                    std::mem::forget(lib);
+                    loaded += 1;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[engine] CUDA preload: не удалось загрузить {}: {e}",
+                        full.display()
+                    )
+                }
+            }
+        }
+    }
+    Ok(loaded)
+}
+
 impl OrtSession {
     /// Строит сессию из ONNX-файла с выбранным EP.
+    ///
+    /// Для [`Ep::Cuda`] перед регистрацией провайдера выполняется preload
+    /// библиотек из `~/.local/share/hexastem/cuda12` (если манифест есть и
+    /// `HEXASTEM_NO_PRELOAD=1` не выставлен) — preload НЕ фатален: любая его
+    /// неудача только логируется.
     ///
     /// # Errors
     /// [`AppError::Dsp`]: `ORT_DYLIB_PATH` не задан/файл не найден, сбой
@@ -93,6 +198,10 @@ impl OrtSession {
 
         let builder = match ep {
             Ep::Cuda { device_id } => {
+                // Preload ДО первого обращения к провайдеру: soname'ы из нашей
+                // установки должны быть уже в памяти, когда провайдер начнёт
+                // резолвить свои NEEDED.
+                maybe_preload_installed_cuda();
                 // SameAsRequested: арена без удвоений (пик VRAM предсказуем);
                 // Heuristic: cudnn без бенчмарка всех алгоритмов (лишний VRAM).
                 let cuda = ort::ep::CUDA::default()
@@ -153,10 +262,10 @@ impl OrtSession {
             .map_err(|e| AppError::Dsp(format!("ort session lock poisoned: {e}")))?;
 
         // from_array требует owned-данные — копия неизбежна (контракт ort).
-        let t_real = ort::value::Tensor::from_array((SHAPE_IN, spec_real.to_vec()))
-            .map_err(ort_err)?;
-        let t_imag = ort::value::Tensor::from_array((SHAPE_IN, spec_imag.to_vec()))
-            .map_err(ort_err)?;
+        let t_real =
+            ort::value::Tensor::from_array((SHAPE_IN, spec_real.to_vec())).map_err(ort_err)?;
+        let t_imag =
+            ort::value::Tensor::from_array((SHAPE_IN, spec_imag.to_vec())).map_err(ort_err)?;
 
         let outputs = session
             .run(ort::inputs![INPUT_REAL => t_real, INPUT_IMAG => t_imag])
@@ -267,5 +376,111 @@ mod tests {
         let err = validate_inputs(&ok, &bad).unwrap_err();
         assert!(matches!(err, AppError::Dsp(_)));
         assert!(err.to_string().contains(INPUT_IMAG));
+    }
+
+    // --- preload ---
+
+    #[test]
+    fn preload_env_switch_only_exact_one() {
+        // Задокументированный контракт: отключает только ровно "1".
+        assert!(preload_disabled(Some("1")));
+        assert!(!preload_disabled(Some("0")));
+        assert!(!preload_disabled(Some("")));
+        assert!(!preload_disabled(Some("true")));
+        assert!(!preload_disabled(None));
+    }
+
+    #[test]
+    fn preload_without_manifest_is_err() {
+        let dir =
+            std::env::temp_dir().join(format!("hexastem_preload_absent_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = preload_cuda_libs(&dir).unwrap_err();
+        assert!(err.contains("манифест"), "реально: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Полный путь к системной libm.so.6 (glibc есть на любой тестируемой
+    /// Linux-машине); None — если раскладка нестандартная.
+    fn find_libm() -> Option<PathBuf> {
+        [
+            "/lib/x86_64-linux-gnu/libm.so.6",
+            "/usr/lib/x86_64-linux-gnu/libm.so.6",
+            "/lib64/libm.so.6",
+            "/usr/lib64/libm.so.6",
+            "/lib/x86_64-linux-gnueabihf/libm.so.6",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+    }
+
+    #[test]
+    fn preload_smoke_dlopens_libm_by_full_path() {
+        let Some(libm) = find_libm() else {
+            panic!("libm.so.6 не найден по стандартным путям — добавь раскладку в find_libm");
+        };
+        // Мини-«установка»: manifest.toml + симлинк на libm по нашему пути.
+        let dir =
+            std::env::temp_dir().join(format!("hexastem_preload_smoke_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        std::os::unix::fs::symlink(&libm, dir.join("lib/libm_preloaded.so.6")).unwrap();
+        let manifest = crate::install::Manifest {
+            install: crate::install::ManifestMeta {
+                installed_unix: 0,
+                total_bytes: 0,
+                installer_version: "test".to_string(),
+            },
+            components: vec![crate::install::ManifestComponent {
+                name: "libm".to_string(),
+                version: "0".to_string(),
+                url: String::new(),
+                sha256: None,
+                size: 0,
+                files: vec![crate::install::ManifestFile {
+                    path: "lib/libm_preloaded.so.6".to_string(),
+                    size: 0,
+                }],
+            }],
+        };
+        manifest.write(&dir).unwrap();
+
+        let loaded = preload_cuda_libs(&dir).unwrap();
+        assert_eq!(loaded, 1);
+        // Повторный dlopen того же файла — тот же хендл, безопасно и всё ещё Ok(1).
+        let again = preload_cuda_libs(&dir).unwrap();
+        assert_eq!(again, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preload_missing_file_is_skipped_not_fatal() {
+        let dir = std::env::temp_dir().join(format!("hexastem_preload_gap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = crate::install::Manifest {
+            install: crate::install::ManifestMeta {
+                installed_unix: 0,
+                total_bytes: 0,
+                installer_version: "test".to_string(),
+            },
+            components: vec![crate::install::ManifestComponent {
+                name: "ghost".to_string(),
+                version: "0".to_string(),
+                url: String::new(),
+                sha256: None,
+                size: 0,
+                files: vec![crate::install::ManifestFile {
+                    path: "lib/no_such_lib.so.42".to_string(),
+                    size: 0,
+                }],
+            }],
+        };
+        manifest.write(&dir).unwrap();
+        // Файл отсутствует → пропуск (лог), а не Err.
+        assert_eq!(preload_cuda_libs(&dir).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

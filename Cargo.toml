@@ -37,6 +37,14 @@ rubato = "5.0.1"
 ort = { version = "=2.0.0-rc.14", features = ["load-dynamic", "cuda", "api-30"] }
 # FLAC-энкодер стемов нативного движка (чистый Rust; 24-bit через i32-сэмплы).
 flacenc = "0.5.1"
+# Установщик CUDA-зависимостей (install.rs): HTTPS-скачивание редист-тарболлов
+# NVIDIA (rustls, БЕЗ openssl — default-features off), распаковка .tar.xz,
+# preload .so в движке (libloading вынесен из транзитивных ort в прямые).
+# Версии сверены crates.io 2026-10-20: ureq 3.4.2, tar 0.4.46, xz2 0.1.7, libloading 0.9.0.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+tar = "0.4"
+xz2 = "0.1"
+libloading = "0.9"
 
 [dev-dependencies]
 # Golden-тесты: чтение reference.npz (PyTorch-фикстуры из bs-roformer-sw-6stem-onnx)
