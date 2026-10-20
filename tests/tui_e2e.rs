@@ -941,6 +941,7 @@ fn device_snapshot_fixture() -> hexastem::tui::devices::DeviceSnapshot {
         }),
         cuda_driver: true,
         cuda_libs_system: false,
+        cuda_libs_system_mismatch: false,
         cuda_install: hexastem::tui::devices::CudaInstall::Absent,
         model: hexastem::tui::devices::ModelInfo {
             path: PathBuf::from("/models/mock.onnx"),

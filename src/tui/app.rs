@@ -804,6 +804,13 @@ impl App {
         &self.install_phase
     }
 
+    /// Установка активна (планирование/попап/загрузка): модальный режим —
+    /// клавиатура и мышь принадлежат установщику, остальной UI недоступен
+    /// (гонки «Enter утёк в попап запуска» больше нет).
+    pub fn install_active(&self) -> bool {
+        !matches!(self.install_phase, InstallPhase::Idle)
+    }
+
     /// План в модальном попапе (`Some` — рисуем предупреждение поверх).
     pub fn install_confirm_plan(&self) -> Option<&InstallPlan> {
         match &self.install_phase {
@@ -1077,6 +1084,26 @@ impl App {
             }
             return;
         }
+        // Фазы Planning/Running тоже модальны ([`Self::install_active`]):
+        // клавиатура принадлежит установке. Иначе Enter при Planning утекал
+        // в State::Idle и открывал попап запуска ПОВЕРХ установщика (гонка
+        // боя: план ещё не пришёл — Enter уже в настроечном попапе).
+        // Исключение — активный прогон: его клавиши (Esc/q → confirm
+        // выхода, p, r) в приоритете, установке при прогоне — ничего.
+        if self.install_active() && self.state != State::Running {
+            // Esc — отмена: Planning — перестать ждать план (поздний ответ
+            // игнорируется гвардом фазы в InstallPlanned), Running — флаг
+            // отмены между чанками загрузки. Остальные клавиши (Enter,
+            // табы, l/t/T, q) поглощаются: State::Config и старт прогона
+            // недостижимы.
+            if key.code == KeyCode::Esc {
+                if matches!(self.install_phase, InstallPhase::Planning) {
+                    self.install_phase = InstallPhase::Idle;
+                }
+                self.install_cancel_requested = true;
+            }
+            return;
+        }
         if self.on_key_global(key) {
             return;
         }
@@ -1175,16 +1202,6 @@ impl App {
             // состояний: попап Config/confirm/фильтр журнала обработаны выше).
             KeyCode::Char('i') if self.active_tab == Tab::Devices => {
                 self.request_install();
-                return true;
-            }
-            // Esc во время установки — отмена между чанками (не прогона:
-            // при активном прогоне Esc уходит в confirm выхода).
-            KeyCode::Esc
-                if self.active_tab == Tab::Devices
-                    && self.state != State::Running
-                    && matches!(self.install_phase, InstallPhase::Running { .. }) =>
-            {
-                self.install_cancel_requested = true;
                 return true;
             }
             KeyCode::Tab => {
@@ -2576,6 +2593,7 @@ mod tests {
             gpu: Some(DeviceGpu { name: "RTX 4090".into(), vram_mib: Some(24564) }),
             cuda_driver: true,
             cuda_libs_system: true,
+            cuda_libs_system_mismatch: false,
             cuda_install: CudaInstall::Absent,
             model: ModelInfo {
                 path: PathBuf::from("/tmp/model.onnx"),
@@ -2723,6 +2741,78 @@ mod tests {
         app.handle(&press(KeyCode::Char('l')));
         assert_eq!(app.lang(), Lang::Ru);
         assert_eq!(*app.install_phase(), InstallPhase::Confirm(install_plan_fixture()));
+    }
+
+    #[test]
+    fn install_planning_is_modal_enter_does_not_open_config() {
+        let mut app = App::new();
+        app.handle(&press(KeyCode::Char('5')));
+        inject_devices(&mut app);
+        app.handle(&press(KeyCode::Char('i')));
+        assert_eq!(*app.install_phase(), InstallPhase::Planning);
+
+        // Боевой гонки больше нет: Enter при незрелом плане НЕ открывает
+        // попап запуска (State::Config) и не меняет фазу.
+        app.handle(&press(KeyCode::Enter));
+        assert_eq!(app.state(), State::Idle);
+        assert!(app.config().is_none());
+        assert!(app.take_start_request().is_none());
+        assert!(app.take_confirmed_start().is_none());
+        assert_eq!(*app.install_phase(), InstallPhase::Planning);
+
+        // Табы/l/q тоже поглощаются: клавиатура принадлежит установке.
+        app.handle(&press(KeyCode::Tab));
+        assert_eq!(app.active_tab(), Tab::Devices);
+        app.handle(&press(KeyCode::Char('l')));
+        assert_eq!(app.lang(), Lang::Ru);
+        app.handle(&press(KeyCode::Char('q')));
+        assert!(!app.should_quit());
+        assert_eq!(*app.install_phase(), InstallPhase::Planning);
+    }
+
+    #[test]
+    fn install_planning_esc_cancels_and_ignores_late_plan() {
+        let mut app = App::new();
+        app.handle(&press(KeyCode::Char('5')));
+        inject_devices(&mut app);
+        app.handle(&press(KeyCode::Char('i')));
+
+        // Esc при Planning — не ждать план: фаза Idle, флаг отмены поднят.
+        app.handle(&press(KeyCode::Esc));
+        assert_eq!(*app.install_phase(), InstallPhase::Idle);
+        assert!(app.take_install_cancel());
+
+        // Поздний сетевой план попап не открывает (гвард фазы).
+        app.handle(&AppEvent::InstallPlanned {
+            outcome: Ok(Box::new(install_plan_fixture())),
+        });
+        assert_eq!(*app.install_phase(), InstallPhase::Idle);
+        assert!(app.install_confirm_plan().is_none());
+        assert!(app.take_install_confirm().is_none());
+    }
+
+    #[test]
+    fn install_running_is_modal_until_done() {
+        let mut app = App::new();
+        app.handle(&press(KeyCode::Char('5')));
+        inject_devices(&mut app);
+        app.handle(&press(KeyCode::Char('i')));
+        open_confirm(&mut app);
+        app.handle(&press(KeyCode::Enter));
+
+        // Повторный Enter в фазе загрузки не открывает попап запуска.
+        app.handle(&press(KeyCode::Enter));
+        assert!(matches!(app.install_phase(), InstallPhase::Running { .. }));
+        assert_eq!(app.state(), State::Idle);
+        assert!(app.config().is_none());
+
+        // Таб-переключение поглощено; Esc — отмена (флаг для загрузчика,
+        // фаза Running держится до InstallDone).
+        app.handle(&press(KeyCode::Tab));
+        assert_eq!(app.active_tab(), Tab::Devices);
+        app.handle(&press(KeyCode::Esc));
+        assert!(app.take_install_cancel());
+        assert!(matches!(app.install_phase(), InstallPhase::Running { .. }));
     }
 
     #[test]

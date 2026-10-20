@@ -10,7 +10,9 @@
 //! Честность CUDA-состояния — три независимых факта вместо прежнего
 //! «предварительно»:
 //! 1. драйвер — `libcuda.so*` в системе (CUDA EP возможен только с ним);
-//! 2. системные библиотеки — `libcublas*` вне установки hexastem;
+//! 2. системные библиотеки — `libcublas*` вне установки hexastem с
+//!    soname-мажором 12 (ORT-провайдер собран под `.12`; системные 13-е и
+//!    любые другие мажоры провайдеру не подходят — см. [`CudaSystemLibs`]);
 //! 3. установка hexastem — манифест `~/.local/share/hexastem/cuda12/manifest.toml`
 //!    (см. [`crate::install`]).
 //!
@@ -45,6 +47,21 @@ pub struct DeviceGpu {
     pub name: String,
     /// Всего VRAM, MiB; `None` — драйвер не дал число (`[N/A]`, мусор).
     pub vram_mib: Option<u32>,
+}
+
+/// Системные CUDA-библиотеки по soname-мажору: ORT CUDA-провайдер собран
+/// под `libcublas.so.12` — системные 13-е (и любые не-12) ему не подходят,
+/// их наличие не делает «есть (системные)».
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum CudaSystemLibs {
+    /// Системных `libcublas*` нет.
+    #[default]
+    Absent,
+    /// `libcublas*` есть, но мажор не 12 — провайдер не запустится, ставим
+    /// свои через `i`.
+    OtherMajor,
+    /// Есть `libcublas.so.12`/`libcublasLt.so.12` — провайдер поднимется.
+    Major12,
 }
 
 /// Установленный компонент из манифеста hexastem (для панели «Устройства»).
@@ -85,8 +102,11 @@ pub struct DeviceSnapshot {
     pub gpu: Option<DeviceGpu>,
     /// Драйвер CUDA (`libcuda.so*` в системе) — без него CUDA EP не поднимется.
     pub cuda_driver: bool,
-    /// Системные CUDA-библиотеки (`libcublas*` вне установки hexastem).
+    /// Системные CUDA-библиотеки с soname-мажором 12 (пригодны провайдеру).
     pub cuda_libs_system: bool,
+    /// Системные `libcublas*` есть, но мажор не 12 (например 13) — провайдер
+    /// не запустится: панель честно предлагает установку.
+    pub cuda_libs_system_mismatch: bool,
     /// Установка hexastem по манифесту (`…/hexastem/cuda12/manifest.toml`).
     pub cuda_install: CudaInstall,
     pub model: ModelInfo,
@@ -104,8 +124,8 @@ impl DeviceSnapshot {
         full_plan_names().iter().all(|name| have.contains(name))
     }
 
-    /// Библиотеки, доступные загрузке прямо сейчас: манифест hexastem
-    /// или системные (`libcublas*`).
+    /// Библиотеки, пригодные провайдеру прямо сейчас: манифест hexastem
+    /// или системные мажора 12 (не-12 системные не считаются).
     pub fn cuda_libs_available(&self) -> bool {
         self.cuda_libs_system || matches!(self.cuda_install, CudaInstall::Installed(_))
     }
@@ -130,8 +150,9 @@ pub trait DeviceSource {
     fn nvidia_gpu(&self) -> Option<DeviceGpu>;
     /// Драйвер CUDA: `libcuda.so*` в системе.
     fn cuda_driver(&self) -> bool;
-    /// Системные CUDA-библиотеки: `libcublas*` вне установки hexastem.
-    fn cuda_system_libs(&self) -> bool;
+    /// Системные CUDA-библиотеки: `libcublas*` вне установки hexastem,
+    /// классифицированные по soname-мажору ([`CudaSystemLibs`]).
+    fn cuda_system_libs(&self) -> CudaSystemLibs;
     /// Установленные hexastem компоненты (из манифеста); `None` — установки нет.
     fn cuda_manifest(&self) -> Option<Vec<InstalledLib>>;
     /// Путь к ONNX-модели по умолчанию.
@@ -165,8 +186,18 @@ impl DeviceSource for SystemSource {
         cuda_via_ldconfig("libcuda.so") || cuda_via_dirs("libcuda.so")
     }
 
-    fn cuda_system_libs(&self) -> bool {
-        cuda_via_ldconfig("libcublas") || cuda_via_dirs("libcublas")
+    fn cuda_system_libs(&self) -> CudaSystemLibs {
+        // Мажор 12 ищем и в кэше ldconfig, и прямым сканом каталогов:
+        // библиотека бывает видна только одному из источников (вне кэша,
+        // в LD_LIBRARY_PATH); сильнейший факт выигрывает (Ord вариантов —
+        // от Absent к Major12).
+        let cache = ldconfig_cache()
+            .map(|output| classify_system_libs(&parse_ldconfig_names(&output)))
+            .unwrap_or(CudaSystemLibs::Absent);
+        let names =
+            cuda_dirs_lib_names(&std::env::var("LD_LIBRARY_PATH").unwrap_or_default());
+        let dirs = classify_system_libs(&names);
+        cache.max(dirs)
     }
 
     fn cuda_manifest(&self) -> Option<Vec<InstalledLib>> {
@@ -184,11 +215,13 @@ impl DeviceSource for SystemSource {
 pub fn collect(source: &dyn DeviceSource) -> DeviceSnapshot {
     // Нет /proc/cpuinfo (не-Linux) → дефолт: «неизвестно», 0 ядер.
     let cpu = source.cpuinfo().map(|text| parse_cpuinfo(&text)).unwrap_or_default();
+    let system_libs = source.cuda_system_libs();
     DeviceSnapshot {
         cpu,
         gpu: source.nvidia_gpu(),
         cuda_driver: source.cuda_driver(),
-        cuda_libs_system: source.cuda_system_libs(),
+        cuda_libs_system: system_libs == CudaSystemLibs::Major12,
+        cuda_libs_system_mismatch: system_libs == CudaSystemLibs::OtherMajor,
         cuda_install: source
             .cuda_manifest()
             .map(CudaInstall::Installed)
@@ -242,11 +275,19 @@ pub fn parse_nvidia_smi_static(output: &str) -> Option<DeviceGpu> {
     Some(DeviceGpu { name: name.to_string(), vram_mib })
 }
 
+/// Имена библиотек из вывода `ldconfig -p`: первый токен каждой записи
+/// («\tlibcublas.so.12 (libc6,x86-64) => /…» → `libcublas.so.12`) — чистая
+/// функция. Служебные строки (счётчик в шапке кэша) не начинаются с
+/// `libcublas*`/`libcuda*`, классификатору не мешают.
+pub fn parse_ldconfig_names(output: &str) -> Vec<&str> {
+    output.lines().filter_map(|line| line.split_whitespace().next()).collect()
+}
+
 /// Есть ли в выводе `ldconfig -p` записи с префиксом `prefix` («\tlib…»)
 /// — чистая функция. Записи ldconfig начинаются с таба:
 /// «\tlibcuda.so.1 (libc6,x86-64) => …».
 pub fn parse_ldconfig_entry(output: &str, prefix: &str) -> bool {
-    output.lines().any(|line| line.trim_start().starts_with(prefix))
+    parse_ldconfig_names(output).into_iter().any(|name| name.starts_with(prefix))
 }
 
 /// Каталоги поиска CUDA-библиотек: стандартные пути + LD_LIBRARY_PATH
@@ -276,21 +317,66 @@ pub fn dir_has_lib(dir: &Path, prefix: &str) -> bool {
     })
 }
 
-/// CUDA-библиотеки через `ldconfig -p` (по префиксу).
+/// CUDA-библиотеки через `ldconfig -p` (по префиксу) — для драйвера.
 fn cuda_via_ldconfig(prefix: &str) -> bool {
-    std::process::Command::new("ldconfig")
-        .arg("-p")
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| parse_ldconfig_entry(&String::from_utf8_lossy(&output.stdout), prefix))
+    ldconfig_cache()
+        .map(|output| parse_ldconfig_entry(&output, prefix))
         .unwrap_or(false)
+}
+
+/// Вывод `ldconfig -p` (`None` — команда недоступна/ошибка).
+fn ldconfig_cache() -> Option<String> {
+    let output = std::process::Command::new("ldconfig").arg("-p").output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// CUDA-библиотеки прямым сканом стандартных путей + LD_LIBRARY_PATH.
 fn cuda_via_dirs(prefix: &str) -> bool {
     let ld = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
     cuda_search_dirs(&ld).iter().any(|dir| dir_has_lib(dir, prefix))
+}
+
+/// Имена файлов в каталогах поиска CUDA-библиотек (стандартные пути +
+/// LD_LIBRARY_PATH): библиотека бывает видна только скану — лежит вне кэша
+/// ldconfig. Нечитаемые каталоги пропускаются.
+fn cuda_dirs_lib_names(ld_library_path: &str) -> Vec<String> {
+    cuda_search_dirs(ld_library_path)
+        .iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flat_map(|entries| entries.flatten())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// Системная `libcublas` с soname-мажором 12: `libcublas.so.12`,
+/// `libcublasLt.so.12` (включая точечные версии вида `…12.6.4`). Чистая
+/// функция: `.12` не матчит `.123` (следующий символ — только точка).
+fn is_cublas_major12(name: &str) -> bool {
+    ["libcublas.so.12", "libcublasLt.so.12"]
+        .iter()
+        .any(|soname| {
+            name == *soname
+                || name
+                    .strip_prefix(soname)
+                    .is_some_and(|rest| rest.starts_with('.'))
+        })
+}
+
+/// Классификация системных CUDA-библиотек по набору имён (записи ldconfig
+/// или имена файлов) — чистая функция. Мажор 12 — пригодны провайдеру;
+/// другие `libcublas*` — есть, но непригодны; драйвер `libcuda.so*` не
+/// «библиотеки»: его факт — [`DeviceSnapshot::cuda_driver`].
+pub fn classify_system_libs<S: AsRef<str>>(names: &[S]) -> CudaSystemLibs {
+    if names.iter().any(|name| is_cublas_major12(name.as_ref())) {
+        return CudaSystemLibs::Major12;
+    }
+    if names.iter().any(|name| name.as_ref().starts_with("libcublas")) {
+        return CudaSystemLibs::OtherMajor;
+    }
+    CudaSystemLibs::Absent
 }
 
 /// Карточка модели по пути: наличие + размер (чистая от источника — ввод
@@ -427,6 +513,87 @@ flags\t\t: fpu vme";
         assert!(!parse_ldconfig_entry("", "libcublas"));
     }
 
+    // --- классификация системных библиотек по soname-мажору --------------------
+
+    #[test]
+    fn ldconfig_names_extracts_first_token() {
+        let output = "\
+1283 libs found in cache '/etc/ld.so.cache'
+\tlibcublas.so.12 (libc6,x86-64) => /usr/local/cuda/lib64/libcublas.so.12
+\tlibcuda.so.1 (libc6,x86-64) => /usr/lib/x86_64-linux-gnu/libcuda.so.1";
+        assert_eq!(
+            parse_ldconfig_names(output),
+            vec!["1283", "libcublas.so.12", "libcuda.so.1"]
+        );
+    }
+
+    #[test]
+    fn system_libs_major12_ldconfig_is_usable() {
+        // CUDA 12: провайдер ORT поднимется — «есть (системные)».
+        let output = "\
+\tlibcublas.so.12 (libc6,x86-64) => /usr/local/cuda/lib64/libcublas.so.12
+\tlibcublasLt.so.12 (libc6,x86-64) => /usr/local/cuda/lib64/libcublasLt.so.12";
+        assert_eq!(
+            classify_system_libs(&parse_ldconfig_names(output)),
+            CudaSystemLibs::Major12
+        );
+    }
+
+    #[test]
+    fn system_libs_major13_only_is_mismatch() {
+        // Боевой случай владельца: CUDA 13 — панель НЕ должна говорить
+        // «есть (системные)»: провайдеру нужен soname .12.
+        let output = "\
+\tlibcublas.so.13 (libc6,x86-64) => /usr/local/cuda/lib64/libcublas.so.13
+\tlibcublasLt.so.13 (libc6,x86-64) => /usr/local/cuda/lib64/libcublasLt.so.13
+\tlibcublas.so (libc6,x86-64) => /usr/local/cuda/lib64/libcublas.so";
+        assert_eq!(
+            classify_system_libs(&parse_ldconfig_names(output)),
+            CudaSystemLibs::OtherMajor
+        );
+    }
+
+    #[test]
+    fn system_libs_driver_alone_does_not_count() {
+        // Драйвер есть (libcuda.so.1), «библиотек» нет — установка предлагается.
+        let output = "\tlibcuda.so.1 (libc6,x86-64) => /usr/lib/x86_64-linux-gnu/libcuda.so.1\n";
+        assert_eq!(
+            classify_system_libs(&parse_ldconfig_names(output)),
+            CudaSystemLibs::Absent
+        );
+        assert_eq!(classify_system_libs(&["libcuda.so.1"]), CudaSystemLibs::Absent);
+    }
+
+    #[test]
+    fn system_libs_mixed_majors_major12_wins() {
+        // 13-е и 12-е вместе: 12-х достаточно (dlopen возьмёт .12).
+        assert_eq!(
+            classify_system_libs(&["libcublas.so.13", "libcublasLt.so.12"]),
+            CudaSystemLibs::Major12
+        );
+    }
+
+    #[test]
+    fn system_libs_major12_dot_versions_and_neighbors() {
+        // Точечные версии .12 считаются; .13/.123 (не мажор 12) — нет.
+        assert!(is_cublas_major12("libcublas.so.12"));
+        assert!(is_cublas_major12("libcublas.so.12.6.4.1"));
+        assert!(is_cublas_major12("libcublasLt.so.12"));
+        assert!(!is_cublas_major12("libcublas.so.13.0"));
+        assert!(!is_cublas_major12("libcublas.so.123"));
+        assert!(!is_cublas_major12("libcuda.so.12"));
+    }
+
+    #[test]
+    fn dir_names_classify_major13_from_dirs_scan() {
+        let dir = temp_dir("cuda13_dirs");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("libcublas.so.13"), b"fake").unwrap();
+        let names = cuda_dirs_lib_names(&dir.to_string_lossy());
+        assert_eq!(classify_system_libs(&names), CudaSystemLibs::OtherMajor);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn search_dirs_standard_plus_ld_path() {
         let dirs = cuda_search_dirs("/opt/cuda/lib:/custom");
@@ -534,6 +701,7 @@ flags\t\t: fpu vme";
             gpu,
             cuda_driver: driver,
             cuda_libs_system: false,
+            cuda_libs_system_mismatch: false,
             cuda_install: CudaInstall::Absent,
             model: ModelInfo { path: PathBuf::from("m.onnx"), present: true, size_gb: Some(1.0) },
         }
@@ -593,8 +761,8 @@ flags\t\t: fpu vme";
         fn cuda_driver(&self) -> bool {
             true
         }
-        fn cuda_system_libs(&self) -> bool {
-            false
+        fn cuda_system_libs(&self) -> CudaSystemLibs {
+            CudaSystemLibs::Major12
         }
         fn cuda_manifest(&self) -> Option<Vec<InstalledLib>> {
             Some(installed_libs(&["cuda_cudart", "cublas", "curand", "cudnn"]))
@@ -610,7 +778,9 @@ flags\t\t: fpu vme";
         assert_eq!(snap.cpu.cores, 2);
         assert_eq!(snap.gpu.as_ref().unwrap().name, "RTX 4090");
         assert!(snap.cuda_driver);
-        assert!(!snap.cuda_libs_system);
+        // Мажор 12 из источника → «есть (системные)», не-12 факта нет.
+        assert!(snap.cuda_libs_system);
+        assert!(!snap.cuda_libs_system_mismatch);
         assert_eq!(
             snap.cuda_install,
             CudaInstall::Installed(installed_libs(&[
@@ -638,8 +808,8 @@ flags\t\t: fpu vme";
             fn cuda_driver(&self) -> bool {
                 false
             }
-            fn cuda_system_libs(&self) -> bool {
-                false
+            fn cuda_system_libs(&self) -> CudaSystemLibs {
+                CudaSystemLibs::Absent
             }
             fn cuda_manifest(&self) -> Option<Vec<InstalledLib>> {
                 None
@@ -652,6 +822,8 @@ flags\t\t: fpu vme";
         assert_eq!(snap.cpu, CpuInfo::default());
         assert_eq!(snap.gpu, None);
         assert!(!snap.cuda_driver);
+        assert!(!snap.cuda_libs_system);
+        assert!(!snap.cuda_libs_system_mismatch);
         assert_eq!(snap.cuda_install, CudaInstall::Absent);
     }
 

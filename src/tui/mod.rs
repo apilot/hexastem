@@ -571,7 +571,9 @@ pub fn handle_mouse(app: &mut App, mouse: MouseEvent, area: Rect) {
         || is_too_small(area)
         || app.state() == State::Config
         || app.confirm_open()
-        || app.install_confirm_plan().is_some()
+        // Активная установка модальна целиком (не только попап Confirm):
+        // клики не переключают табы/строки во время Planning/Running.
+        || app.install_active()
     {
         return;
     }
@@ -1618,6 +1620,7 @@ mod tests {
             gpu: Some(devices::DeviceGpu { name: "Mock GPU".into(), vram_mib: Some(24564) }),
             cuda_driver: true,
             cuda_libs_system: true,
+            cuda_libs_system_mismatch: false,
             cuda_install: devices::CudaInstall::Absent,
             model: devices::ModelInfo {
                 path: std::path::PathBuf::from("/models/mock.onnx"),
@@ -1785,6 +1788,34 @@ mod tests {
         handle_mouse(&mut app, click_up(10, 7), SCREEN);
 
         assert_eq!(app.selected_index(), 0, "confirm модален");
+    }
+
+    #[test]
+    fn mouse_click_is_ignored_while_install_active() {
+        // Активная установка (не только попап Confirm) модальна: клик по
+        // табам не переключает таб во время Planning/Running.
+        let mut app = running_app();
+        app.handle(&AppEvent::DevicesScanned { snapshot: Box::new(devices_fixture()) });
+        app.handle(&key(crossterm::event::KeyCode::Char('5'))); // таб Devices
+        app.handle(&key(crossterm::event::KeyCode::Char('i')));
+        assert!(matches!(app.install_phase(), InstallPhase::Planning));
+
+        // Клик по табу Dedup (зона 25..49) не переключает таб при установке.
+        handle_mouse(&mut app, click_up(30, 3), SCREEN);
+        assert_eq!(app.active_tab(), widgets::Tab::Devices, "установка модальна");
+
+        app.handle(&AppEvent::InstallPlanned {
+            outcome: Ok(Box::new(crate::install::InstallPlan::from_components(
+                Vec::new(),
+            ))),
+        });
+        handle_mouse(&mut app, click_up(30, 3), SCREEN);
+        assert_eq!(app.active_tab(), widgets::Tab::Devices, "попап Confirm модален");
+
+        app.handle(&key(crossterm::event::KeyCode::Enter));
+        assert!(matches!(app.install_phase(), InstallPhase::Running { .. }));
+        handle_mouse(&mut app, click_up(30, 3), SCREEN);
+        assert_eq!(app.active_tab(), widgets::Tab::Devices, "и в загрузке тоже");
     }
 
     #[test]

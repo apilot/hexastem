@@ -1295,6 +1295,13 @@ fn device_lines(snapshot: &DeviceSnapshot, t: &Theme, tr: &StrTable) -> Vec<Line
         CudaInstall::Absent if snapshot.cuda_libs_system => {
             (tr.devices_libs_system.to_string(), filled(t))
         }
+        // Системные есть, но не мажора 12: провайдер не запустится —
+        // честно предлагаем установку своих 12-х.
+        CudaInstall::Absent
+            if snapshot.gpu.is_some() && snapshot.cuda_libs_system_mismatch =>
+        {
+            (tr.devices_libs_mismatch.to_string(), Style::new().fg(t.warn))
+        }
         CudaInstall::Absent if snapshot.gpu.is_some() => {
             (tr.devices_libs_absent.to_string(), Style::new().fg(t.warn))
         }
@@ -2955,6 +2962,7 @@ mod tests {
             gpu: Some(DeviceGpu { name: "RTX 4090".into(), vram_mib: Some(24564) }),
             cuda_driver: true,
             cuda_libs_system: true,
+            cuda_libs_system_mismatch: false,
             cuda_install: CudaInstall::Absent,
             model: ModelInfo {
                 path: PathBuf::from("/models/bs_roformer.onnx"),
@@ -3077,6 +3085,23 @@ mod tests {
         assert!(text.contains("манифест установки"), "конец дисклеймера");
         assert!(text.contains("требуется сеть"));
         assert!(text.contains("Enter — установить · Esc — отмена"));
+    }
+
+    #[test]
+    fn devices_tab_system_libs_wrong_major_offers_install() {
+        // CUDA 13 в системе: НЕ «есть (системные)», а честное предложение
+        // установки 12-х (провайдер собран под .12 — 13-й не запустится).
+        let mut snap = device_snapshot_fixture();
+        snap.cuda_libs_system = false;
+        snap.cuda_libs_system_mismatch = true;
+        let view = tab_view(Tab::Devices, |v| v.devices = Some(snap));
+        let terminal = render_frame(100, 30, |f, area| render_screen(f, area, &view, t(), tr()));
+        let text = buffer_text(&terminal);
+        assert!(
+            text.contains("CUDA-библиотеки: есть, но не CUDA 12 — i установит"),
+            "честный вердикт вместо «есть (системные)»: {text}"
+        );
+        assert!(!text.contains("есть (системные)"), "ложного позитива нет: {text}");
     }
 
     #[test]
