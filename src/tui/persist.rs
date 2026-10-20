@@ -33,6 +33,8 @@ pub struct TuiSettings {
     pub local_mode: bool,
     /// Язык интерфейса: `ru` | `en` (см. `i18n::Lang`).
     pub lang: String,
+    /// Тема оформления: ASCII-имя из `theme::ALL` (`None` — авто-детект kitty).
+    pub theme: Option<String>,
 }
 
 impl Default for TuiSettings {
@@ -45,6 +47,7 @@ impl Default for TuiSettings {
             dedup: true,
             local_mode: false,
             lang: crate::tui::i18n::Lang::default().label().to_string(),
+            theme: None,
         }
     }
 }
@@ -114,6 +117,7 @@ mod tests {
             dedup: false,
             local_mode: true,
             lang: "en".into(),
+            theme: Some("nord".into()),
         }
     }
 
@@ -198,6 +202,24 @@ mod tests {
         fs::create_dir_all(legacy.parent().expect("parent")).unwrap();
         fs::write(&legacy, "host = \"nas\"\n").unwrap();
         assert_eq!(load_from(&legacy).lang(), crate::tui::i18n::Lang::Ru);
+    }
+
+    #[test]
+    fn theme_field_roundtrips_and_defaults_to_auto() {
+        // None — авто-детект (kitty), дефолт свежего пресета.
+        assert_eq!(TuiSettings::default().theme, None);
+
+        // Выбор темы переживает сохранение/загрузку.
+        let path = temp_path("theme");
+        let settings = TuiSettings { theme: Some("dracula".into()), ..TuiSettings::default() };
+        save_to(&path, &settings).expect("save");
+        assert_eq!(load_from(&path).theme.as_deref(), Some("dracula"));
+
+        // Старый пресет без поля theme — None (авто-детект).
+        let legacy = temp_path("theme_legacy");
+        fs::create_dir_all(legacy.parent().expect("parent")).unwrap();
+        fs::write(&legacy, "host = \"nas\"\n").unwrap();
+        assert_eq!(load_from(&legacy).theme, None);
     }
 
     #[test]

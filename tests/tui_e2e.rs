@@ -19,6 +19,7 @@ use hexastem::tui::event::{AppEvent, RunSpec};
 use hexastem::tui::gpu::{GpuEvent, parse_nvidia_smi_csv};
 use hexastem::tui::persist::TuiSettings;
 use hexastem::tui::runner::{RunnerDeps, RunnerOptions, exit_code, spawn};
+use hexastem::tui::theme::TERMINAL_DEFAULT;
 use hexastem::tui::{apply_event, draw, handle_mouse, validate_spec};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::backend::TestBackend;
@@ -57,7 +58,7 @@ fn render(app: &App) -> String {
 /// Рендер кадра: терминал для проверок стилей ячеек (цвета, модификаторы).
 fn render_term(app: &App) -> Terminal<TestBackend> {
     let mut terminal = Terminal::new(TestBackend::new(SCREEN.width, SCREEN.height)).unwrap();
-    terminal.draw(|frame| draw(frame, app)).unwrap();
+    terminal.draw(|frame| draw(frame, app, &TERMINAL_DEFAULT)).unwrap();
     terminal
 }
 

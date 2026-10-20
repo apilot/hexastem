@@ -169,6 +169,12 @@ and dedup pairs, switch interface language (`l` — Russian/English), and run
 in `--local` mode for offline testing. Presets persist in
 `~/.config/hexastem/tui.toml`.
 
+Color themes: `t`/`T` cycles through the 10 built-in themes (the active
+theme name is shown in the footer, selection persists in `tui.toml` as
+`theme = "<name>"`). On first run without a saved theme, if
+`~/.config/kitty/current-theme.conf` exists, the palette is picked up
+automatically; otherwise `terminal-default` (adapts to any terminal) is used.
+
 ## Model & hardware
 
 The default model is `.models/onnx/bs_roformer_sw_6stem_fp32.onnx` inside

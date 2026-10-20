@@ -157,6 +157,7 @@ pub struct StrTable {
     pub help_quit: &'static str,
     pub help_reserved: &'static str,
     pub help_lang: &'static str,
+    pub help_theme: &'static str,
     pub help_clip_legend: &'static str,
 
     // --- confirm выхода ---
@@ -316,6 +317,7 @@ static RU: StrTable = StrTable {
     help_quit: "выход; в Running — подтверждение отмены",
     help_reserved: "отчёт — зарезервировано",
     help_lang: "язык интерфейса (ru/en)",
+    help_theme: "тема оформления (следующая/предыдущая)",
     help_clip_legend: " CLIP: K/D — клипует хранитель/дубль · REN: ✓ — переименован",
 
     confirm_title: " Подтверждение ",
@@ -474,6 +476,7 @@ static EN: StrTable = StrTable {
     help_quit: "quit; in Running — cancel confirmation",
     help_reserved: "report — reserved",
     help_lang: "interface language (ru/en)",
+    help_theme: "color theme (next/previous)",
     help_clip_legend: " CLIP: K/D — keeper/duplicate clips · REN: ✓ — renamed",
 
     confirm_title: " Confirm ",

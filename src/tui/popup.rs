@@ -23,13 +23,15 @@ use crossterm::event::KeyCode;
 
 use ratatui::layout::Rect;
 use ratatui::layout::Position;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
 
 use crate::tui::app::{FieldError, Focus, ValidationStatus};
 use crate::tui::i18n::StrTable;
+use crate::tui::theme::Theme;
+use crate::tui::widgets::{accent, border, dim, error, filled, hint};
 
 /// Ширина колонки подписей: «Исходная папка:*» (с маркером обязательности)
 /// — самая длинная в ru, плюс ровно один пробел до значения.
@@ -37,14 +39,6 @@ const LABEL_WIDTH: usize = 17;
 /// Размер попапа (обрезается по размеру терминала).
 const POPUP_WIDTH: u16 = 68;
 const POPUP_HEIGHT: u16 = 12;
-
-const STYLE_DIM: Style = Style::new().fg(Color::DarkGray);
-const STYLE_HINT: Style = Style::new().fg(Color::Gray);
-const STYLE_ACTIVE: Style = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
-const STYLE_INFO: Style = Style::new().fg(Color::Cyan);
-const STYLE_OK: Style = Style::new().fg(Color::Green);
-const STYLE_WARN: Style = Style::new().fg(Color::Yellow);
-const STYLE_ERROR: Style = Style::new().fg(Color::Red);
 
 /// Значение текстового поля (снимок из [`crate::tui::app::TextField`]).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -87,16 +81,19 @@ pub fn popup_area(area: Rect) -> Rect {
 }
 
 /// Рендер попапа поверх экрана: очистка фона, рамка, поля, статус, курсор.
-pub fn render_popup(frame: &mut Frame, area: Rect, view: &PopupView, tr: &StrTable) {
+pub fn render_popup(frame: &mut Frame, area: Rect, view: &PopupView, t: &Theme, tr: &StrTable) {
     let popup = popup_area(area);
     frame.render_widget(Clear, popup);
-    let block = Block::bordered().title(tr.popup_title);
+    let block = Block::bordered()
+        .title(tr.popup_title)
+        .style(Style::new().bg(t.bg).fg(t.fg))
+        .border_style(border(t));
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
     if inner.is_empty() {
         return;
     }
-    let rows = field_rows(inner, view, tr);
+    let rows = field_rows(inner, view, t, tr);
     for (row, line) in rows.iter().enumerate() {
         let y = inner.y + row as u16;
         if y >= inner.y + inner.height {
@@ -116,12 +113,12 @@ fn strip_y(inner: Rect, y: u16) -> Rect {
 /// Строки попапа: поля, пустая строка (или статус SMB/GVFS-paste), статус
 /// валидации, две строки подсказок. Обязательные поля помечены `*` по режиму;
 /// поле, привязанное к ошибке валидации, рисуется красным.
-fn field_rows(inner: Rect, view: &PopupView, tr: &StrTable) -> Vec<Line<'static>> {
+fn field_rows(inner: Rect, view: &PopupView, t: &Theme, tr: &StrTable) -> Vec<Line<'static>> {
     let value_width = (inner.width as usize).saturating_sub(LABEL_WIDTH);
     let hint_row = view
         .hint
         .as_ref()
-        .map(|text| Line::from(Span::styled(text.clone(), STYLE_INFO)))
+        .map(|text| Line::from(Span::styled(text.clone(), accent(t))))
         .unwrap_or_default();
     let failed = view.validation.failed_field();
     let host_share_required = !view.local_mode;
@@ -132,6 +129,7 @@ fn field_rows(inner: Rect, view: &PopupView, tr: &StrTable) -> Vec<Line<'static>
             view.focus == Focus::Host,
             failed == Some(FieldError::Host),
             value_width,
+            t,
         ),
         text_row(
             required_label(tr.label_share, host_share_required),
@@ -139,6 +137,7 @@ fn field_rows(inner: Rect, view: &PopupView, tr: &StrTable) -> Vec<Line<'static>
             view.focus == Focus::Share,
             failed == Some(FieldError::Share),
             value_width,
+            t,
         ),
         text_row(
             required_label(tr.label_remote_dir, true),
@@ -146,6 +145,7 @@ fn field_rows(inner: Rect, view: &PopupView, tr: &StrTable) -> Vec<Line<'static>
             view.focus == Focus::RemoteDir,
             failed == Some(FieldError::RemoteDir),
             value_width,
+            t,
         ),
         text_row(
             required_label(tr.label_local_dir, true),
@@ -153,21 +153,30 @@ fn field_rows(inner: Rect, view: &PopupView, tr: &StrTable) -> Vec<Line<'static>
             view.focus == Focus::LocalDir,
             failed == Some(FieldError::LocalDir),
             value_width,
+            t,
         ),
-        toggle_row(tr.label_dedup, view.dedup, tr.toggle_on, tr.toggle_off, view.focus == Focus::Dedup),
+        toggle_row(
+            tr.label_dedup,
+            view.dedup,
+            tr.toggle_on,
+            tr.toggle_off,
+            view.focus == Focus::Dedup,
+            t,
+        ),
         toggle_row(
             tr.label_local_mode,
             view.local_mode,
             tr.local_mode_desc,
             tr.smb_mode_desc,
             view.focus == Focus::LocalMode,
+            t,
         ),
         hint_row,
-        status_row(&view.validation, tr),
-        Line::from(Span::styled(tr.popup_focus_hints.to_string(), STYLE_HINT)),
+        status_row(&view.validation, t, tr),
+        Line::from(Span::styled(tr.popup_focus_hints.to_string(), hint(t))),
         Line::from(Span::styled(
             format!("{} · {}", tr.popup_action_hints, tr.popup_required_hint),
-            STYLE_HINT,
+            hint(t),
         )),
     ];
     rows.truncate(inner.height as usize);
@@ -193,16 +202,17 @@ fn text_row(
     focused: bool,
     errored: bool,
     width: usize,
+    t: &Theme,
 ) -> Line<'static> {
     let (visible, _) = visible_value(field, width);
     let value_style = if errored {
-        STYLE_ERROR
+        error(t)
     } else if focused {
         Style::new().add_modifier(Modifier::REVERSED)
     } else {
         Style::new()
     };
-    let label_style = if errored { STYLE_ERROR } else { STYLE_DIM };
+    let label_style = if errored { error(t) } else { dim(t) };
     Line::from(vec![
         Span::styled(format!("{label:<LABEL_WIDTH$}"), label_style),
         Span::styled(visible, value_style),
@@ -210,15 +220,22 @@ fn text_row(
 }
 
 /// Переключатель: `[x]/[ ]` + подпись состояния; сфокусированный — жёлтый.
-fn toggle_row(label: &str, on: bool, on_text: &str, off_text: &str, focused: bool) -> Line<'static> {
+fn toggle_row(
+    label: &str,
+    on: bool,
+    on_text: &str,
+    off_text: &str,
+    focused: bool,
+    t: &Theme,
+) -> Line<'static> {
     let mark = if on { "x" } else { " " };
     let (mark_style, text) = if focused {
-        (STYLE_ACTIVE, if on { on_text } else { off_text })
+        (filled(t), if on { on_text } else { off_text })
     } else {
-        (STYLE_DIM, if on { on_text } else { off_text })
+        (dim(t), if on { on_text } else { off_text })
     };
     Line::from(vec![
-        Span::styled(format!("{label:<LABEL_WIDTH$}"), STYLE_DIM),
+        Span::styled(format!("{label:<LABEL_WIDTH$}"), dim(t)),
         Span::styled(format!("[{mark}] "), mark_style),
         Span::raw(text.to_string()),
     ])
@@ -226,20 +243,18 @@ fn toggle_row(label: &str, on: bool, on_text: &str, off_text: &str, focused: boo
 
 /// Строка статуса валидации: после успешного листинга — факт (сколько .wav
 /// найдено); ноль — жёлтый варнинг (старт не блокируется, но путь под вопросом).
-fn status_row(validation: &ValidationStatus, tr: &StrTable) -> Line<'static> {
+fn status_row(validation: &ValidationStatus, t: &Theme, tr: &StrTable) -> Line<'static> {
     match validation {
         ValidationStatus::Idle => Line::default(),
-        ValidationStatus::Checking => {
-            Line::from(Span::styled(tr.checking_dirs.to_string(), STYLE_INFO))
-        }
+        ValidationStatus::Checking => Line::from(Span::styled(tr.checking_dirs.to_string(), accent(t))),
         ValidationStatus::Ok { wav_count } if *wav_count > 0 => {
-            Line::from(Span::styled((tr.validation_ok)(*wav_count), STYLE_OK))
+            Line::from(Span::styled((tr.validation_ok)(*wav_count), Style::new().fg(t.ok)))
         }
         ValidationStatus::Ok { .. } => {
-            Line::from(Span::styled(tr.validation_ok_zero.to_string(), STYLE_WARN))
+            Line::from(Span::styled(tr.validation_ok_zero.to_string(), filled(t)))
         }
         ValidationStatus::Failed { message, .. } => {
-            Line::from(Span::styled(format!("✗ {message}"), STYLE_ERROR))
+            Line::from(Span::styled(format!("✗ {message}"), error(t)))
         }
     }
 }
@@ -290,12 +305,18 @@ mod tests {
     use ratatui::Terminal;
 
     use crate::tui::app::ValidationStatus;
+    use crate::tui::theme;
     use crate::tui::widgets::{self, FooterView, HeaderView, ScreenView};
+
+    /// Активная тема в golden-тестах: terminal-default (прежний вид).
+    fn t() -> &'static theme::Theme {
+        &theme::TERMINAL_DEFAULT
+    }
 
     /// Рендер попапа в TestBackend: текст буфера + терминал для проверок ячеек.
     fn render_popup_frame(width: u16, height: u16, view: &PopupView) -> Terminal<TestBackend> {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|frame| render_popup(frame, frame.area(), view, tr())).unwrap();
+        terminal.draw(|frame| render_popup(frame, frame.area(), view, t(), tr())).unwrap();
         terminal
     }
 
@@ -464,15 +485,15 @@ mod tests {
         // Remote dir — 3-я строка контента: inner.y = 10 (попап с y=9) + 2.
         let remote_value_x = (16 + LABEL_WIDTH + 1) as u16;
         let label_cell = terminal.backend().buffer()[(17, 12)].clone();
-        assert_eq!(label_cell.fg, Color::Red, "лейбл «Исходная папка:*» красный");
+        assert_eq!(label_cell.fg, t().err, "лейбл «Исходная папка:*» красный");
         let value_cell = terminal.backend().buffer()[(remote_value_x, 12)].clone();
-        assert_eq!(value_cell.fg, Color::Red, "значение поля красное");
+        assert_eq!(value_cell.fg, t().err, "значение поля красное");
         assert!(
             !value_cell.modifier.contains(Modifier::REVERSED),
             "ошибка важнее реверса фокуса"
         );
         let host_cell = terminal.backend().buffer()[(remote_value_x, 10)].clone();
-        assert_ne!(host_cell.fg, Color::Red, "соседнее поле не красится");
+        assert_ne!(host_cell.fg, t().err, "соседнее поле не красится");
     }
 
     #[test]
@@ -514,14 +535,14 @@ mod tests {
             files: Vec::new(),
             selected: None,
             details: None,
-            footer: FooterView { summary: String::new() },
+            footer: FooterView { summary: String::new(), theme_name: String::new() },
             ..Default::default()
         };
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         terminal
             .draw(|frame| {
-                widgets::render_screen(frame, frame.area(), &screen, tr());
-                render_popup(frame, frame.area(), &view(), tr());
+                widgets::render_screen(frame, frame.area(), &screen, t(), tr());
+                render_popup(frame, frame.area(), &view(), t(), tr());
             })
             .unwrap();
         let text = buffer_text(&terminal);

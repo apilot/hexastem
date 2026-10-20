@@ -456,6 +456,10 @@ pub struct App {
     lang: Lang,
     /// Язык переключён и ещё не сохранён в пресет (drain event loop'ом).
     lang_dirty: bool,
+    /// Индекс активной темы в `theme::ALL` (переключается `t`/`T`).
+    theme_index: usize,
+    /// Тема переключена и ещё не сохранена в пресет (drain event loop'ом).
+    theme_dirty: bool,
     quit_requested: bool,
     /// Запрошена отмена прогона (кооперативная — на границах стадий).
     cancel_requested: bool,
@@ -538,6 +542,29 @@ impl App {
     /// Язык переключён со времени прошлого drain'а (очищается).
     pub fn take_lang_dirty(&mut self) -> bool {
         std::mem::take(&mut self.lang_dirty)
+    }
+
+    /// Индекс активной темы (в `theme::ALL`).
+    pub fn theme_index(&self) -> usize {
+        self.theme_index
+    }
+
+    /// Установить тему без пометки «сохранить» (стартовое разрешение темы).
+    pub fn set_theme_index(&mut self, index: usize) {
+        self.theme_index = index;
+    }
+
+    /// Переключить тему по кругу (клавиши `t`/`T`); event loop сохранит выбор
+    /// в пресет (`take_theme_dirty`).
+    pub fn cycle_theme(&mut self, dir: i32) {
+        let count = crate::tui::theme::ALL.len() as i32;
+        self.theme_index = (self.theme_index as i32 + dir).rem_euclid(count) as usize;
+        self.theme_dirty = true;
+    }
+
+    /// Тема переключена со времени прошлого drain'а (очищается).
+    pub fn take_theme_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.theme_dirty)
     }
 
     pub fn should_quit(&self) -> bool {
@@ -874,6 +901,16 @@ impl App {
             // Язык интерфейса — в любом немодальном состоянии.
             KeyCode::Char('l') => {
                 self.toggle_lang();
+                return true;
+            }
+            // Тема оформления — в любом немодальном состоянии (попап Config
+            // обрабатывается раньше, клавиши уходят в текстовые поля).
+            KeyCode::Char('t') => {
+                self.cycle_theme(1);
+                return true;
+            }
+            KeyCode::Char('T') => {
+                self.cycle_theme(-1);
                 return true;
             }
             // Esc на табе Help закрывает справку, а не выходит из TUI.
@@ -1718,8 +1755,56 @@ mod tests {
         assert_eq!(letter.as_deref(), Some("l"), "клавиша дошла до поля фильтра");
     }
 
-    // --- быстрые проверки: привязка ошибки к полю -------------------------------
+    #[test]
+    fn t_and_t_cycle_themes_wrap_and_mark_dirty() {
+        let mut app = App::new();
+        assert_eq!(app.theme_index(), 0, "старт — terminal-default");
 
+        // `t` — следующая тема.
+        app.handle(&press(KeyCode::Char('t')));
+        assert_eq!(app.theme_index(), 1);
+        assert!(app.take_theme_dirty(), "event loop сохранит выбор в пресет");
+        assert!(!app.take_theme_dirty(), "drain одноразовый");
+
+        // `T` — предыдущая, с заворачиванием через край.
+        app.handle(&press(KeyCode::Char('t'))); // 2
+        app.handle(&press(KeyCode::Char('T'))); // 1
+        app.handle(&press(KeyCode::Char('T'))); // 0
+        app.handle(&press(KeyCode::Char('T'))); // 9 (wrap)
+        assert_eq!(app.theme_index(), 9);
+        assert!(app.take_theme_dirty());
+    }
+
+    #[test]
+    fn t_key_is_ignored_in_modal_states() {
+        // Попап запуска (Config): клавиша идёт в текстовое поле, тема не меняется.
+        let mut popup = App::new();
+        popup.handle(&press(KeyCode::Enter));
+        popup.handle(&press(KeyCode::Char('t')));
+        assert_eq!(popup.theme_index(), 0, "попап модален");
+        assert!(!popup.take_theme_dirty());
+
+        // Confirm выхода.
+        let mut confirm = App::new();
+        start_run(&mut confirm);
+        confirm.handle(&press(KeyCode::Esc));
+        confirm.handle(&press(KeyCode::Char('t')));
+        assert_eq!(confirm.theme_index(), 0, "confirm модален");
+        assert!(confirm.confirm_open());
+        assert!(!confirm.take_theme_dirty());
+
+        // Модальный ввод фильтра журнала.
+        let mut filter = App::new();
+        filter.handle(&press(KeyCode::Char('3')));
+        filter.handle(&press(KeyCode::Char('f')));
+        filter.handle(&press(KeyCode::Char('t')));
+        assert!(filter.log_filter_input().is_some());
+        let letter = filter.log_filter_input().map(|field| field.as_str().to_string());
+        assert_eq!(letter.as_deref(), Some("t"), "клавиша дошла до поля фильтра");
+        assert!(!filter.take_theme_dirty());
+    }
+
+    // --- быстрые проверки: привязка ошибки к полю -------------------------------
     /// Валидация возвращает конкретное поле для каждого пустого обязательного
     /// в обоих режимах: SMB — все четыре, локальный — только папки.
     #[test]

@@ -29,6 +29,7 @@ pub mod pathmode;
 pub mod persist;
 pub mod popup;
 pub mod runner;
+pub mod theme;
 pub mod widgets;
 
 use std::io::{self};
@@ -59,6 +60,7 @@ use crate::tui::event::{
 use crate::tui::gpu::GpuEvent;
 use crate::tui::i18n::{tr, Lang, StrTable};
 use crate::tui::persist::TuiSettings;
+use crate::tui::theme::Theme;
 use crate::tui::runner::{RunnerHandle, RunnerOptions};
 use crate::tui::widgets::{
     CurrentFileView, FileBadge, FileRowView, FooterView, HeaderView, ScreenView, WaveformView,
@@ -117,13 +119,17 @@ async fn event_loop(mut terminal: DefaultTerminal) -> io::Result<i32> {
     let mut tick = tokio::time::interval(Duration::from_millis(TICK_MILLIS));
     let mut app = App::new();
     // Язык интерфейса — из пресета (tui.toml); отсутствие файла = дефолт Ru.
-    app.set_lang(persist::load().lang());
+    // Тема: пресет → kitty-детект → terminal-default (см. theme::resolve_initial).
+    let settings = persist::load();
+    app.set_lang(settings.lang());
+    let mut theme = theme::resolve_initial(&settings);
+    app.set_theme_index(theme::index_of(theme.name).unwrap_or(0));
     let mut run: Option<ActiveRun> = None;
     let mut popup_open = false;
     let mut quit = false;
 
     while !quit {
-        terminal.draw(|frame| draw(frame, &app))?;
+        terminal.draw(|frame| draw(frame, &app, &theme))?;
         tokio::select! {
             maybe_event = rx_input.recv() => match maybe_event {
                 // Мышь маршрутизируется по зонам кадра: App геометрии не знает.
@@ -168,6 +174,14 @@ async fn event_loop(mut terminal: DefaultTerminal) -> io::Result<i32> {
             settings.lang = app.lang().label().to_string();
             let _ = persist::save(&settings);
         }
+        // Переключение темы (`t`/`T`): мгновенная перерисовка происходит сама
+        // (кадр на каждой итерации), выбор сохраняем в пресет.
+        if app.take_theme_dirty() {
+            theme = *theme::ALL[app.theme_index()];
+            let mut settings = persist::load();
+            settings.theme = Some(theme.name.to_string());
+            let _ = persist::save(&settings);
+        }
         // Старт-страж: запрос старта учитывается только вне прогона
         // (App::on_key уже не пускает 's'/Enter в Running — двойная защита).
         if app.state() == State::Config {
@@ -178,7 +192,7 @@ async fn event_loop(mut terminal: DefaultTerminal) -> io::Result<i32> {
         // Подтверждённый старт (повторный Enter после успешной валидации):
         // спека уже проверена — сохранить пресет и запустить прогон.
         if let Some(spec) = app.take_confirmed_start() {
-            let _ = persist::save(&settings_of_spec(&spec, app.lang()));
+            let _ = persist::save(&settings_of_spec(&spec, app.lang(), theme.name));
             run = Some(start_run(spec, tx_events.clone(), tx_gpu.clone()));
         }
         quit |= app.should_quit();
@@ -385,8 +399,9 @@ pub fn validate_spec(spec: &RunSpec, lang: Lang) -> Result<usize, String> {
     Ok(entries.iter().filter(|entry| entry.is_wav()).count())
 }
 
-/// Пресет из спеки для записи в `tui.toml` (язык — текущий, не сбрасывается).
-fn settings_of_spec(spec: &RunSpec, lang: Lang) -> TuiSettings {
+/// Пресет из спеки для записи в `tui.toml` (язык — текущий, не сбрасывается;
+/// тема — активная, не сбрасывается).
+fn settings_of_spec(spec: &RunSpec, lang: Lang, theme: &str) -> TuiSettings {
     TuiSettings {
         host: spec.host.clone(),
         share: spec.share.clone(),
@@ -395,6 +410,7 @@ fn settings_of_spec(spec: &RunSpec, lang: Lang) -> TuiSettings {
         dedup: spec.dedup,
         local_mode: spec.local_mode,
         lang: lang.label().to_string(),
+        theme: Some(theme.to_string()),
     }
 }
 
@@ -468,22 +484,22 @@ fn covers(rect: Rect, y: u16) -> bool {
 /// Выбор кадра: слишком маленький терминал → заглушка, иначе основной UI
 /// (+ попап поверх в состоянии Config). Публично для интеграционных тестов
 /// (TestBackend рендерит тот же кадр, что и живой event loop).
-pub fn draw(frame: &mut Frame, app: &App) {
+pub fn draw(frame: &mut Frame, app: &App, theme: &Theme) {
     let area = frame.area();
     let table = tr(app.lang());
     if is_too_small(area) {
-        draw_too_small(frame, area, table);
+        draw_too_small(frame, area, theme, table);
         return;
     }
-    widgets::render_screen(frame, area, &screen_view(app), table);
+    widgets::render_screen(frame, area, &screen_view(app, theme), theme, table);
     if app.state() == State::Config {
         if let Some(popup) = app.popup_view() {
-            popup::render_popup(frame, area, &popup, table);
+            popup::render_popup(frame, area, &popup, theme, table);
         }
     }
     // Confirm выхода — поверх всего (и попапа невозможен: Running ≠ Config).
     if app.confirm_open() {
-        widgets::render_confirm(frame, area, table);
+        widgets::render_confirm(frame, area, theme, table);
     }
 }
 
@@ -492,8 +508,8 @@ fn is_too_small(area: Rect) -> bool {
 }
 
 /// Взгляд на кадр из состояния App: шапка из конфига прогона, активный таб
-/// (Files/Dedup/Log/Help), таблица, журнал, сводка в footer.
-fn screen_view(app: &App) -> ScreenView {
+/// (Files/Dedup/Log/Help), таблица, журнал, сводка + имя темы в footer.
+fn screen_view(app: &App, theme: &Theme) -> ScreenView {
     let table = tr(app.lang());
     let (dedup_pairs, dedup_unparseable) = app
         .outcome()
@@ -510,7 +526,10 @@ fn screen_view(app: &App) -> ScreenView {
         selected: (!app.files().is_empty()).then_some(app.selected_index()),
         // Details-панель — отдельный этап (таб Files, полный режим).
         details: None,
-        footer: FooterView { summary: footer_summary(app, table) },
+        footer: FooterView {
+            summary: footer_summary(app, table),
+            theme_name: theme.name.to_string(),
+        },
         dedup_pairs,
         dedup_unparseable,
         log: app.log().clone(),
@@ -690,13 +709,13 @@ fn footer_summary(app: &App, table: &StrTable) -> String {
 }
 
 /// Заглушка при недостаточном размере (нужно `MIN_WIDTH`×`MIN_HEIGHT`).
-fn draw_too_small(frame: &mut Frame, area: Rect, table: &StrTable) {
+fn draw_too_small(frame: &mut Frame, area: Rect, theme: &Theme, table: &StrTable) {
     let message = vec![
         Line::from(table.too_small_title),
         Line::from((table.too_small_size)(MIN_WIDTH, MIN_HEIGHT, area.width, area.height)),
     ];
     let paragraph = Paragraph::new(message)
-        .style(Style::new().yellow())
+        .style(Style::new().fg(theme.highlight))
         .alignment(ratatui::layout::Alignment::Center);
     frame.render_widget(paragraph, area);
 }
@@ -714,7 +733,7 @@ mod tests {
     fn render(width: u16, height: u16, app: &App) -> String {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|frame| draw(frame, app)).unwrap();
+        terminal.draw(|frame| draw(frame, app, &theme::TERMINAL_DEFAULT)).unwrap();
         terminal
             .backend()
             .buffer()
@@ -1310,7 +1329,7 @@ mod tests {
             local_mode: true,
         };
 
-        let settings = settings_of_spec(&spec, Lang::Ru);
+        let settings = settings_of_spec(&spec, Lang::Ru, "terminal-default");
 
         assert!(!settings.dedup);
         assert!(settings.local_mode);
