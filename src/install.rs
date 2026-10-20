@@ -6,8 +6,10 @@
 //! компонентов ([cuda_cudart, libcublas, libcurand, cudnn]) → потоковое
 //! скачивание `.tar.xz` ([`download_with_progress`], ureq+rustls, без openssl)
 //! → распаковка только `lib/*.so*` ([`unpack_so_files`], tar+xz2; заглушка
-//! драйвера `libcuda.so*` исключается — настоящий драйвер резолвит система) →
-//! манифест [`Manifest`] рядом с библиотеками.
+//! драйвера `libcuda.so*` исключается — настоящий драйвер резолвит система;
+//! `libnvblas.so*` и bare-копии `lib<имя>.so` — точные дубли полной версии —
+//! тоже: bare-прелоад даёт второй инстанс cuBLAS → сегфолт, см. док задачи
+//! «Сегфолт-диагноз (финал)») → манифест [`Manifest`] рядом с библиотеками.
 //!
 //! Движок затем делает preload этих библиотек по полным путям
 //! ([`crate::engine::ort_session::preload_cuda_libs`]) — soname'ы уже в
@@ -478,9 +480,10 @@ fn http_agent() -> ureq::Agent {
 /// кладёт файлы плоско в `lib_dir` (имя файла = последний сегмент пути —
 /// path traversal исключён по построению), права 0755. Симлинки и не-`lib`
 /// записи пропускаются (soname-файлы `.so.12` — обычные файлы внутри архива).
-/// Заглушка драйвера `libcuda.so*` ([`is_cuda_driver_stub_name`]) НЕ
-/// извлекается и в манифест не попадает. Возвращает список распакованных
-/// файлов (относительно корня установки).
+/// НЕ извлекаются и в манифест не попадают: заглушка драйвера `libcuda.so*`
+/// ([`is_cuda_driver_stub_name`]), `libnvblas.so*` ([`is_nvblas_name`]) и
+/// bare-копии `lib<имя>.so` ([`is_bare_soname_name`]). Возвращает список
+/// распакованных файлов (относительно корня установки).
 ///
 /// # Errors
 /// [`AppError::Install`]: не читается xz/tar, ошибка записи файла.
@@ -533,12 +536,19 @@ pub fn unpack_so_files(archive_path: &Path, lib_dir: &Path) -> Result<Vec<Manife
 }
 
 /// Фильтр записей архива: есть сегмент `lib`/`lib64` И имя файла содержит
-/// `.so`, КРОМЕ заглушки драйвера ([`is_cuda_driver_stub_name`]).
+/// `.so`, КРОМЕ: заглушки драйвера ([`is_cuda_driver_stub_name`]),
+/// `libnvblas.so*` ([`is_nvblas_name`]) и bare-копий ([`is_bare_soname_name`]).
 /// Возвращает плоское имя файла для lib_dir.
 fn keep_so_entry(path: &Path) -> Option<String> {
     let file_name = path.file_name()?.to_str()?;
-    // Заглушку отсеиваем по имени сразу — в lib/ и манифест она не попадает.
-    if is_cuda_driver_stub_name(file_name) {
+    // Лишнее отсеиваем по имени сразу — в lib/ и манифест оно не попадает:
+    // заглушка перехватила бы soname настоящего драйвера; bare-копия и
+    // nvblas дали бы в preload ВТОРОЙ инстанс cuBLAS (двойное глобальное
+    // состояние → сегфолт, боевой диагноз 2026-10-20).
+    if is_cuda_driver_stub_name(file_name)
+        || is_nvblas_name(file_name)
+        || is_bare_soname_name(file_name)
+    {
         return None;
     }
     let has_lib = path
@@ -552,9 +562,33 @@ fn keep_so_entry(path: &Path) -> Option<String> {
 /// наш каталог и открыть при preload, она перехватит soname НАСТОЯЩЕГО
 /// драйвера в процессе, и ORT получит «CUDA driver is a stub library» вместо
 /// драйвера. Настоящий `libcuda.so.1` резолвится системой (NEEDED провайдера
-/// → ldconfig). `libnvblas.so*` НЕ заглушка и не исключается (безвреден).
+/// → ldconfig). Сам `libnvblas.so*` не заглушка, но исключается отдельно
+/// ([`is_nvblas_name`]).
 fn is_cuda_driver_stub_name(file_name: &str) -> bool {
     file_name == "libcuda.so" || file_name.starts_with("libcuda.so.")
+}
+
+/// Bare-копия soname: имя ровно `lib<имя>.so` (после `.so` ничего нет). В
+/// редист-архивах NVIDIA такие файлы — байт-в-байт копии полной версии
+/// (`libcublas.so` ≡ `libcublas.so.12.6.4.1`, идентичные sha256). dlopen
+/// bare-копии по полному пути регистрирует soname `libcublas.so.12` ПОД ЕЁ
+/// ИМЕНЕМ → второй независимый инстанс cuBLAS (то же содержимое, другое имя
+/// файла = другой хендл) → двойное глобальное состояние → сегфолт в ORT
+/// `commit_from_file` (боевой диагноз 2026-10-20, док задачи «Сегфолт-диагноз
+/// (финал)»). Поэтому bare-файлы не извлекаются и в манифест не попадают.
+/// Рабочий голый soname `libcudnn.so` фильтр практически не задевает: в
+/// тарболле это симлинк (симлинки не извлекаются и так), а файловый симлинк
+/// создаёт отдельно [`link_cudnn_bare_soname`] (в манифест не пишется).
+pub(crate) fn is_bare_soname_name(file_name: &str) -> bool {
+    file_name.starts_with("lib") && file_name.ends_with(".so")
+}
+
+/// `libnvblas.so*` (все варианты имени): nvBLAS-интерпосер. CUDA-провайдеру
+/// ORT не нужен (NEEDED провайдера: libcublasLt.so.12, libcublas.so.12,
+/// libcurand.so.10, libcudart.so.12), а в preload'е лишний и опасен тем же
+/// механизмом двойного инстанса. Не извлекается и не грузится.
+pub(crate) fn is_nvblas_name(file_name: &str) -> bool {
+    file_name == "libnvblas.so" || file_name.starts_with("libnvblas.so.")
 }
 
 /// После распаковки cuDNN создаёт в `lib_dir` симлинк `libcudnn.so` →
@@ -1092,7 +1126,8 @@ mod tests {
     #[test]
     fn cuda_stub_filter_covers_only_libcuda_so_names() {
         // Границы фильтра: заглушки — да, всё остальное (cudart, nvblas,
-        // похожие имена) — нет. libnvblas.so* НЕ исключается (безвреден).
+        // похожие имена) — нет. nvblas и bare-копии исключаются ОТДЕЛЬНЫМИ
+        // правилами (is_nvblas_name / is_bare_soname_name), не этим фильтром.
         for stub in ["libcuda.so", "libcuda.so.1", "libcuda.so.580.82.07"] {
             assert!(is_cuda_driver_stub_name(stub), "{stub} — заглушка");
         }
@@ -1104,6 +1139,92 @@ mod tests {
         ] {
             assert!(!is_cuda_driver_stub_name(keep), "{keep} — не заглушка");
         }
+    }
+
+    #[test]
+    fn bare_and_nvblas_filters_boundaries() {
+        // bare = имя ровно lib<имя>.so (после .so ничего нет); версионированные
+        // имена (.so.12, .so.12.6.4.1) — не bare. nvblas — любой вариант имени.
+        for bare in ["libcublas.so", "libcublasLt.so", "libcudnn.so", "libnvblas.so"] {
+            assert!(is_bare_soname_name(bare), "{bare} — bare");
+        }
+        for full in [
+            "libcublas.so.12",
+            "libcublas.so.12.6.4.1",
+            "libcublasLt.so.12.6.4.1",
+            "libcudart.so.12.6.77",
+            "libcudnn.so.9",
+        ] {
+            assert!(!is_bare_soname_name(full), "{full} — не bare");
+        }
+        for nv in ["libnvblas.so", "libnvblas.so.12", "libnvblas.so.12.6.4.1"] {
+            assert!(is_nvblas_name(nv), "{nv} — nvblas");
+        }
+        for other in ["libcublas.so.12", "libcurand.so.10", "libcuda.so.1"] {
+            assert!(!is_nvblas_name(other), "{other} — не nvblas");
+        }
+    }
+
+    #[test]
+    fn unpack_excludes_bare_soname_copies_and_nvblas() {
+        // Боевой диагноз (финал): редист cublas кладёт в lib/ bare-файлы
+        // libcublas.so / libcublasLt.so — точные (байт-в-байт) копии полной
+        // версии. dlopen такой копии по полному пути регистрирует soname
+        // libcublas.so.12 ПОД ЕЁ ИМЕНЕМ → второй инстанс cuBLAS → двойное
+        // глобальное состояние → сегфолт в commit_from_file. nvblas —
+        // интерпосер, провайдеру не нужен. Поэтому bare-файлы и nvblas НЕ
+        // извлекаются и в манифест не попадают; версионированные извлекаются.
+        let root =
+            std::env::temp_dir().join(format!("hexastem_unpack_bare_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let archive_path = root.join("cublas.tar.xz");
+        let lib_dir = root.join("out");
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        let tar_xz = File::create(&archive_path).unwrap();
+        let enc = xz2::write::XzEncoder::new(tar_xz, 0);
+        let mut builder = tar::Builder::new(enc);
+        let add = |b: &mut tar::Builder<xz2::write::XzEncoder<File>>, path: &str, data: &[u8]| {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append_data(&mut h, path, data).unwrap();
+        };
+        add(&mut builder, "topdir/lib/libcublas.so", b"BARE_CUBLAS");
+        add(&mut builder, "topdir/lib/libcublas.so.12.6.4.1", b"FULL_CUBLAS");
+        add(&mut builder, "topdir/lib/libcublasLt.so", b"BARE_CUBLASLT");
+        add(&mut builder, "topdir/lib/libnvblas.so", b"BARE_NVBLAS");
+        add(&mut builder, "topdir/lib/libnvblas.so.12.6.4.1", b"FULL_NVBLAS");
+        add(&mut builder, "topdir/lib/libcudart.so.12.6.77", b"REAL_CUDART");
+        builder.into_inner().unwrap().finish().unwrap();
+
+        let files = unpack_so_files(&archive_path, &lib_dir).unwrap();
+        let mut paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            ["lib/libcublas.so.12.6.4.1", "lib/libcudart.so.12.6.77"],
+            "в манифесте только версионированные: {paths:?}"
+        );
+        for absent in [
+            "libcublas.so",
+            "libcublasLt.so",
+            "libnvblas.so",
+            "libnvblas.so.12.6.4.1",
+        ] {
+            assert!(!lib_dir.join(absent).exists(), "{absent} не должен извлекаться");
+        }
+        assert_eq!(
+            fs::read(lib_dir.join("libcublas.so.12.6.4.1")).unwrap(),
+            b"FULL_CUBLAS"
+        );
+        assert_eq!(
+            fs::read(lib_dir.join("libcudart.so.12.6.77")).unwrap(),
+            b"REAL_CUDART"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

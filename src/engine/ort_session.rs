@@ -48,6 +48,18 @@
 //! «CUDA failure 34: CUDA driver is a stub library» вместо драйвера. Настоящий
 //! `libcuda.so.1` резолвится системой (NEEDED провайдера → ldconfig).
 //!
+//! Bare-копии и nvblas: файлы с bare-именем `lib<имя>.so` (после `.so`
+//! ничего; в редист-архивах это точные байт-в-байт копии полной версии) и
+//! `libnvblas.so*` (интерпосер) из манифеста НЕ загружаются
+//! ([`crate::install::is_bare_soname_name`],
+//! [`crate::install::is_nvblas_name`]): dlopen bare-копии регистрирует
+//! soname `libcublas.so.12` ПОД ЕЁ ИМЕНЕМ → ВТОРОЙ независимый инстанс
+//! cuBLAS (то же содержимое, другое имя файла = другой хендл) → двойное
+//! глобальное состояние → сегфолт в `commit_from_file` (боевой диагноз
+//! 2026-10-20, док задачи «Сегфолт-диагноз (финал)»). Это лечение
+//! СУЩЕСТВУЮЩИХ установок, где bare-файлы уже на диске и записаны в
+//! манифест; при наличии таких — одна суммарная строка в sink.
+//!
 //! Диагностика preload идёт через приёмник [`StderrSink`]: TUI подставляет
 //! канальный sink — строки попадают в журнал, а не печатаются поверх
 //! alt-screen; CLI — eprintln-дефолт.
@@ -234,16 +246,20 @@ fn preload_multipass(files: &[PathBuf], loader: &dyn LibLoader, sink: &StderrSin
 /// (`libcuda.so`, `libcuda.so.1`, …). Наш каталог не грузит такие файлы
 /// НИКОГДА (см. модульную доку: SONAME заглушки перехватил бы настоящий
 /// драйвер). `libcudart.so*`, `libnvblas.so*` и прочие начинаются иначе —
-/// фильтр их не задевает.
+/// фильтр их не задевает (nvblas и bare-копии отсекаются отдельным правилом
+/// в [`preload_manifest_libs`]).
 fn is_cuda_driver_stub(file_name: &str) -> bool {
     file_name.starts_with("libcuda.so")
 }
 
 /// Читает манифест установки, отбирает существующие файлы (отсутствующие —
 /// лог-пропуск, не фатал) и грузит их multi-pass ([`preload_multipass`]).
-/// Файлы-заглушки драйвера `libcuda.so*` ([`is_cuda_driver_stub`]) не
-/// попадают в загрузку никогда; если хоть один был в манифесте — в `sink`
-/// уходит ровно одна строка-пропуск.
+/// НЕ попадают в загрузку никогда: заглушки драйвера `libcuda.so*`
+/// ([`is_cuda_driver_stub`]) и bare/nvblas-копии (bare `lib<имя>.so` —
+/// точный дубликат полной версии: dlopen даёт ВТОРОЙ инстанс cuBLAS →
+/// сегфолт; `libnvblas.so*` — интерпосер, провайдеру не нужен; см.
+/// модульную доку). Если такие были в манифесте — в `sink` уходит ровно
+/// одна строка-пропуск на категорию (заглушка / bare+nvblas).
 ///
 /// # Errors
 /// Строка: манифест отсутствует или не читается.
@@ -255,6 +271,7 @@ fn preload_manifest_libs(
     let manifest = crate::install::Manifest::read(dir).map_err(|e| e.to_string())?;
     let mut files = Vec::new();
     let mut stub_skipped = false;
+    let mut bare_skipped = false;
     for component in &manifest.components {
         for file in &component.files {
             // Фильтр по ИМЕНИ до проверки существования: заглушка не грузится
@@ -266,6 +283,18 @@ fn preload_manifest_libs(
                 .unwrap_or_default();
             if is_cuda_driver_stub(name) {
                 stub_skipped = true;
+                continue;
+            }
+            // Bare-копия (lib<имя>.so ровно) — точный дубликат полной версии:
+            // dlopen по её пути регистрирует soname ПОД ЕЁ ИМЕНЕМ → второй
+            // инстанс cuBLAS → двойное глобальное состояние → сегфолт.
+            // nvblas — интерпосер, провайдеру не нужен. Лечение СУЩЕСТВУЮЩИХ
+            // установок: у них bare-файлы уже на диске и в манифесте (новый
+            // установщик их больше не кладёт).
+            if crate::install::is_bare_soname_name(name)
+                || crate::install::is_nvblas_name(name)
+            {
+                bare_skipped = true;
                 continue;
             }
             let full = dir.join(&file.path);
@@ -281,6 +310,9 @@ fn preload_manifest_libs(
     }
     if stub_skipped {
         sink("[engine] CUDA preload: libcuda.so пропущен — используется драйвер системы");
+    }
+    if bare_skipped {
+        sink("[engine] CUDA preload: bare/nvblas-копии пропущены (предохранитель двойной загрузки cuBLAS)");
     }
     Ok(preload_multipass(&files, loader, sink))
 }
@@ -654,6 +686,43 @@ mod tests {
         assert_eq!(skips.len(), 1, "ровно одна строка-пропуск, реально: {got:?}");
         assert!(
             skips[0].contains("libcuda.so пропущен") && skips[0].contains("драйвер системы"),
+            "текст пропуска: {}",
+            skips[0]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preload_skips_bare_and_nvblas_with_single_sink_line() {
+        // Боевой диагноз (финал): в манифесте СУЩЕСТВУЮЩЕЙ установки есть
+        // bare libcublas.so (точная копия полной версии) и nvblas. dlopen
+        // bare-копии = второй инстанс cuBLAS = сегфолт, поэтому bare/nvblas
+        // не открываются НИ РАЗУ (ноль попыток), версионированная загружается,
+        // в sink — ровно одна суммарная строка-пропуск.
+        let (dir, f) = fake_install(
+            "bare",
+            &["libcublas.so", "libcublas.so.12.6.4.1", "libnvblas.so.12.6.4.1"],
+        );
+        let loader = FakeLoader::new();
+        let lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let collector = Arc::clone(&lines);
+        let sink: StderrSink = Arc::new(move |line: &str| {
+            collector.lock().expect("sink mutex").push(line.to_string());
+        });
+        let loaded = preload_manifest_libs(&dir, &loader, &sink).unwrap();
+        assert_eq!(loaded, 1, "загружена только версионированная");
+        assert!(!loader.is_loaded(&f[0]), "bare libcublas.so не открыт");
+        assert!(!loader.is_loaded(&f[2]), "nvblas не открыт");
+        assert!(
+            loader.is_loaded(&f[1]),
+            "версионированная libcublas.so.12.6.4.1 загружена"
+        );
+        assert_eq!(loader.attempts(), 1, "попыток открыть bare/nvblas — ноль");
+        let got = lines.lock().expect("sink mutex");
+        let skips: Vec<&String> = got.iter().filter(|l| l.contains("пропущены")).collect();
+        assert_eq!(skips.len(), 1, "ровно одна суммарная строка, реально: {got:?}");
+        assert!(
+            skips[0].contains("bare/nvblas-копии пропущены"),
             "текст пропуска: {}",
             skips[0]
         );
