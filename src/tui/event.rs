@@ -15,6 +15,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::dedup::DedupSummary;
 use crate::envelope::StereoEnvelope;
 use crate::pipeline::{BatchResult, FileResult};
+use crate::tui::devices::DeviceSnapshot;
 use crate::tui::gpu::GpuEvent;
 
 /// Стадия файла в UI-модели. Переходы детерминированы пайплайном:
@@ -133,6 +134,9 @@ pub enum AppEvent {
     Ignored,
     /// Снимок GPU-поллера (маппинг в `GpuView` шапки).
     Gpu(GpuEvent),
+    /// Скан устройств завершён (spawn_blocking): снимок для таба Devices.
+    /// `Box` — не раздуваем перечисление (снимок не нужен в hot path).
+    DevicesScanned { snapshot: Box<DeviceSnapshot> },
     /// Валидация полей попапа завершена (spawn_blocking): `None` — все
     /// проверки пройдены (`wav_count` — найдено .wav листингом), спека ждёт
     /// подтверждения старта повторным Enter.

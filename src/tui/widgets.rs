@@ -23,6 +23,7 @@ use ratatui::Frame;
 use crate::dedup::{KeeperReason, PairReport};
 use crate::envelope::StereoEnvelope;
 use crate::pipeline::EXPECTED_STEM_COUNT;
+use crate::tui::devices::{recommend, DeviceSnapshot, Recommendation};
 use crate::tui::i18n::StrTable;
 use crate::tui::log::{LogBuffer, LogEntry};
 use crate::tui::theme::{self, Theme};
@@ -56,7 +57,7 @@ const FILES_BAR_WIDTH: usize = 6;
 const FULL_LAYOUT_MIN_WIDTH: u16 = 100;
 /// Ширина DETAILS-колонки: подпись waveform (40 символов) + рамка + запас.
 const DETAILS_WIDTH: u16 = 44;
-const TAB_COUNT: usize = 4;
+const TAB_COUNT: usize = 5;
 
 // --- стили темы -------------------------------------------------------------------
 //
@@ -316,10 +317,12 @@ pub enum Tab {
     Log,
     /// Справка.
     Help,
+    /// Устройства: скан железа + рекомендация бэкенда.
+    Devices,
 }
 
-/// Порядок и подписи табов (индекс = клавиша 1..4).
-pub const TABS: [Tab; TAB_COUNT] = [Tab::Files, Tab::Dedup, Tab::Log, Tab::Help];
+/// Порядок и подписи табов (индекс = клавиша 1..5).
+pub const TABS: [Tab; TAB_COUNT] = [Tab::Files, Tab::Dedup, Tab::Log, Tab::Help, Tab::Devices];
 
 impl Tab {
     /// Подпись таба с номером клавиши (локализованная).
@@ -329,6 +332,7 @@ impl Tab {
             Self::Dedup => tr.tab_dedup,
             Self::Log => tr.tab_log,
             Self::Help => tr.tab_help,
+            Self::Devices => tr.tab_devices,
         }
     }
 
@@ -365,6 +369,10 @@ pub struct ScreenView {
     pub banner: Option<String>,
     /// Индикатор текущего файла в статус-строке (`None` — не показывать).
     pub current: Option<CurrentFileView>,
+    /// Снимок устройств (таб Devices); `None` — ещё не сканировали.
+    pub devices: Option<DeviceSnapshot>,
+    /// Идёт сканирование устройств (индикатор на пустой панели).
+    pub devices_scanning: bool,
 }
 
 /// Прямоугольники зон кадра (рендер и мышь используют одни значения).
@@ -1109,6 +1117,123 @@ fn render_dedup_table(frame: &mut Frame, area: Rect, pairs: &[PairReport], t: &T
     frame.render_widget(Table::new(rows, widths).header(header), area);
 }
 
+/// Таб «Устройства»: карточка железа + рекомендация бэкенда/варианта модели.
+/// Обычная контент-зона таба (стабильный лэйаут кадра не меняется); все
+/// стили — слоты темы. `None` без сканирования — пустая рамка (скан придёт
+/// событием `DevicesScanned`).
+fn render_devices(
+    frame: &mut Frame,
+    area: Rect,
+    devices: Option<&DeviceSnapshot>,
+    scanning: bool,
+    t: &Theme,
+    tr: &StrTable,
+) {
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .title(tr.devices_title)
+        .border_style(border(t));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.is_empty() {
+        return;
+    }
+    let Some(snapshot) = devices else {
+        if scanning {
+            frame.render_widget(Paragraph::new(tr.devices_scanning).style(dim(t)), inner);
+        }
+        return;
+    };
+    let mut lines = device_lines(snapshot, t, tr);
+    if scanning {
+        // Повторный скан поверх уже показанных данных — строкой в конце.
+        lines.push(Line::from(Span::styled(tr.devices_scanning, dim(t))));
+    }
+    lines.push(Line::from(String::new()));
+    lines.push(Line::from(Span::styled(tr.devices_rescan_hint, hint(t))));
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Строки карточки устройств (без рамки и подсказки клавиши). Компактно:
+/// CPU и GPU — по одной строке (карточка должна влезать в контент-зону
+/// малого экрана 80×24: контент ~10 рядов).
+fn device_lines(snapshot: &DeviceSnapshot, t: &Theme, tr: &StrTable) -> Vec<Line<'static>> {
+    let cores = (tr.devices_cpu_cores)(snapshot.cpu.cores);
+    let cpu_value = match snapshot.cpu.model.as_deref() {
+        Some(model) => format!("{model} — {cores}"),
+        None => format!("{} — {cores}", tr.devices_unknown),
+    };
+    let (gpu_value, gpu_style) = match snapshot.gpu.as_ref() {
+        Some(gpu) => {
+            let vram = gpu
+                .vram_mib
+                .map(|mib| (tr.devices_vram)(f64::from(mib) / 1024.0))
+                .unwrap_or_else(|| tr.devices_vram_unknown.to_string());
+            (format!("{} — {vram}", gpu.name), filled(t))
+        }
+        None => (tr.devices_gpu_none.to_string(), dim(t)),
+    };
+    let (cuda_value, cuda_style) = if snapshot.cuda_preliminary {
+        (tr.devices_cuda_available, Style::new().fg(t.ok))
+    } else {
+        (tr.devices_cuda_missing, dim(t))
+    };
+
+    let mut lines = vec![
+        label_value(tr.devices_cpu, &cpu_value, filled(t), t),
+        label_value(tr.devices_gpu, &gpu_value, gpu_style, t),
+        label_value(tr.devices_cuda, cuda_value, cuda_style, t),
+        Line::from(Span::styled(tr.devices_cuda_note, dim(t))),
+    ];
+    if snapshot.model.present {
+        let name = snapshot
+            .model
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| snapshot.model.path.to_string_lossy().into_owned());
+        let size = snapshot
+            .model
+            .size_gb
+            .map(|gb| (tr.devices_model_size)(gb))
+            .unwrap_or_default();
+        let value = if size.is_empty() { name } else { format!("{name} — {size}") };
+        lines.push(label_value(tr.devices_model, &value, filled(t), t));
+    } else {
+        lines.push(label_value(tr.devices_model, tr.devices_model_missing, error(t), t));
+    }
+    lines.push(Line::from(String::new()));
+    lines.extend(reco_lines(snapshot, t, tr));
+    lines
+}
+
+/// Строка рекомендации (значение + честная пометка fp16) и строка-объяснение.
+fn reco_lines(snapshot: &DeviceSnapshot, t: &Theme, tr: &StrTable) -> Vec<Line<'static>> {
+    let (value, why, note) = match recommend(snapshot) {
+        Recommendation::CudaFp32 => (tr.reco_cuda_fp32, tr.reco_cuda_fp32_why, None),
+        Recommendation::CudaFp16 => {
+            (tr.reco_cuda_fp16, tr.reco_cuda_fp16_why, Some(tr.reco_fp16_note))
+        }
+        Recommendation::CpuFp32 => (tr.reco_cpu_fp32, tr.reco_cpu_fp32_why, None),
+    };
+    let mut spans = vec![
+        Span::styled(format!("{} ", tr.devices_reco), accent(t)),
+        Span::styled(value.to_string(), Style::new().fg(t.ok)),
+    ];
+    if let Some(note) = note {
+        spans.push(Span::styled(format!(" — {note}"), Style::new().fg(t.warn)));
+    }
+    vec![Line::from(spans), Line::from(Span::styled(why, dim(t)))]
+}
+
+/// Строка «Метка: значение» — метка жирным акцентом, стиль значения — аргумент.
+fn label_value(label: &'static str, value: &str, value_style: Style, t: &Theme) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("{label}: "), header(t)),
+        Span::styled(value.to_string(), value_style),
+    ])
+}
+
 fn dedup_row(pair: &PairReport, t: &Theme, tr: &StrTable) -> Row<'static> {
     let (clip, clip_style) = clip_flag(pair.kept_clipping, pair.dup_clipping, t);
     let (renamed, renamed_style) = if pair.rename_error.is_some() {
@@ -1259,12 +1384,13 @@ pub fn render_help(frame: &mut Frame, area: Rect, t: &Theme, tr: &StrTable) {
 /// Пары «клавиша — описание» справки (клавиши языконезависимы).
 fn help_lines(tr: &StrTable) -> Vec<(&'static str, &'static str)> {
     vec![
-        ("[1–4]/Tab", tr.help_tabs),
+        ("[1–5]/Tab", tr.help_tabs),
         ("?", tr.help_self),
         ("Enter/s", tr.help_start),
         ("Enter", tr.help_new_cycle),
         ("p", tr.help_pause),
         ("r", tr.help_retry),
+        ("r", tr.help_rescan),
         ("x", tr.help_clear_files),
         ("↑/↓, j/k", tr.help_select),
         ("f", tr.help_filter),
@@ -1350,6 +1476,16 @@ pub fn render_screen(frame: &mut Frame, area: Rect, view: &ScreenView, t: &Theme
         }
         Tab::Log => {
             render_log(frame, zones.content, &view.log, view.log_filter_input.as_ref(), t, tr);
+        }
+        Tab::Devices => {
+            render_devices(
+                frame,
+                zones.content,
+                view.devices.as_ref(),
+                view.devices_scanning,
+                t,
+                tr,
+            );
         }
         // Фон — таблица файлов, справка поверх.
         Tab::Help => {
@@ -1515,9 +1651,11 @@ pub fn file_row_at(y: u16, table_area: Rect) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::devices::{CpuInfo, DeviceGpu, ModelInfo};
     use crate::tui::i18n::{self, Lang};
     use ratatui::Terminal;
     use ratatui::style::Color;
+    use std::path::PathBuf;
 
     /// Активная тема в golden-тестах: terminal-default сохраняет прежний вид.
     fn t() -> &'static Theme {
@@ -1694,12 +1832,13 @@ mod tests {
     // --- карта координат для мыши ---
 
     #[test]
-    fn tab_at_hits_four_equal_zones() {
+    fn tab_at_hits_five_equal_zones() {
         let area = Rect::new(0, 10, 80, 1);
         assert_eq!(tab_at(10, area), Some(Tab::Files));
         assert_eq!(tab_at(25, area), Some(Tab::Dedup));
         assert_eq!(tab_at(45, area), Some(Tab::Log));
-        assert_eq!(tab_at(79, area), Some(Tab::Help));
+        assert_eq!(tab_at(50, area), Some(Tab::Help));
+        assert_eq!(tab_at(79, area), Some(Tab::Devices));
     }
 
     #[test]
@@ -2629,6 +2768,118 @@ mod tests {
         assert!(text.contains("не разобраны как WAV: broken.wav"), "примечание");
     }
 
+    // --- таб Devices -----------------------------------------------------------
+
+    fn device_snapshot_fixture() -> DeviceSnapshot {
+        DeviceSnapshot {
+            cpu: CpuInfo { model: Some("Intel Test CPU".into()), cores: 12 },
+            gpu: Some(DeviceGpu { name: "RTX 4090".into(), vram_mib: Some(24564) }),
+            cuda_preliminary: true,
+            model: ModelInfo {
+                path: PathBuf::from("/models/bs_roformer.onnx"),
+                present: true,
+                size_gb: Some(1.2),
+            },
+        }
+    }
+
+    #[test]
+    fn devices_tab_renders_hardware_card() {
+        let view = tab_view(Tab::Devices, |v| v.devices = Some(device_snapshot_fixture()));
+        let terminal = render_frame(100, 30, |f, area| render_screen(f, area, &view, t(), tr()));
+        let text = buffer_text(&terminal);
+
+        assert!(text.contains(" Устройства "), "заголовок панели");
+        assert!(text.contains("CPU: Intel Test CPU"));
+        assert!(text.contains("ядер: 12"));
+        assert!(text.contains("GPU: RTX 4090"));
+        assert!(text.contains("VRAM: 24.0 ГБ"));
+        assert!(text.contains("CUDA: доступна (предварительно)"));
+        assert!(text.contains("финальный вердикт — при старте движка"));
+        assert!(text.contains("Модель: bs_roformer.onnx"));
+        assert!(text.contains("1.2 ГБ"));
+        assert!(text.contains("Рекомендация: CUDA + fp32 (текущая модель)"));
+        assert!(text.contains("r — пересканировать устройства"), "подсказка клавиши");
+    }
+
+    #[test]
+    fn devices_tab_marks_fp16_as_planned() {
+        let view = tab_view(Tab::Devices, |v| {
+            v.devices = Some(DeviceSnapshot {
+                gpu: Some(DeviceGpu { name: "RTX 3050".into(), vram_mib: Some(6132) }),
+                ..device_snapshot_fixture()
+            });
+        });
+        let terminal = render_frame(100, 30, |f, area| render_screen(f, area, &view, t(), tr()));
+        let text = buffer_text(&terminal);
+
+        assert!(text.contains("CUDA + fp16"));
+        assert!(text.contains("fp16-модель — в планах"), "честная пометка");
+        assert!(text.contains("VRAM 4–8 ГБ"), "объяснение");
+    }
+
+    #[test]
+    fn devices_tab_without_gpu_recommends_cpu() {
+        let view = tab_view(Tab::Devices, |v| {
+            v.devices = Some(DeviceSnapshot {
+                gpu: None,
+                cuda_preliminary: false,
+                model: ModelInfo {
+                    path: PathBuf::from("/models/bs_roformer.onnx"),
+                    present: false,
+                    size_gb: None,
+                },
+                ..device_snapshot_fixture()
+            });
+        });
+        let terminal = render_frame(100, 30, |f, area| render_screen(f, area, &view, t(), tr()));
+        let text = buffer_text(&terminal);
+
+        assert!(text.contains("GPU NVIDIA не обнаружена"));
+        assert!(text.contains("CUDA: не обнаружена"));
+        assert!(text.contains("Модель: файл не найден"));
+        assert!(text.contains("Рекомендация: CPU + текущая модель fp32"));
+    }
+
+    #[test]
+    fn devices_tab_unknown_vram_shows_unknown() {
+        // GPU есть, VRAM драйвер не дал — честное «неизвестно», CPU-рекомендация.
+        let view = tab_view(Tab::Devices, |v| {
+            v.devices = Some(DeviceSnapshot {
+                gpu: Some(DeviceGpu { name: "RTX A2000".into(), vram_mib: None }),
+                ..device_snapshot_fixture()
+            });
+        });
+        let terminal = render_frame(100, 30, |f, area| render_screen(f, area, &view, t(), tr()));
+        let text = buffer_text(&terminal);
+
+        assert!(text.contains("GPU: RTX A2000 — VRAM: неизвестно"));
+        assert!(text.contains("Рекомендация: CPU + текущая модель fp32"));
+    }
+
+    #[test]
+    fn devices_tab_scanning_state_without_snapshot() {
+        let view = tab_view(Tab::Devices, |v| v.devices_scanning = true);
+        let terminal = render_frame(100, 30, |f, area| render_screen(f, area, &view, t(), tr()));
+        assert!(buffer_text(&terminal).contains("Сканирование устройств…"));
+    }
+
+    #[test]
+    fn devices_tab_en_locale() {
+        let view = tab_view(Tab::Devices, |v| v.devices = Some(device_snapshot_fixture()));
+        let en = i18n::tr(Lang::En);
+        let terminal =
+            render_frame(100, 30, |f, area| render_screen(f, area, &view, t(), en));
+        let text = buffer_text(&terminal);
+
+        assert!(text.contains(" Devices "));
+        assert!(text.contains("cores: 12"));
+        assert!(text.contains("VRAM: 24.0 GB"));
+        assert!(text.contains("available (preliminary)"));
+        assert!(text.contains("Recommendation: CUDA + fp32 (current model)"));
+        assert!(text.contains("r — rescan devices"));
+    }
+
     #[test]
     fn dedup_empty_state_shows_hint() {
         let view = tab_view(Tab::Dedup, |_| {});
@@ -2723,7 +2974,7 @@ mod tests {
         let text = buffer_text(&terminal);
 
         assert!(text.contains("Справка"));
-        assert!(text.contains("[1–4]/Tab"), "табы");
+        assert!(text.contains("[1–5]/Tab"), "табы");
         assert!(text.contains("эта справка"), "?");
         assert!(text.contains("настройки прогона"), "Enter/s");
         assert!(text.contains("пауза"), "p");

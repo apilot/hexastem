@@ -871,3 +871,64 @@ async fn e2e_native_engine_events_drive_header_stems_and_clean_run() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Таб «Устройства» (клавиша 5): первый вход — автоскан (запрос drain'ится
+/// event loop'ом, в тесте эмулируем событием `DevicesScanned`), панель
+/// показывает карточку железа и рекомендацию; `r` — повторный запрос;
+/// обе локали.
+#[test]
+fn e2e_devices_tab_autoscan_rescan_and_recommendation() {
+    let mut app = App::new();
+
+    // Клавиша 5: таб Devices + запрос автоскана.
+    app.handle(&key(KeyCode::Char('5')));
+    assert_eq!(app.active_tab(), hexastem::tui::widgets::Tab::Devices);
+    assert!(app.devices_scanning(), "первый вход — автоскан запрошен");
+
+    // Скан завершается (в живом цикле — spawn_devices_scan): снимок мока.
+    let snapshot = hexastem::tui::devices::DeviceSnapshot {
+        cpu: hexastem::tui::devices::CpuInfo {
+            model: Some("Mock Ryzen 9".into()),
+            cores: 16,
+        },
+        gpu: Some(hexastem::tui::devices::DeviceGpu {
+            name: "Mock RTX 4070".into(),
+            vram_mib: Some(12288),
+        }),
+        cuda_preliminary: true,
+        model: hexastem::tui::devices::ModelInfo {
+            path: PathBuf::from("/models/mock.onnx"),
+            present: true,
+            size_gb: Some(1.2),
+        },
+    };
+    apply_event(
+        &mut app,
+        &AppEvent::DevicesScanned { snapshot: Box::new(snapshot) },
+    );
+
+    // Панель: CPU, GPU, VRAM, предварительная CUDA и рекомендация (RU).
+    let text = render(&app);
+    assert!(text.contains("CPU: Mock Ryzen 9"), "{text}");
+    assert!(text.contains("GPU: Mock RTX 4070"));
+    assert!(text.contains("VRAM: 12.0 ГБ"));
+    assert!(text.contains("CUDA: доступна (предварительно)"));
+    assert!(text.contains("Рекомендация: CUDA + fp32"), "{text}");
+    assert!(text.contains("r — пересканировать устройства"));
+
+    // Повторный вход не пересканирует (данные уже есть)...
+    app.handle(&key(KeyCode::Char('1')));
+    app.handle(&key(KeyCode::Char('5')));
+    assert!(!app.devices_scanning());
+
+    // ...а `r` на табе — запрашивает рескан.
+    app.handle(&key(KeyCode::Char('r')));
+    assert!(app.devices_scanning(), "рескан по r");
+
+    // EN-локаль: те же факты, английские строки.
+    app.set_lang(hexastem::tui::i18n::Lang::En);
+    let text = render(&app);
+    assert!(text.contains("cores: 16"), "{text}");
+    assert!(text.contains("VRAM: 12.0 GB"));
+    assert!(text.contains("Recommendation: CUDA + fp32"), "{text}");
+}

@@ -15,6 +15,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::envelope::StereoEnvelope;
 use crate::pipeline::{FileStatus, EXPECTED_STEM_COUNT};
+use crate::tui::devices::DeviceSnapshot;
 use crate::tui::event::{AppEvent, BatchOutcome, PlanSummary, RunSpec, Stage};
 use crate::tui::gpu::{GpuEvent, GpuInfo};
 use crate::tui::i18n::{tr, Lang, StrTable};
@@ -488,6 +489,12 @@ pub struct App {
     gpu_device_name: Option<String>,
     /// История утилизации GPU (%) для спарклайна в шапке (btop-стиль).
     gpu_history: VecDeque<u8>,
+    /// Снимок устройств (таб Devices); `None` — скан ещё не делали.
+    devices: Option<DeviceSnapshot>,
+    /// Идёт сканирование устройств (запрос или ожидание события).
+    devices_scanning: bool,
+    /// Запрошен рескан (drain'ится event loop'ом → spawn_devices_scan).
+    devices_rescan: bool,
     /// Активный таб нижней навигации.
     active_tab: Tab,
     /// Таб, из которого открыли Help (для возврата повторным `?`).
@@ -705,6 +712,32 @@ impl App {
         self.active_tab
     }
 
+    /// Снимок устройств (таб Devices; `None` — скан ещё не делали).
+    pub fn devices(&self) -> Option<&DeviceSnapshot> {
+        self.devices.as_ref()
+    }
+
+    /// Идёт сканирование устройств.
+    pub fn devices_scanning(&self) -> bool {
+        self.devices_scanning
+    }
+
+    /// Запрошенный рескан (очищается: скан — в event loop).
+    pub fn take_devices_rescan(&mut self) -> bool {
+        std::mem::take(&mut self.devices_rescan)
+    }
+
+    /// Запрос рескана устройств (клавиша `r` на табе): флаг для event loop
+    /// + индикатор «Сканирование…» в панели.
+    pub fn request_devices_rescan(&mut self) {
+        // Повторное `r` во время скана не создаёт второй задачи.
+        if self.devices_scanning {
+            return;
+        }
+        self.devices_scanning = true;
+        self.devices_rescan = true;
+    }
+
     /// Открыт ли модальный confirm выхода (рендер поверх экрана).
     pub fn confirm_open(&self) -> bool {
         self.confirm_quit
@@ -734,6 +767,11 @@ impl App {
             AppEvent::Mouse(_) => {}
             AppEvent::Paste { text } => self.on_paste(text),
             AppEvent::Gpu(event) => self.on_gpu(event.clone()),
+            AppEvent::DevicesScanned { snapshot } => {
+                // handle получает &AppEvent: клонируем снимок из Box.
+                self.devices = Some((**snapshot).clone());
+                self.devices_scanning = false;
+            }
             AppEvent::ValidationFinished { spec, error, wav_count } => {
                 self.on_validation_finished(spec.clone(), error.clone(), *wav_count);
             }
@@ -918,6 +956,12 @@ impl App {
                 self.close_help();
                 return true;
             }
+            // Рескан устройств — на своём табе (глобально `r` не занята:
+            // retry в Running/Finished обрабатывается позже, только не на Devices).
+            KeyCode::Char('r') if self.active_tab == Tab::Devices => {
+                self.request_devices_rescan();
+                return true;
+            }
             KeyCode::Tab => {
                 self.cycle_tab(1);
                 return true;
@@ -926,7 +970,7 @@ impl App {
                 self.cycle_tab(-1);
                 return true;
             }
-            KeyCode::Char(c @ '1'..='4') => {
+            KeyCode::Char(c @ '1'..='5') => {
                 let index = c as usize - '1' as usize;
                 if let Some(tab) = Tab::from_index(index) {
                     self.select_tab(tab);
@@ -959,11 +1003,15 @@ impl App {
 
     fn select_tab(&mut self, tab: Tab) {
         self.tab_before_help = None;
+        // Первый вход на Devices — автоскан; повторный — нет (данные уже есть).
+        if tab == Tab::Devices && self.devices.is_none() && !self.devices_scanning {
+            self.request_devices_rescan();
+        }
         self.active_tab = tab;
     }
 
     /// Таб кликом мыши (маршрутизация `handle_mouse`): поведение как у
-    /// клавиш 1–4 (вход в Help из него же вернёт прежний таб по Esc).
+    /// клавиш 1–5 (вход в Help из него же вернёт прежний таб по Esc).
     pub fn set_tab(&mut self, tab: Tab) {
         self.select_tab(tab);
     }
@@ -977,12 +1025,13 @@ impl App {
         self.selected = index.min(self.files.len() - 1);
     }
 
-    /// Циклический сдвиг по четырём табам (Tab вперёд, BackTab назад).
+    /// Циклический сдвиг по табам (Tab вперёд, BackTab назад); через
+    /// `select_tab` — чтобы вход на Devices автосканировался, как по цифре.
     fn cycle_tab(&mut self, delta: isize) {
         let count = TABS.len() as isize;
         let current = self.active_tab as isize;
         let next = (current + delta).rem_euclid(count) as usize;
-        self.active_tab = Tab::from_index(next).unwrap_or_default();
+        self.select_tab(Tab::from_index(next).unwrap_or_default());
     }
 
     /// Клавиши журнала (активен таб Log): фильтр, очистка, прокрутка.
@@ -1313,6 +1362,7 @@ fn gpu_view(info: &GpuInfo, history: &VecDeque<u8>) -> GpuView {
 mod tests {
     use super::*;
     use crate::pipeline::FileResult;
+    use crate::tui::devices::{CpuInfo, DeviceGpu, ModelInfo};
     use crate::tui::event::BatchOutcome;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::path::PathBuf;
@@ -2286,10 +2336,106 @@ mod tests {
         app.handle(&press(KeyCode::Tab));
         assert_eq!(app.active_tab(), Tab::Help);
         app.handle(&press(KeyCode::Tab));
+        assert_eq!(app.active_tab(), Tab::Devices);
+        app.handle(&press(KeyCode::Tab));
         assert_eq!(app.active_tab(), Tab::Files);
 
         app.handle(&press(KeyCode::BackTab));
-        assert_eq!(app.active_tab(), Tab::Help);
+        assert_eq!(app.active_tab(), Tab::Devices);
+    }
+
+    /// Мок-снимок устройств для тестов событий (CPU+GPU+CUDA+модель).
+    fn device_snapshot_fixture() -> DeviceSnapshot {
+        DeviceSnapshot {
+            cpu: CpuInfo { model: Some("Test CPU".into()), cores: 8 },
+            gpu: Some(DeviceGpu { name: "RTX 4090".into(), vram_mib: Some(24564) }),
+            cuda_preliminary: true,
+            model: ModelInfo {
+                path: PathBuf::from("/tmp/model.onnx"),
+                present: true,
+                size_gb: Some(1.2),
+            },
+        }
+    }
+
+    #[test]
+    fn key_five_switches_to_devices_and_autoscans() {
+        let mut app = App::new();
+        app.handle(&press(KeyCode::Char('5')));
+        assert_eq!(app.active_tab(), Tab::Devices);
+        // Первый вход — автоскан запрошен, панель в состоянии «Сканирование…».
+        assert!(app.devices_scanning());
+        assert!(app.take_devices_rescan());
+    }
+
+    #[test]
+    fn devices_scanned_event_fills_snapshot() {
+        let mut app = App::new();
+        app.handle(&press(KeyCode::Char('5')));
+        app.handle(&AppEvent::DevicesScanned {
+            snapshot: Box::new(device_snapshot_fixture()),
+        });
+        assert!(!app.devices_scanning());
+        let snapshot = app.devices().expect("снимок заполнен");
+        assert_eq!(snapshot.cpu.cores, 8);
+        assert_eq!(snapshot.gpu.as_ref().unwrap().name, "RTX 4090");
+    }
+
+    #[test]
+    fn devices_rescan_key_r_on_devices_tab() {
+        let mut app = App::new();
+        app.handle(&press(KeyCode::Char('5')));
+        assert!(app.take_devices_rescan());
+        app.handle(&AppEvent::DevicesScanned {
+            snapshot: Box::new(device_snapshot_fixture()),
+        });
+        // `r` поверх готовых данных — повторный запрос рескана.
+        app.handle(&press(KeyCode::Char('r')));
+        assert!(app.devices_scanning());
+        assert!(app.take_devices_rescan());
+    }
+
+    #[test]
+    fn devices_rescan_key_r_ignored_on_other_tabs() {
+        let mut app = App::new(); // Files
+        app.handle(&press(KeyCode::Char('r')));
+        assert!(!app.take_devices_rescan());
+    }
+
+    #[test]
+    fn devices_autoscan_only_on_first_entry() {
+        let mut app = App::new();
+        app.handle(&press(KeyCode::Char('5')));
+        assert!(app.take_devices_rescan());
+        app.handle(&AppEvent::DevicesScanned {
+            snapshot: Box::new(device_snapshot_fixture()),
+        });
+        // Повторный вход: данные есть — автоскан не нужен.
+        app.handle(&press(KeyCode::Char('1')));
+        app.handle(&press(KeyCode::Char('5')));
+        assert!(!app.take_devices_rescan());
+        assert!(!app.devices_scanning());
+    }
+
+    #[test]
+    fn devices_double_rescan_collapses_to_one_request() {
+        let mut app = App::new();
+        app.handle(&press(KeyCode::Char('5')));
+        app.handle(&press(KeyCode::Char('r')));
+        app.handle(&press(KeyCode::Char('r')));
+        assert!(app.take_devices_rescan());
+        // Сканирование уже идёт — дубли не плодим.
+        assert!(!app.take_devices_rescan());
+    }
+
+    #[test]
+    fn devices_retry_r_still_works_on_files_tab() {
+        // Регресс: `r`-retry не сломан глобальной веткой Devices (таб Files).
+        let mut app = App::new();
+        start_run(&mut app);
+        app.handle(&AppEvent::FileFailed { name: "a.wav".into(), error: "boom".into() });
+        app.handle(&press(KeyCode::Char('r')));
+        assert_eq!(app.take_retry_requests(), vec!["a.wav".to_string()]);
     }
 
     #[test]

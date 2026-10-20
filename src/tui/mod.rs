@@ -21,6 +21,7 @@
 //! любом выходе, включая панику (panic hook цепочкой поверх хука ratatui).
 
 pub mod app;
+pub mod devices;
 pub mod event;
 pub mod gpu;
 pub mod i18n;
@@ -181,6 +182,11 @@ async fn event_loop(mut terminal: DefaultTerminal) -> io::Result<i32> {
             let mut settings = persist::load();
             settings.theme = Some(theme.name.to_string());
             let _ = persist::save(&settings);
+        }
+        // Рескан устройств (`r`/первый вход на таб): сбор — в spawn_blocking,
+        // результат приходит событием DevicesScanned.
+        if app.take_devices_rescan() {
+            spawn_devices_scan(tx_events.clone());
         }
         // Старт-страж: запрос старта учитывается только вне прогона
         // (App::on_key уже не пускает 's'/Enter в Running — двойная защита).
@@ -369,6 +375,21 @@ fn spawn_validation(spec: RunSpec, lang: Lang, tx: UnboundedSender<AppEvent>) {
     });
 }
 
+/// Скан устройств для таба Devices: чтение /proc + вызовы nvidia-smi/ldconfig
+/// не должны блокировать цикл событий — собираем в spawn_blocking. Результат —
+/// событие `DevicesScanned` (dropped-приёмник — тихий дроп: приложение гаснет).
+fn spawn_devices_scan(tx: UnboundedSender<AppEvent>) {
+    tokio::spawn(async move {
+        let snapshot = tokio::task::spawn_blocking(|| devices::collect(&devices::SystemSource))
+            .await
+            .inspect_err(|err| eprintln!("devices scan task crashed: {err}"))
+            .ok();
+        if let Some(snapshot) = snapshot {
+            let _ = tx.send(AppEvent::DevicesScanned { snapshot: Box::new(snapshot) });
+        }
+    });
+}
+
 /// Проверки спеки: `Ok(N)` — всё в порядке, N — .wav найдено листингом;
 /// `Err(текст)` — ошибка для попапа (на языке `lang`). Публично для
 /// интеграционных тестов (та же валидация, что перед стартом).
@@ -536,6 +557,8 @@ fn screen_view(app: &App, theme: &Theme) -> ScreenView {
         log_filter_input,
         banner: cancel_banner(app, table),
         current: current_file_view(app, table),
+        devices: app.devices().cloned(),
+        devices_scanning: app.devices_scanning(),
     }
 }
 
@@ -1449,11 +1472,47 @@ mod tests {
         let text = render(100, 45, &app);
 
         assert!(text.contains("Справка"));
-        assert!(text.contains("[1–4]/Tab"), "навигация табов");
+        assert!(text.contains("[1–5]/Tab"), "навигация табов");
         assert!(text.contains("PgUp/PgDn"), "прокрутка журнала");
         assert!(text.contains("зарезервировано"), "m/o помечены");
         // Рамка таблицы Files видна в левом поле попапа — фон жив под оверлеем.
         assert!(text.contains("ФАЙЛЫ"), "фон (таблица Files) жив под оверлеем");
+    }
+
+    /// Мок-снимок устройств: GPU 24 ГБ + CUDA → рекомендация CUDA+fp32.
+    fn devices_fixture() -> devices::DeviceSnapshot {
+        devices::DeviceSnapshot {
+            cpu: devices::CpuInfo { model: Some("Mock CPU".into()), cores: 8 },
+            gpu: Some(devices::DeviceGpu { name: "Mock GPU".into(), vram_mib: Some(24564) }),
+            cuda_preliminary: true,
+            model: devices::ModelInfo {
+                path: std::path::PathBuf::from("/models/mock.onnx"),
+                present: true,
+                size_gb: Some(1.2),
+            },
+        }
+    }
+
+    #[test]
+    fn devices_tab_key5_autoscan_and_event_fills_panel() {
+        let mut app = App::new();
+        app.handle(&key(crossterm::event::KeyCode::Char('5')));
+        assert_eq!(app.active_tab(), crate::tui::widgets::Tab::Devices);
+        assert!(app.devices_scanning(), "первый вход — автоскан");
+
+        // Пока скан идёт: панель показывает «Сканирование…».
+        let text = render(100, 30, &app);
+        assert!(text.contains("Сканирование устройств…"));
+
+        feed(&mut app, crate::tui::event::AppEvent::DevicesScanned {
+            snapshot: Box::new(devices_fixture()),
+        });
+        let text = render(100, 30, &app);
+        assert!(text.contains("CPU: Mock CPU"));
+        assert!(text.contains("GPU: Mock GPU"));
+        assert!(text.contains("VRAM: 24.0 ГБ"));
+        assert!(text.contains("Рекомендация: CUDA + fp32"));
+        assert!(text.contains("r — пересканировать устройства"));
     }
 
     #[test]
