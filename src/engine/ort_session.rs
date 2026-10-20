@@ -17,16 +17,33 @@
 //! ## Preload CUDA-библиотек из установки hexastem
 //!
 //! CUDA-провайдер ORT линкуется на `libcublas.so.12`/`libcurand.so.10`/
-//! `libcudart.so.12` (+cuDNN в рантайме); если в системе стоит CUDA 13 или
-//! нет cuDNN — провайдер не грузится. Установщик ([`crate::install`]) кладёт
-//! библиотеки в `~/.local/share/hexastem/cuda12/`; перед созданием CUDA-сессии
-//! [`preload_cuda_libs`] делает `dlopen` каждого `.so` из манифеста ПО ПОЛНОМУ
-//! пути ([`RTLD_LAZY`]|[`RTLD_GLOBAL`]) и намеренно «протекает» хендлы
-//! (`std::mem::forget`): libloading выгружает библиотеку в Drop, а выгрузка
-//! до конца работы сессии = use-after-free. Загруженный по полному пути файл
-//! регистрирует свой soname, поэтому последующий `dlopen("libcublas.so.12")`
-//! со стороны провайдера получает УЖЕ загруженный хендл (если библиотека
-//! уже есть в системе — dlopen вернёт тот же хендл; безопасно).
+//! `libcudart.so.12`, а cuDNN грузит В РАНТАЙМЕ по soname'ам; если в системе
+//! стоит CUDA 13 или нет cuDNN — провайдер не грузится. Установщик
+//! ([`crate::install`]) кладёт библиотеки в `~/.local/share/hexastem/cuda12/`;
+//! перед созданием CUDA-сессии [`preload_cuda_libs`] делает `dlopen` каждого
+//! `.so` из манифеста ПО ПОЛНОМУ пути (RTLD_LAZY|RTLD_GLOBAL) и намеренно
+//! «протекает» хендлы (`std::mem::forget`): libloading выгружает библиотеку
+//! в Drop, а выгрузка до конца работы сессии = use-after-free. Загруженный
+//! по полному пути файл регистрирует свой SONAME (все файлы NVIDIA redist
+//! несут корректный SONAME: `libcudnn.so.9.10.2` → `libcudnn.so.9`,
+//! `libcudnn_ops.so.9.10.2` → `libcudnn_ops.so.9` — проверено readelf),
+//! поэтому последующий `dlopen("libcublas.so.12")` со стороны провайдера
+//! получает УЖЕ загруженный хендл (если библиотека уже есть в системе —
+//! dlopen вернёт тот же хендл; безопасно).
+//!
+//! Загрузка MULTI-PASS: cuDNN 9 разбит на под-библиотеки с NEEDED-зависимостями
+//! друг на друга (`libcudnn_adv` → `libcudnn_ops` + `libcudnn_graph` и т.п.),
+//! а dlopen по полному пути резолвит NEEDED только среди УЖЕ загруженных
+//! библиотек — одиночный проход в порядке манифеста падает, если зависимость
+//! стоит позже. Поэтому манифест обрабатывается за несколько проходов: в
+//! каждом dlopen каждого ещё не загруженного файла, успешные вычёркиваются,
+//! проходы повторяются, пока есть прогресс (макс [`MAX_PRELOAD_PASSES`]).
+//! dlopen инъектируется трейтом [`LibLoader`] (продакшн — libloading, тесты —
+//! фейки без реальных .so).
+//!
+//! Диагностика preload идёт через приёмник [`StderrSink`]: TUI подставляет
+//! канальный sink — строки попадают в журнал, а не печатаются поверх
+//! alt-screen; CLI — eprintln-дефолт.
 //!
 //! Выключатель для тестов/отладки: `HEXASTEM_NO_PRELOAD=1` — пропуск preload
 //! (любое другое значение/отсутствие — preload включён).
@@ -36,6 +53,7 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::engine::{NUM_STEMS, SPEC_BINS, SPEC_FRAMES};
 use crate::error::AppError;
+use crate::pipeline::StderrSink;
 
 /// Имена входов графа (контракт elicwhite/bs-roformer-sw-6stem-onnx).
 const INPUT_REAL: &str = "spec_real";
@@ -97,7 +115,8 @@ fn preload_disabled(env: Option<&str>) -> bool {
 
 /// Preload из стандартной установки (если есть): тихо ничего не делает,
 /// когда установки нет — отсутствие CUDA-пакета НЕ ошибка (машина на CPU).
-fn maybe_preload_installed_cuda() {
+/// Диагностика — в `sink` (TUI: канальный журнал, CLI: eprintln).
+fn maybe_preload_installed_cuda(sink: &StderrSink) {
     if preload_disabled(std::env::var("HEXASTEM_NO_PRELOAD").ok().as_deref()) {
         return;
     }
@@ -107,69 +126,141 @@ fn maybe_preload_installed_cuda() {
     if !dir.join(crate::install::MANIFEST_FILE).is_file() {
         return; // установка не выполнялась
     }
-    match preload_cuda_libs(&dir) {
-        Ok(n) if n > 0 => {
-            eprintln!(
-                "[engine] CUDA preload: загружено {n} библиотек из {}",
-                dir.display()
-            )
-        }
-        Ok(_) => eprintln!("[engine] CUDA preload: ни одна библиотека не загружена"),
-        Err(msg) => eprintln!("[engine] CUDA preload пропущен: {msg}"),
+    match preload_cuda_libs(&dir, sink) {
+        Ok(n) if n > 0 => sink(&format!(
+            "[engine] CUDA preload: загружено {n} библиотек из {}",
+            dir.display()
+        )),
+        Ok(_) => sink("[engine] CUDA preload: ни одна библиотека не загружена"),
+        Err(msg) => sink(&format!("[engine] CUDA preload пропущен: {msg}")),
     }
 }
 
-/// Загружает (dlopen) каждую библиотеку из манифеста установки по ПОЛНОМУ
-/// пути, в порядке манифеста (cudart → cublas → curand → cudnn). Хендлы
-/// намеренно «протекают» (`std::mem::forget`): libloading выгружает при
-/// Drop, а нам нужно держать библиотеки живыми до конца процесса — выгрузка
-/// при живой сессии = use-after-free.
-///
-/// Ошибка ОДНОГО файла — не фатал: логируется и пропуск; возвращается число
-/// реально загруженных. Ошибка манифеста (нет/битый) — `Err`.
+// --- preload CUDA-библиотек (multi-pass dlopen) ----------------------------------
+
+/// Инжекция dlopen (DIP): продакшн — [`SystemLibLoader`], тесты — фейки
+/// без реальных .so.
+trait LibLoader {
+    /// Загружает динамическую библиотеку по полному пути. Хендл обязан
+    /// оставаться живым до конца процесса (выгрузка при живой сессии =
+    /// use-after-free).
+    ///
+    /// # Errors
+    /// Строка: сбой загрузки (битый ELF, неразрешённые NEEDED и т.п.).
+    fn open(&self, path: &Path) -> Result<(), String>;
+}
+
+/// Продакшн-загрузчик: dlopen по полному пути, RTLD_LAZY | RTLD_GLOBAL.
+struct SystemLibLoader;
+
+impl LibLoader for SystemLibLoader {
+    fn open(&self, path: &Path) -> Result<(), String> {
+        // RTLD_LAZY: связи резолвим лениво (порядок cudart→cudnn не строг);
+        // RTLD_GLOBAL: символы NVIDIA-стека доступны последующим dlopen
+        // провайдера. Повторный dlopen уже загруженного soname вернёт тот
+        // же хендл — идемпотентно.
+        // SAFETY: dlopen чужого .so по определению unsafe; путь — из
+        // манифеста, записанного нашей установкой.
+        match unsafe {
+            libloading::os::unix::Library::open(
+                Some(path),
+                libloading::os::unix::RTLD_LAZY | libloading::os::unix::RTLD_GLOBAL,
+            )
+        } {
+            // Leak: Library выгружает при Drop — mem::forget отменяет выгрузку.
+            Ok(lib) => {
+                std::mem::forget(lib);
+                Ok(())
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+/// Максимум проходов preload — с запасом для любой древесной топологии
+/// зависимостей cuDNN (реальная глубина ≤ 3: adv/cnn → graph/heuristic → ops).
+const MAX_PRELOAD_PASSES: usize = 6;
+
+/// Multi-pass dlopen: в каждом проходе грузим каждый ещё не загруженный файл
+/// списка; успешные вычёркиваются; проходы повторяются, пока есть прогресс
+/// (макс [`MAX_PRELOAD_PASSES`]). Так резолвится ЛЮБАЯ топология NEEDED
+/// cuDNN (adv → ops+graph и т.п.): к очередному проходу зависимости уже
+/// в процессе, и dlopen по полному пути находит их по загруженным soname.
+/// Окончательные неудачи — один лог на файл (последняя ошибка), не фатал.
+/// Возвращает число реально загруженных файлов.
+fn preload_multipass(files: &[PathBuf], loader: &dyn LibLoader, sink: &StderrSink) -> usize {
+    // pending: (путь, последняя ошибка dlopen — для финального лога).
+    let mut pending: Vec<(PathBuf, String)> =
+        files.iter().map(|p| (p.clone(), String::new())).collect();
+    let mut loaded = 0usize;
+
+    for _pass in 0..MAX_PRELOAD_PASSES {
+        let mut next: Vec<(PathBuf, String)> = Vec::new();
+        let mut progressed = false;
+        for (path, _) in &pending {
+            match loader.open(path) {
+                Ok(()) => {
+                    loaded += 1;
+                    progressed = true;
+                }
+                Err(err) => next.push((path.clone(), err)),
+            }
+        }
+        // Всё вычеркнуто или ни одного успеха за проход — дальше смысла нет.
+        let done = next.is_empty() || !progressed;
+        pending = next;
+        if done {
+            break;
+        }
+    }
+
+    for (path, err) in &pending {
+        sink(&format!(
+            "[engine] CUDA preload: не удалось загрузить {}: {err}",
+            path.display()
+        ));
+    }
+    loaded
+}
+
+/// Читает манифест установки, отбирает существующие файлы (отсутствующие —
+/// лог-пропуск, не фатал) и грузит их multi-pass ([`preload_multipass`]).
 ///
 /// # Errors
 /// Строка: манифест отсутствует или не читается.
-pub fn preload_cuda_libs(dir: &Path) -> Result<usize, String> {
+fn preload_manifest_libs(
+    dir: &Path,
+    loader: &dyn LibLoader,
+    sink: &StderrSink,
+) -> Result<usize, String> {
     let manifest = crate::install::Manifest::read(dir).map_err(|e| e.to_string())?;
-    let mut loaded = 0;
+    let mut files = Vec::new();
     for component in &manifest.components {
         for file in &component.files {
             let full = dir.join(&file.path);
-            if !full.is_file() {
-                eprintln!(
+            if full.is_file() {
+                files.push(full);
+            } else {
+                sink(&format!(
                     "[engine] CUDA preload: файла нет, пропуск: {}",
                     full.display()
-                );
-                continue;
-            }
-            // RTLD_LAZY: связи резолвим лениво (порядок cudart→cudnn не строг);
-            // RTLD_GLOBAL: символы NVIDIA-стека доступны последующим dlopen
-            // провайдера. Повторный dlopen уже загруженного soname вернёт тот
-            // же хендл — идемпотентно.
-            // SAFETY: dlopen чужого .so по определению unsafe; путь — из
-            // манифеста, записанного нашей установкой.
-            match unsafe {
-                libloading::os::unix::Library::open(
-                    Some(&full),
-                    libloading::os::unix::RTLD_LAZY | libloading::os::unix::RTLD_GLOBAL,
-                )
-            } {
-                // Leak: Library выгружает при Drop — mem::forget отменяет выгрузку.
-                Ok(lib) => {
-                    std::mem::forget(lib);
-                    loaded += 1;
-                }
-                Err(e) => {
-                    eprintln!(
-                        "[engine] CUDA preload: не удалось загрузить {}: {e}",
-                        full.display()
-                    )
-                }
+                ));
             }
         }
     }
-    Ok(loaded)
+    Ok(preload_multipass(&files, loader, sink))
+}
+
+/// Загружает (dlopen) каждую библиотеку из манифеста установки по ПОЛНОМУ
+/// пути (multi-pass — см. [`preload_multipass`]). Хендлы намеренно
+/// «протекают» (`std::mem::forget` в [`SystemLibLoader`]): libloading
+/// выгружает при Drop, а нам нужно держать библиотеки живыми до конца
+/// процесса — выгрузка при живой сессии = use-after-free.
+///
+/// # Errors
+/// Строка: манифест отсутствует или не читается.
+pub fn preload_cuda_libs(dir: &Path, sink: &StderrSink) -> Result<usize, String> {
+    preload_manifest_libs(dir, &SystemLibLoader, sink)
 }
 
 impl OrtSession {
@@ -178,13 +269,14 @@ impl OrtSession {
     /// Для [`Ep::Cuda`] перед регистрацией провайдера выполняется preload
     /// библиотек из `~/.local/share/hexastem/cuda12` (если манифест есть и
     /// `HEXASTEM_NO_PRELOAD=1` не выставлен) — preload НЕ фатален: любая его
-    /// неудача только логируется.
+    /// неудача только логируется. Диагностика preload — в `sink`
+    /// (TUI: канальный журнал, не терминал; CLI: eprintln-дефолт).
     ///
     /// # Errors
     /// [`AppError::Dsp`]: `ORT_DYLIB_PATH` не задан/файл не найден, сбой
     /// инициализации ort, сбой регистрации EP или загрузки модели
     /// (для CUDA — ошибка НЕ маскируется фолбэком на CPU).
-    pub fn new(model_path: &Path, ep: Ep) -> Result<Self, AppError> {
+    pub fn new(model_path: &Path, ep: Ep, sink: &StderrSink) -> Result<Self, AppError> {
         // До ort::init: без dylib ort паникует лениво при первом вызове API.
         let dylib = dylib_path(std::env::var("ORT_DYLIB_PATH").ok().as_deref())?;
         if !dylib.is_file() {
@@ -200,8 +292,9 @@ impl OrtSession {
             Ep::Cuda { device_id } => {
                 // Preload ДО первого обращения к провайдеру: soname'ы из нашей
                 // установки должны быть уже в памяти, когда провайдер начнёт
-                // резолвить свои NEEDED.
-                maybe_preload_installed_cuda();
+                // резолвить свои NEEDED. Логи — в тот же sink, что и вся
+                // диагностика движка (TUI — канал, не терминал).
+                maybe_preload_installed_cuda(sink);
                 // SameAsRequested: арена без удвоений (пик VRAM предсказуем);
                 // Heuristic: cudnn без бенчмарка всех алгоритмов (лишний VRAM).
                 let cuda = ort::ep::CUDA::default()
@@ -332,6 +425,10 @@ fn validate_inputs(spec_real: &[f32], spec_imag: &[f32]) -> Result<(), AppError>
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
     use super::*;
 
     #[test]
@@ -380,6 +477,11 @@ mod tests {
 
     // --- preload ---
 
+    /// Тихий приёмник: тестам содержимое строк не нужно (или собирается явно).
+    fn quiet_sink() -> StderrSink {
+        Arc::new(|_| {})
+    }
+
     #[test]
     fn preload_env_switch_only_exact_one() {
         // Задокументированный контракт: отключает только ровно "1".
@@ -396,7 +498,7 @@ mod tests {
             std::env::temp_dir().join(format!("hexastem_preload_absent_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let err = preload_cuda_libs(&dir).unwrap_err();
+        let err = preload_cuda_libs(&dir, &quiet_sink()).unwrap_err();
         assert!(err.contains("манифест"), "реально: {err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -447,10 +549,10 @@ mod tests {
         };
         manifest.write(&dir).unwrap();
 
-        let loaded = preload_cuda_libs(&dir).unwrap();
+        let loaded = preload_cuda_libs(&dir, &quiet_sink()).unwrap();
         assert_eq!(loaded, 1);
         // Повторный dlopen того же файла — тот же хендл, безопасно и всё ещё Ok(1).
-        let again = preload_cuda_libs(&dir).unwrap();
+        let again = preload_cuda_libs(&dir, &quiet_sink()).unwrap();
         assert_eq!(again, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -479,8 +581,200 @@ mod tests {
             }],
         };
         manifest.write(&dir).unwrap();
-        // Файл отсутствует → пропуск (лог), а не Err.
-        assert_eq!(preload_cuda_libs(&dir).unwrap(), 0);
+        // Файл отсутствует → пропуск с логом В SINK (не eprintln), а не Err.
+        let lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let collector = Arc::clone(&lines);
+        let sink: StderrSink = Arc::new(move |line: &str| {
+            collector.lock().expect("sink mutex").push(line.to_string());
+        });
+        assert_eq!(preload_cuda_libs(&dir, &sink).unwrap(), 0);
+        let got = lines.lock().expect("sink mutex");
+        assert!(
+            got.iter().any(|l| l.contains("CUDA preload") && l.contains("файла нет")),
+            "пропуск отсутствующего файла — в sink, реально: {got:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- multi-pass preload (фейковый loader) ------------------------------------
+
+    /// Фейковый загрузчик: имитирует NEEDED-резолв реального dlopen — файл
+    /// «открывается», только если все его зависимости уже загружены (в любом
+    /// из предыдущих проходов ИЛИ ранее в текущем — как реальный dlopen
+    /// по полному пути резолвит NEEDED на загруженные soname).
+    struct FakeLoader {
+        /// deps[путь] = список путей-зависимостей (NEEDED).
+        deps: HashMap<PathBuf, Vec<PathBuf>>,
+        /// Пути, которые никогда не открываются (битый ELF).
+        broken: HashSet<PathBuf>,
+        /// Успешно загруженные («в процессе»).
+        loaded: Mutex<HashSet<PathBuf>>,
+        /// Число попыток open — подсчёт проходов в тестах.
+        attempts: AtomicUsize,
+    }
+
+    impl FakeLoader {
+        fn new() -> Self {
+            Self {
+                deps: HashMap::new(),
+                broken: HashSet::new(),
+                loaded: Mutex::new(HashSet::new()),
+                attempts: AtomicUsize::new(0),
+            }
+        }
+
+        /// Файл `path` требует зависимости `needs` (NEEDED).
+        fn needs(mut self, path: &Path, needs: &[&Path]) -> Self {
+            self.deps.insert(
+                path.to_path_buf(),
+                needs.iter().map(|p| p.to_path_buf()).collect(),
+            );
+            self
+        }
+
+        /// Файл битый — open всегда отказывает.
+        fn broken(mut self, path: &Path) -> Self {
+            self.broken.insert(path.to_path_buf());
+            self
+        }
+
+        fn is_loaded(&self, path: &Path) -> bool {
+            self.loaded.lock().expect("loaded lock").contains(path)
+        }
+
+        fn attempts(&self) -> usize {
+            self.attempts.load(Ordering::SeqCst)
+        }
+    }
+
+    impl LibLoader for FakeLoader {
+        fn open(&self, path: &Path) -> Result<(), String> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            if self.broken.contains(path) {
+                return Err(format!("dlopen failed: {path:?} (битый ELF)"));
+            }
+            let mut in_process = self.loaded.lock().expect("loaded lock");
+            if let Some(needs) = self.deps.get(path) {
+                for dep in needs {
+                    if !in_process.contains(dep) {
+                        return Err(format!(
+                            "dlopen failed: {} требует {}, но он ещё не в процессе",
+                            path.display(),
+                            dep.display()
+                        ));
+                    }
+                }
+            }
+            in_process.insert(path.to_path_buf());
+            Ok(())
+        }
+    }
+
+    /// Мини-«установка» для фейкового загрузчика: manifest.toml + файлы-
+    /// заглушки (содержимое не важно — фейк fs не читает). Возвращает
+    /// (директория, полные пути В ПОРЯДКЕ манифеста).
+    fn fake_install(tag: &str, paths: &[&str]) -> (PathBuf, Vec<PathBuf>) {
+        let dir = std::env::temp_dir().join(format!("hexastem_mp_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut full = Vec::with_capacity(paths.len());
+        let mut files = Vec::with_capacity(paths.len());
+        for rel in paths {
+            let path = dir.join(rel);
+            std::fs::write(&path, b"fake elf").unwrap();
+            full.push(path);
+            files.push(crate::install::ManifestFile { path: rel.to_string(), size: 0 });
+        }
+        crate::install::Manifest {
+            install: crate::install::ManifestMeta {
+                installed_unix: 0,
+                total_bytes: 0,
+                installer_version: "test".to_string(),
+            },
+            components: vec![crate::install::ManifestComponent {
+                name: "fake".to_string(),
+                version: "0".to_string(),
+                url: String::new(),
+                sha256: None,
+                size: 0,
+                files,
+            }],
+        }
+        .write(&dir)
+        .unwrap();
+        (dir, full)
+    }
+
+    #[test]
+    fn multipass_resolves_reverse_dependency_order() {
+        // Цепочка ПРОТИВ порядка манифеста: b→a2→a1, причём манифест
+        // перечисляет их в обратном порядке (b первым). Одиночный проход
+        // падал бы (боевой кейс cuDNN adv→ops+graph); multi-pass за три
+        // прохода загружает всё.
+        let (dir, f) = fake_install("chain", &["b.so", "a2.so", "a1.so"]);
+        let loader = FakeLoader::new().needs(&f[0], &[&f[1]]).needs(&f[1], &[&f[2]]);
+        let loaded = preload_manifest_libs(&dir, &loader, &quiet_sink()).unwrap();
+        assert_eq!(loaded, 3, "вся цепочка загружена");
+        assert!(f.iter().all(|p| loader.is_loaded(p)), "каждый файл «в процессе»");
+        // Попытки: 3 (проход 1) + 2 (проход 2) + 1 (проход 3) — каждый проход
+        // продвигает минимум один файл, на четвёртом список пуст.
+        assert_eq!(loader.attempts(), 6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multipass_broken_file_stops_passes_others_loaded() {
+        // Битый файл + зависимая цепочка против порядка манифеста: проходы
+        // прекращаются, как только прогресса нет; цепочка загружена;
+        // счётчик — только реально загруженные.
+        let (dir, f) = fake_install("broken", &["broken.so", "b.so", "a2.so", "a1.so"]);
+        let loader = FakeLoader::new()
+            .broken(&f[0])
+            .needs(&f[1], &[&f[2]])
+            .needs(&f[2], &[&f[3]]);
+        let loaded = preload_manifest_libs(&dir, &loader, &quiet_sink()).unwrap();
+        assert_eq!(loaded, 3);
+        assert!(!loader.is_loaded(&f[0]), "битый файл не загружен");
+        assert!(f[1..].iter().all(|p| loader.is_loaded(p)), "остальные загружены");
+        // Попытки: 4 + 3 + 2 + 1 = 10; на пятом проходе только битый файл —
+        // прогресса нет, стоп (максимум 6 и не нужен).
+        assert_eq!(loader.attempts(), 10);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multipass_manifest_order_is_irrelevant() {
+        // Один и тот же набор зависимостей в двух порядках манифеста —
+        // результат одинаков: загружено всё.
+        let (dir1, f1) = fake_install("order_ab", &["a1.so", "a2.so", "b.so"]);
+        let (dir2, f2) = fake_install("order_ba", &["b.so", "a2.so", "a1.so"]);
+        let loader1 = FakeLoader::new().needs(&f1[2], &[&f1[1]]).needs(&f1[1], &[&f1[0]]);
+        let loader2 = FakeLoader::new().needs(&f2[0], &[&f2[1]]).needs(&f2[1], &[&f2[2]]);
+        assert_eq!(preload_manifest_libs(&dir1, &loader1, &quiet_sink()).unwrap(), 3);
+        assert_eq!(preload_manifest_libs(&dir2, &loader2, &quiet_sink()).unwrap(), 3);
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn multipass_failure_lines_go_to_sink_not_stderr() {
+        // Окончательная неудача загрузки — строка в sink (TUI-журнал),
+        // не eprintln поверх alt-screen.
+        let (dir, f) = fake_install("sink", &["broken.so"]);
+        let loader = FakeLoader::new().broken(&f[0]);
+        let lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let collector = Arc::clone(&lines);
+        let sink: StderrSink = Arc::new(move |line: &str| {
+            collector.lock().expect("sink mutex").push(line.to_string());
+        });
+        let loaded = preload_manifest_libs(&dir, &loader, &sink).unwrap();
+        assert_eq!(loaded, 0);
+        let got = lines.lock().expect("sink mutex");
+        assert!(
+            got.iter()
+                .any(|l| l.contains("CUDA preload") && l.contains("не удалось загрузить")),
+            "ошибка preload — в sink, реально: {got:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

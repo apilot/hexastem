@@ -108,6 +108,14 @@ fn short_cuda_reason(err: &AppError) -> String {
         ("ARCH_MISMATCH", "GPU не поддерживается этой сборкой CUDA"),
         ("CUDA_ERROR_NO_DEVICE", "CUDA-устройство не найдено"),
         ("no CUDA-capable device", "CUDA-устройство не найдено"),
+        // ORT отклонил CUDA EP на инициализации: в тексте имя типа провайдера
+        // (`onnxruntime::CUDAExecutionProvider` / `CUDAExecution` — покрывает
+        // оба написания). По существу: провайдер не смог инициализироваться
+        // (драйвер/библиотеки), сессия не собрана — остаётся CPU-фолбэк.
+        (
+            "CUDAExecution",
+            "провайдер CUDA не инициализировался (драйвер/библиотеки)",
+        ),
     ] {
         if text.contains(needle) {
             return reason.to_string();
@@ -140,7 +148,7 @@ fn eprintln_sink() -> StderrSink {
 /// # Errors
 /// [`AppError::Dsp`]: недоступны оба EP (обе ошибки — в тексте сообщения).
 fn build_backend(model_path: &Path, sink: &StderrSink) -> Result<BuiltBackend, AppError> {
-    match OrtSession::new(model_path, Ep::Cuda { device_id: 0 }) {
+    match OrtSession::new(model_path, Ep::Cuda { device_id: 0 }, sink) {
         // CUDA стартовал: имя GPU берём у nvidia-smi (честное имя в шапке
         // TUI «Считает: …»); сбой/пустой вывод — заглушка "cuda".
         Ok(session) => Ok(BuiltBackend {
@@ -152,7 +160,7 @@ fn build_backend(model_path: &Path, sink: &StderrSink) -> Result<BuiltBackend, A
                 "[engine] CUDA EP недоступен: {}; fallback на CPU EP",
                 short_cuda_reason(&cuda_err)
             ));
-            let session = OrtSession::new(model_path, Ep::Cpu).map_err(|cpu_err| {
+            let session = OrtSession::new(model_path, Ep::Cpu, sink).map_err(|cpu_err| {
                 AppError::Dsp(format!("model load failed: CUDA: {cuda_err}; CPU: {cpu_err}"))
             })?;
             Ok(BuiltBackend { backend: Arc::new(session), device: "cpu".to_string() })
@@ -898,6 +906,40 @@ mod tests {
     fn short_cuda_reason_no_device() {
         let err = AppError::Dsp("ort: no CUDA-capable device is detected".into());
         assert_eq!(short_cuda_reason(&err), "CUDA-устройство не найдено");
+    }
+
+    #[test]
+    fn short_cuda_reason_provider_not_initialized() {
+        // Боевой кейс: cuDNN-под-библиотеки не нашлись в рантайме — EP-фабрика
+        // ORT отклонила сессию с именем типа провайдера в тексте (пути
+        // маскируются). Причина — по существу: драйвер/библиотеки.
+        let err = AppError::Dsp(
+            "dsp error: ort: /models/ort/libonnxruntime.so static onnxruntime::CUDAExecutionProvider \
+             initialization failed"
+                .into(),
+        );
+        assert_eq!(
+            short_cuda_reason(&err),
+            "провайдер CUDA не инициализировался (драйвер/библиотеки)"
+        );
+    }
+
+    #[test]
+    fn short_cuda_reason_provider_forms_composed_journal_line() {
+        // Оба написания имени типа (CUDAExecution*/CUDAExecutionProvider*)
+        // дают один случай; собранная build_backend строка журнала —
+        // ровно боевая формулировка.
+        for text in [
+            "ort: static onnxruntime::CUDAExecutionProvider init failed",
+            "ort: CUDAExecution failure on session commit",
+        ] {
+            let reason = short_cuda_reason(&AppError::Dsp(text.into()));
+            assert_eq!(
+                format!("[engine] CUDA EP недоступен: {reason}; fallback на CPU EP"),
+                "[engine] CUDA EP недоступен: провайдер CUDA не инициализировался \
+                 (драйвер/библиотеки); fallback на CPU EP"
+            );
+        }
     }
 
     #[test]

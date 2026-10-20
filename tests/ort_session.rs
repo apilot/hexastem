@@ -15,9 +15,16 @@
 //! ```
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use hexastem::engine::ort_session::{Ep, OrtSession};
+
+/// CLI-дефолт диагностики (gated-тесты идут в обычном терминале):
+/// те же строки, что в проде, но поверх stderr.
+fn eprintln_sink() -> Arc<dyn Fn(&str) + Send + Sync> {
+    Arc::new(|line| eprintln!("{line}"))
+}
 
 /// Контракт входа: 2·1025·345; выхода: 6·2·1025·345.
 const IN_LEN: usize = 2 * 1025 * 345;
@@ -53,7 +60,7 @@ fn cuda_inference_chunk_deterministic_and_finite() {
         return;
     }
 
-    let session = OrtSession::new(&model, Ep::Cuda { device_id: 0 })
+    let session = OrtSession::new(&model, Ep::Cuda { device_id: 0 }, &eprintln_sink())
         .expect("CUDA-сессия (проверь ORT_DYLIB_PATH/LD_LIBRARY_PATH/драйвер)");
 
     let real = deterministic_input();
@@ -98,13 +105,13 @@ fn cpu_session_succeeds_after_failed_cuda_attempt() {
         return;
     }
 
-    match OrtSession::new(&model, Ep::Cuda { device_id: 0 }) {
+    match OrtSession::new(&model, Ep::Cuda { device_id: 0 }, &eprintln_sink()) {
         // RTX-машина: CUDA успешен — сценарий фолбэка здесь неприменим.
         Ok(_) => eprintln!("SKIP: CUDA-сессия успешна — фолбэк-сценарий неприменим"),
         Err(cuda_err) => {
             eprintln!("CUDA EP отклонён: {cuda_err}; пробую CPU-фолбэк (тот же процесс)");
-            let _session =
-                OrtSession::new(&model, Ep::Cpu).expect("CPU-сессия после провала CUDA");
+            let _session = OrtSession::new(&model, Ep::Cpu, &eprintln_sink())
+                .expect("CPU-сессия после провала CUDA");
             eprintln!("cpu fallback: сессия построена после провала CUDA — OK");
         }
     }
