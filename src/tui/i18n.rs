@@ -183,6 +183,8 @@ pub struct StrTable {
     pub validation_ok: fn(usize) -> String,
     pub validation_ok_zero: &'static str,
     pub smb_hint: &'static str,
+    /// Легенда обязательных полей (хвост строки подсказок попапа).
+    pub popup_required_hint: &'static str,
 
     // --- ошибки полей попапа (быстрые проверки до тяжёлой валидации) ---
     pub err_empty_remote: &'static str,
@@ -335,11 +337,12 @@ static RU: StrTable = StrTable {
     validation_ok: |wav_count| format!("✓ директория доступна · .wav: {wav_count}"),
     validation_ok_zero: "✓ директория доступна · .wav: 0 · .wav не найдены — проверь путь",
     smb_hint: "Распознан SMB/GVFS путь — host/share/папка заполнены",
+    popup_required_hint: "* — обязательные поля",
 
-    err_empty_remote: "укажите исходную директорию",
-    err_empty_local: "укажите локальную директорию",
-    err_empty_host: "укажите хост SMB-сервера",
-    err_empty_share: "укажите имя шары",
+    err_empty_remote: "укажите исходную папку",
+    err_empty_local: "укажите рабочую папку",
+    err_empty_host: "укажите хост",
+    err_empty_share: "укажите шару",
     err_local_dir_io: |error| format!("локальная директория: {error}"),
 
     run_started: |count| format!("прогон начат: {count} файлов к обработке"),
@@ -489,11 +492,12 @@ static EN: StrTable = StrTable {
     validation_ok: |wav_count| format!("✓ directory available · .wav: {wav_count}"),
     validation_ok_zero: "✓ directory available · .wav: 0 · no .wav found — check the path",
     smb_hint: "SMB/GVFS path recognized — host/share/dir filled in",
+    popup_required_hint: "* — required fields",
 
-    err_empty_remote: "enter the source directory",
-    err_empty_local: "enter the local directory",
-    err_empty_host: "enter the SMB server host",
-    err_empty_share: "enter the share name",
+    err_empty_remote: "specify the source directory",
+    err_empty_local: "specify the working directory",
+    err_empty_host: "specify the host",
+    err_empty_share: "specify the share",
     err_local_dir_io: |error| format!("local directory: {error}"),
 
     run_started: |count| format!("run started: {count} files to process"),

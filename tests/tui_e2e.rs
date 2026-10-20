@@ -51,8 +51,18 @@ fn click_up(column: u16, row: u16) -> MouseEvent {
 
 /// Рендер кадра приложения в строку (тот же `draw`, что в event loop).
 fn render(app: &App) -> String {
+    buffer_text_of(&render_term(app))
+}
+
+/// Рендер кадра: терминал для проверок стилей ячеек (цвета, модификаторы).
+fn render_term(app: &App) -> Terminal<TestBackend> {
     let mut terminal = Terminal::new(TestBackend::new(SCREEN.width, SCREEN.height)).unwrap();
     terminal.draw(|frame| draw(frame, app)).unwrap();
+    terminal
+}
+
+/// Плоский текст буфера отрендеренного терминала.
+fn buffer_text_of(terminal: &Terminal<TestBackend>) -> String {
     terminal.backend().buffer().content().iter().map(|cell| cell.symbol()).collect()
 }
 
@@ -729,7 +739,59 @@ fn e2e_popup_fast_validation_requires_host_in_smb_mode() {
     assert!(app.take_start_request().is_none(), "пустой хост — старт не запрошен");
     assert_eq!(app.state(), State::Config);
     let text = render(&app);
-    assert!(text.contains("укажите хост SMB-сервера"), "{text}");
+    assert!(text.contains("укажите хост"), "{text}");
+    assert!(text.contains("Хост:*"), "в SMB-режиме хост обязателен: {text}");
+}
+
+/// Локальный режим: Enter с пустой рабочей папкой привязывает ошибку к
+/// полю — красный лейбл «Рабочая папка:*» и строка «укажите рабочую папку»;
+/// после заполнения проверка даёт √ и старт срабатывает вторым Enter.
+#[test]
+fn e2e_empty_working_dir_is_red_then_validated_start_works() {
+    let base = temp_dir("required");
+    std::fs::write(base.join("tone.wav"), b"x").expect("wav-фикстура");
+    let work = base.join("work");
+    let mut app = App::new();
+    app.handle(&key(KeyCode::Enter)); // Idle → Config
+    app.open_config(TuiSettings { local_mode: true, dedup: true, ..TuiSettings::default() });
+
+    // Исходная папка заполнена, рабочая пуста; Enter — быстрые проверки.
+    app.handle(&key(KeyCode::Tab)); // Host → Share
+    app.handle(&key(KeyCode::Tab)); // Share → RemoteDir
+    app.handle(&AppEvent::Paste { text: base.display().to_string() });
+    app.handle(&key(KeyCode::Enter));
+
+    assert!(app.take_start_request().is_none(), "ошибка — валидация не запрошена");
+    let terminal = render_term(&app);
+    let text = buffer_text_of(&terminal);
+    assert!(text.contains("✗ укажите рабочую папку"), "{text}");
+    assert!(text.contains("Рабочая папка:*"), "маркер обязательности: {text}");
+    assert!(!text.contains("Хост:*"), "локальный режим: хост не обязателен: {text}");
+    // Лейбл «Рабочая папка:*» красный: попап 68×12 в центре 140×30 —
+    // inner.x = 37, строки полей с inner.y = 10, рабочая папка — 4-я (y=13).
+    let label = terminal.backend().buffer()[(37, 13)].clone();
+    assert_eq!(label.fg, ratatui::style::Color::Red, "поле с ошибкой красным");
+
+    // Правка (заполнение рабочей) гасит подсветку поля.
+    app.handle(&key(KeyCode::Tab)); // RemoteDir → LocalDir
+    app.handle(&AppEvent::Paste { text: work.display().to_string() });
+    assert_eq!(
+        app.config().unwrap().validation.failed_field(),
+        None,
+        "правка поля гасит красную подсветку"
+    );
+
+    // Enter — проверка √, старт вторым Enter.
+    app.handle(&key(KeyCode::Enter));
+    let spec = app.take_start_request().expect("папки указаны — валидация запрошена");
+    apply_event(&mut app, &AppEvent::ValidationFinished { spec: spec.clone(), error: None, wav_count: 1 });
+    let text = render(&app);
+    assert!(text.contains("✓ директория доступна"), "статус √: {text}");
+    app.handle(&key(KeyCode::Enter));
+    assert_eq!(app.state(), State::Running, "старт после √");
+    assert_eq!(app.take_confirmed_start().as_ref(), Some(&spec));
+
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 // --- сценарий 6: native-движок (нативные события протокола) -------------------

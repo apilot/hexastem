@@ -27,6 +27,28 @@ use crate::tui::widgets::{GpuView, Tab, TABS};
 /// Глубина истории утилизации GPU для спарклайна шапки (btop-стиль).
 const GPU_HISTORY_CAP: usize = 40;
 
+/// Поле попапа, провалившее быстрые проверки Enter'а: рендер привязывает
+/// к нему текст ошибки и красит лейбл/значение красным.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldError {
+    Host,
+    Share,
+    RemoteDir,
+    LocalDir,
+}
+
+impl FieldError {
+    /// Текст ошибки на языке интерфейса (маркер строки добавляет рендер).
+    pub fn message(self, table: &StrTable) -> &'static str {
+        match self {
+            Self::Host => table.err_empty_host,
+            Self::Share => table.err_empty_share,
+            Self::RemoteDir => table.err_empty_remote,
+            Self::LocalDir => table.err_empty_local,
+        }
+    }
+}
+
 /// Статус валидации полей попапа запуска.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValidationStatus {
@@ -38,8 +60,20 @@ pub enum ValidationStatus {
     /// Старт не блокируется даже при нуле, но факт виден до запуска:
     /// прогон подтверждается повторным Enter.
     Ok { wav_count: usize },
-    /// Ошибка (текст показывается в попапе).
-    Failed(String),
+    /// Ошибка (текст показывается в попапе); `field` — поле, к которому
+    /// привязана ошибка быстрых проверок (`None` — тяжёлая валидация/сеть:
+    /// конкретное поле по тексту ошибки не определяется).
+    Failed { message: String, field: Option<FieldError> },
+}
+
+impl ValidationStatus {
+    /// Поле с ошибкой для подсветки (`None` — ошибки или привязки нет).
+    pub fn failed_field(&self) -> Option<FieldError> {
+        match self {
+            Self::Failed { field, .. } => *field,
+            _ => None,
+        }
+    }
 }
 
 /// Экраны приложения.
@@ -280,10 +314,14 @@ impl ConfigState {
     }
 
     /// Успешная валидация устаревает при любом изменении полей: следующий
-    /// Enter перепроверит факты, подтверждённого старта не будет.
+    /// Enter перепроверит факты, подтверждённого старта не будет. Подсветка
+    /// поля с ошибкой гаснет при правке (сообщение остаётся до следующего
+    /// ENTER-провера).
     fn invalidate_validation(&mut self) {
-        if matches!(self.validation, ValidationStatus::Ok { .. }) {
-            self.validation = ValidationStatus::Idle;
+        match &mut self.validation {
+            ValidationStatus::Ok { .. } => self.validation = ValidationStatus::Idle,
+            ValidationStatus::Failed { field, .. } if field.is_some() => *field = None,
+            _ => {}
         }
     }
 
@@ -308,21 +346,22 @@ impl ConfigState {
     }
 
     /// Быстрые проверки до тяжёлой валидации (spawn_blocking с сетью):
-    /// директории указаны, в SMB-режиме заданы хост и шара. Тексты — по
-    /// таблице строк (язык интерфейса).
-    pub fn local_error(&self, table: &StrTable) -> Option<String> {
+    /// директории указаны, в SMB-режиме заданы хост и шара. Возвращает
+    /// конкретное незаполненное поле — попап показывает его текст ошибки
+    /// и подсвечивает лейбл/значение красным.
+    pub fn local_error(&self) -> Option<FieldError> {
         if self.remote_dir.as_str().trim().is_empty() {
-            return Some(table.err_empty_remote.to_string());
+            return Some(FieldError::RemoteDir);
         }
         if self.local_dir.as_str().trim().is_empty() {
-            return Some(table.err_empty_local.to_string());
+            return Some(FieldError::LocalDir);
         }
         if !self.local_mode {
             if self.host.as_str().trim().is_empty() {
-                return Some(table.err_empty_host.to_string());
+                return Some(FieldError::Host);
             }
             if self.share.as_str().trim().is_empty() {
-                return Some(table.err_empty_share.to_string());
+                return Some(FieldError::Share);
             }
         }
         None
@@ -1122,8 +1161,14 @@ impl App {
             self.confirm_start();
             return;
         }
-        let (validation, pending) = match cfg.local_error(tr(self.lang)) {
-            Some(message) => (ValidationStatus::Failed(message), None),
+        let (validation, pending) = match cfg.local_error() {
+            Some(field) => (
+                ValidationStatus::Failed {
+                    message: field.message(tr(self.lang)).to_string(),
+                    field: Some(field),
+                },
+                None,
+            ),
             None => (ValidationStatus::Checking, Some(cfg.to_spec())),
         };
         if let Some(cfg) = self.config.as_mut() {
@@ -1194,7 +1239,9 @@ impl App {
             return;
         };
         match error {
-            Some(message) => cfg.validation = ValidationStatus::Failed(message),
+            Some(message) => {
+                cfg.validation = ValidationStatus::Failed { message, field: None };
+            }
             None => cfg.validation = ValidationStatus::Ok { wav_count },
         }
     }
@@ -1669,6 +1716,78 @@ mod tests {
         assert!(filter.log_filter_input().is_some());
         let letter = filter.log_filter_input().map(|field| field.as_str().to_string());
         assert_eq!(letter.as_deref(), Some("l"), "клавиша дошла до поля фильтра");
+    }
+
+    // --- быстрые проверки: привязка ошибки к полю -------------------------------
+
+    /// Валидация возвращает конкретное поле для каждого пустого обязательного
+    /// в обоих режимах: SMB — все четыре, локальный — только папки.
+    #[test]
+    fn local_error_points_at_each_required_field_in_both_modes() {
+        // SMB-режим: исходная папка → рабочая папка → хост → шара.
+        let mut smb = ConfigState::from_preset(&TuiSettings::default());
+        smb.local_mode = false;
+        assert_eq!(smb.local_error(), Some(FieldError::RemoteDir));
+        smb.remote_dir = TextField::new("/rec");
+        assert_eq!(smb.local_error(), Some(FieldError::LocalDir));
+        smb.local_dir = TextField::new("/tmp/work");
+        assert_eq!(smb.local_error(), Some(FieldError::Host));
+        smb.host = TextField::new("nas");
+        assert_eq!(smb.local_error(), Some(FieldError::Share));
+        smb.share = TextField::new("media");
+        assert_eq!(smb.local_error(), None);
+
+        // Локальный режим: папки обязательны, пустые хост/шара не мешают.
+        let mut local = ConfigState::from_preset(&TuiSettings::default());
+        local.local_mode = true;
+        assert_eq!(local.local_error(), Some(FieldError::RemoteDir));
+        local.remote_dir = TextField::new("/rec");
+        assert_eq!(local.local_error(), Some(FieldError::LocalDir));
+        local.local_dir = TextField::new("/tmp/work");
+        assert_eq!(local.local_error(), None);
+    }
+
+    /// Тексты ошибок полей — синхронно в обеих локалях.
+    #[test]
+    fn field_error_messages_in_both_locales() {
+        let ru = tr(Lang::Ru);
+        let en = tr(Lang::En);
+        assert_eq!(FieldError::RemoteDir.message(ru), "укажите исходную папку");
+        assert_eq!(FieldError::LocalDir.message(ru), "укажите рабочую папку");
+        assert_eq!(FieldError::Host.message(ru), "укажите хост");
+        assert_eq!(FieldError::Share.message(ru), "укажите шару");
+        assert_eq!(FieldError::RemoteDir.message(en), "specify the source directory");
+        assert_eq!(FieldError::LocalDir.message(en), "specify the working directory");
+        assert_eq!(FieldError::Host.message(en), "specify the host");
+        assert_eq!(FieldError::Share.message(en), "specify the share");
+    }
+
+    /// Enter с пустым обязательным полем — Failed с привязкой к полю; правка
+    /// гасит подсветку (сообщение живёт до следующего ENTER-провера).
+    #[test]
+    fn enter_binds_error_to_field_and_edit_clears_binding() {
+        let mut app = App::new();
+        app.handle(&press(KeyCode::Enter));
+        app.open_config(TuiSettings { local_mode: true, ..TuiSettings::default() });
+
+        app.handle(&press(KeyCode::Enter));
+
+        assert!(app.take_start_request().is_none(), "ошибка — валидация не запрошена");
+        let validation = app.config().expect("попап открыт").validation.clone();
+        assert_eq!(validation.failed_field(), Some(FieldError::RemoteDir));
+        assert_eq!(
+            validation,
+            ValidationStatus::Failed {
+                message: "укажите исходную папку".into(),
+                field: Some(FieldError::RemoteDir),
+            }
+        );
+
+        // Любая правка поля снимает привязку к полю, статус остаётся Failed.
+        app.handle(&press(KeyCode::Char('x')));
+        let validation = app.config().expect("попап открыт").validation.clone();
+        assert_eq!(validation.failed_field(), None, "правка гасит подсветку");
+        assert!(matches!(validation, ValidationStatus::Failed { .. }));
     }
 
     #[test]

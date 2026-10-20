@@ -15,7 +15,9 @@
 //! Dedup и Local mode (переключатели пробелом). Таб/Shift-Tab
 //! — фокус, Enter — проверка и старт, Esc — отмена. Для сфокусированного
 //! текстового поля ставится терминальный курсор; длинные значения скроллятся
-//! так, чтобы курсор оставался виден.
+//! так, чтобы курсор оставался виден. Обязательные поля помечены `*`
+//! (зависят от режима: в SMB — все четыре, в локальном — только папки);
+//! поле, к которому привязана ошибка быстрых проверок, рисуется красным.
 
 use crossterm::event::KeyCode;
 
@@ -26,11 +28,12 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
 
-use crate::tui::app::{Focus, ValidationStatus};
+use crate::tui::app::{FieldError, Focus, ValidationStatus};
 use crate::tui::i18n::StrTable;
 
-/// Ширина колонки подписей (`Исходная папка: ` — самая длинная в ru).
-const LABEL_WIDTH: usize = 16;
+/// Ширина колонки подписей: «Исходная папка:*» (с маркером обязательности)
+/// — самая длинная в ru, плюс ровно один пробел до значения.
+const LABEL_WIDTH: usize = 17;
 /// Размер попапа (обрезается по размеру терминала).
 const POPUP_WIDTH: u16 = 68;
 const POPUP_HEIGHT: u16 = 12;
@@ -41,6 +44,7 @@ const STYLE_ACTIVE: Style = Style::new().fg(Color::Yellow).add_modifier(Modifier
 const STYLE_INFO: Style = Style::new().fg(Color::Cyan);
 const STYLE_OK: Style = Style::new().fg(Color::Green);
 const STYLE_WARN: Style = Style::new().fg(Color::Yellow);
+const STYLE_ERROR: Style = Style::new().fg(Color::Red);
 
 /// Значение текстового поля (снимок из [`crate::tui::app::TextField`]).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -110,7 +114,8 @@ fn strip_y(inner: Rect, y: u16) -> Rect {
 }
 
 /// Строки попапа: поля, пустая строка (или статус SMB/GVFS-paste), статус
-/// валидации, две строки подсказок.
+/// валидации, две строки подсказок. Обязательные поля помечены `*` по режиму;
+/// поле, привязанное к ошибке валидации, рисуется красным.
 fn field_rows(inner: Rect, view: &PopupView, tr: &StrTable) -> Vec<Line<'static>> {
     let value_width = (inner.width as usize).saturating_sub(LABEL_WIDTH);
     let hint_row = view
@@ -118,11 +123,37 @@ fn field_rows(inner: Rect, view: &PopupView, tr: &StrTable) -> Vec<Line<'static>
         .as_ref()
         .map(|text| Line::from(Span::styled(text.clone(), STYLE_INFO)))
         .unwrap_or_default();
+    let failed = view.validation.failed_field();
+    let host_share_required = !view.local_mode;
     let mut rows = vec![
-        text_row(tr.label_host, &view.host, view.focus == Focus::Host, value_width),
-        text_row(tr.label_share, &view.share, view.focus == Focus::Share, value_width),
-        text_row(tr.label_remote_dir, &view.remote_dir, view.focus == Focus::RemoteDir, value_width),
-        text_row(tr.label_local_dir, &view.local_dir, view.focus == Focus::LocalDir, value_width),
+        text_row(
+            required_label(tr.label_host, host_share_required),
+            &view.host,
+            view.focus == Focus::Host,
+            failed == Some(FieldError::Host),
+            value_width,
+        ),
+        text_row(
+            required_label(tr.label_share, host_share_required),
+            &view.share,
+            view.focus == Focus::Share,
+            failed == Some(FieldError::Share),
+            value_width,
+        ),
+        text_row(
+            required_label(tr.label_remote_dir, true),
+            &view.remote_dir,
+            view.focus == Focus::RemoteDir,
+            failed == Some(FieldError::RemoteDir),
+            value_width,
+        ),
+        text_row(
+            required_label(tr.label_local_dir, true),
+            &view.local_dir,
+            view.focus == Focus::LocalDir,
+            failed == Some(FieldError::LocalDir),
+            value_width,
+        ),
         toggle_row(tr.label_dedup, view.dedup, tr.toggle_on, tr.toggle_off, view.focus == Focus::Dedup),
         toggle_row(
             tr.label_local_mode,
@@ -134,24 +165,47 @@ fn field_rows(inner: Rect, view: &PopupView, tr: &StrTable) -> Vec<Line<'static>
         hint_row,
         status_row(&view.validation, tr),
         Line::from(Span::styled(tr.popup_focus_hints.to_string(), STYLE_HINT)),
-        Line::from(Span::styled(tr.popup_action_hints.to_string(), STYLE_HINT)),
+        Line::from(Span::styled(
+            format!("{} · {}", tr.popup_action_hints, tr.popup_required_hint),
+            STYLE_HINT,
+        )),
     ];
     rows.truncate(inner.height as usize);
     rows
 }
 
+/// Подпись поля с маркером обязательности (`*` до выравнивания — колонка
+/// подписей не разъезжается).
+fn required_label(label: &str, required: bool) -> String {
+    if required {
+        format!("{label}*")
+    } else {
+        label.to_string()
+    }
+}
+
 /// Строка текстового поля: подпись + значение (горизонтальный скролл до
-/// курсора); сфокусированное поле — реверс.
-fn text_row(label: &str, field: &TextFieldView, focused: bool, width: usize) -> Line<'static> {
+/// курсора); сфокусированное поле — реверс, поле с ошибкой валидации —
+/// красным (лейбл и значение; приоритетнее реверса фокуса).
+fn text_row(
+    label: String,
+    field: &TextFieldView,
+    focused: bool,
+    errored: bool,
+    width: usize,
+) -> Line<'static> {
     let (visible, _) = visible_value(field, width);
-    let style = if focused {
+    let value_style = if errored {
+        STYLE_ERROR
+    } else if focused {
         Style::new().add_modifier(Modifier::REVERSED)
     } else {
         Style::new()
     };
+    let label_style = if errored { STYLE_ERROR } else { STYLE_DIM };
     Line::from(vec![
-        Span::styled(format!("{label:<LABEL_WIDTH$}"), STYLE_DIM),
-        Span::styled(visible, style),
+        Span::styled(format!("{label:<LABEL_WIDTH$}"), label_style),
+        Span::styled(visible, value_style),
     ])
 }
 
@@ -184,8 +238,8 @@ fn status_row(validation: &ValidationStatus, tr: &StrTable) -> Line<'static> {
         ValidationStatus::Ok { .. } => {
             Line::from(Span::styled(tr.validation_ok_zero.to_string(), STYLE_WARN))
         }
-        ValidationStatus::Failed(message) => {
-            Line::from(Span::styled(format!("✗ {message}"), Style::new().fg(Color::Red)))
+        ValidationStatus::Failed { message, .. } => {
+            Line::from(Span::styled(format!("✗ {message}"), STYLE_ERROR))
         }
     }
 }
@@ -318,7 +372,10 @@ mod tests {
         assert!(buffer_text(&render_popup_frame(100, 30, &checking)).contains("проверка директорий…"));
 
         let mut failed = view();
-        failed.validation = ValidationStatus::Failed("NT_STATUS_LOGON_FAILURE: logon failure".into());
+        failed.validation = ValidationStatus::Failed {
+            message: "NT_STATUS_LOGON_FAILURE: logon failure".into(),
+            field: None,
+        };
         let text = buffer_text(&render_popup_frame(100, 30, &failed));
         assert!(text.contains("✗ NT_STATUS_LOGON_FAILURE"));
 
@@ -375,14 +432,58 @@ mod tests {
         assert!(!host_cell.modifier.contains(Modifier::REVERSED), "не-фокус без реверса");
     }
 
+    /// Обязательные поля помечены `*` по режиму (SMB — все четыре, локальный
+    /// — только папки); легенда обязательности — в строке подсказок.
+    #[test]
+    fn required_marks_follow_mode_and_legend_is_in_hints() {
+        let text = buffer_text(&render_popup_frame(100, 30, &view()));
+        for label in ["Хост:*", "Шара:*", "Исходная папка:*", "Рабочая папка:*"] {
+            assert!(text.contains(label), "{label}: {text}");
+        }
+        assert!(text.contains("* — обязательные поля"), "легенда в подсказках: {text}");
+
+        let mut local = view();
+        local.local_mode = true;
+        let text = buffer_text(&render_popup_frame(100, 30, &local));
+        assert!(text.contains("Исходная папка:*"), "исходная обязательна: {text}");
+        assert!(text.contains("Рабочая папка:*"), "рабочая обязательна: {text}");
+        assert!(!text.contains("Хост:*"), "хост в локальном режиме не обязателен: {text}");
+        assert!(!text.contains("Шара:*"), "шара в локальном режиме не обязательна: {text}");
+    }
+
+    /// Поле, привязанное к ошибке, красное целиком (лейбл и значение —
+    /// приоритетнее реверса фокуса); соседние поля не красятся.
+    #[test]
+    fn failed_field_label_and_value_are_red() {
+        let mut failed = view();
+        failed.validation = ValidationStatus::Failed {
+            message: "укажите исходную папку".into(),
+            field: Some(FieldError::RemoteDir),
+        };
+        let terminal = render_popup_frame(100, 30, &failed);
+        // Remote dir — 3-я строка контента: inner.y = 10 (попап с y=9) + 2.
+        let remote_value_x = (16 + LABEL_WIDTH + 1) as u16;
+        let label_cell = terminal.backend().buffer()[(17, 12)].clone();
+        assert_eq!(label_cell.fg, Color::Red, "лейбл «Исходная папка:*» красный");
+        let value_cell = terminal.backend().buffer()[(remote_value_x, 12)].clone();
+        assert_eq!(value_cell.fg, Color::Red, "значение поля красное");
+        assert!(
+            !value_cell.modifier.contains(Modifier::REVERSED),
+            "ошибка важнее реверса фокуса"
+        );
+        let host_cell = terminal.backend().buffer()[(remote_value_x, 10)].clone();
+        assert_ne!(host_cell.fg, Color::Red, "соседнее поле не красится");
+    }
+
     #[test]
     fn terminal_cursor_sits_inside_focused_text_field() {
         use ratatui::backend::Backend;
 
         let mut terminal = render_popup_frame(100, 30, &view());
         let position = terminal.backend_mut().get_cursor_position().unwrap();
-        // inner.x = 17, значение с колонки 17+12, курсор в конце "/recordings" (+11).
-        assert_eq!(position, Position { x: 44, y: 12 });
+        // inner.x = 17, значение с колонки 17+17 (LABEL_WIDTH с маркером
+        // обязательности), курсор в конце "/recordings" (+11).
+        assert_eq!(position, Position { x: 45, y: 12 });
 
         // Фокус на переключателе — курсор не рисуется.
         let mut toggles = view();
