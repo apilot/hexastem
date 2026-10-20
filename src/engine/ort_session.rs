@@ -41,6 +41,13 @@
 //! dlopen инъектируется трейтом [`LibLoader`] (продакшн — libloading, тесты —
 //! фейки без реальных .so).
 //!
+//! Заглушка драйвера: файлы `libcuda.so*` из манифеста НЕ загружаются никогда
+//! ([`is_cuda_driver_stub`]). Архив `cuda_cudart` от NVIDIA несёт заглушку
+//! с SONAME `libcuda.so.1` (для линковки без драйвера) — dlopen такой заглушки
+//! перехватил бы soname НАСТОЯЩЕГО драйвера в процессе, и провайдер получал бы
+//! «CUDA failure 34: CUDA driver is a stub library» вместо драйвера. Настоящий
+//! `libcuda.so.1` резолвится системой (NEEDED провайдера → ldconfig).
+//!
 //! Диагностика preload идёт через приёмник [`StderrSink`]: TUI подставляет
 //! канальный sink — строки попадают в журнал, а не печатаются поверх
 //! alt-screen; CLI — eprintln-дефолт.
@@ -223,8 +230,20 @@ fn preload_multipass(files: &[PathBuf], loader: &dyn LibLoader, sink: &StderrSin
     loaded
 }
 
+/// Заглушка драйвера CUDA: имя файла начинается с `libcuda.so`
+/// (`libcuda.so`, `libcuda.so.1`, …). Наш каталог не грузит такие файлы
+/// НИКОГДА (см. модульную доку: SONAME заглушки перехватил бы настоящий
+/// драйвер). `libcudart.so*`, `libnvblas.so*` и прочие начинаются иначе —
+/// фильтр их не задевает.
+fn is_cuda_driver_stub(file_name: &str) -> bool {
+    file_name.starts_with("libcuda.so")
+}
+
 /// Читает манифест установки, отбирает существующие файлы (отсутствующие —
 /// лог-пропуск, не фатал) и грузит их multi-pass ([`preload_multipass`]).
+/// Файлы-заглушки драйвера `libcuda.so*` ([`is_cuda_driver_stub`]) не
+/// попадают в загрузку никогда; если хоть один был в манифесте — в `sink`
+/// уходит ровно одна строка-пропуск.
 ///
 /// # Errors
 /// Строка: манифест отсутствует или не читается.
@@ -235,8 +254,20 @@ fn preload_manifest_libs(
 ) -> Result<usize, String> {
     let manifest = crate::install::Manifest::read(dir).map_err(|e| e.to_string())?;
     let mut files = Vec::new();
+    let mut stub_skipped = false;
     for component in &manifest.components {
         for file in &component.files {
+            // Фильтр по ИМЕНИ до проверки существования: заглушка не грузится
+            // даже если лежит на диске (SONAME заглушки = libcuda.so.1 —
+            // перехватил бы настоящий драйвер; см. is_cuda_driver_stub).
+            let name = Path::new(&file.path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            if is_cuda_driver_stub(name) {
+                stub_skipped = true;
+                continue;
+            }
             let full = dir.join(&file.path);
             if full.is_file() {
                 files.push(full);
@@ -247,6 +278,9 @@ fn preload_manifest_libs(
                 ));
             }
         }
+    }
+    if stub_skipped {
+        sink("[engine] CUDA preload: libcuda.so пропущен — используется драйвер системы");
     }
     Ok(preload_multipass(&files, loader, sink))
 }
@@ -592,6 +626,36 @@ mod tests {
         assert!(
             got.iter().any(|l| l.contains("CUDA preload") && l.contains("файла нет")),
             "пропуск отсутствующего файла — в sink, реально: {got:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preload_skips_cuda_driver_stub_with_single_sink_line() {
+        // Фикстура-установка содержит заглушку libcuda.so.1 (SONAME
+        // настоящего драйвера!) + обычную библиотеку. Заглушка НЕ открывается
+        // даже на попытку dlopen, остальные грузятся, в sink — ровно одна
+        // строка-пропуск (боевой кейс: ORT получал «CUDA driver is a stub
+        // library» вместо драйвера).
+        let (dir, f) = fake_install("stub", &["libcuda.so.1", "libcudart.so.12"]);
+        let loader = FakeLoader::new();
+        let lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let collector = Arc::clone(&lines);
+        let sink: StderrSink = Arc::new(move |line: &str| {
+            collector.lock().expect("sink mutex").push(line.to_string());
+        });
+        let loaded = preload_manifest_libs(&dir, &loader, &sink).unwrap();
+        assert_eq!(loaded, 1, "заглушка не считается загруженной");
+        assert!(!loader.is_loaded(&f[0]), "libcuda.so.1 не открыт");
+        assert!(loader.is_loaded(&f[1]), "обычная библиотека загружена");
+        assert_eq!(loader.attempts(), 1, "заглушка даже не пыталась открыться");
+        let got = lines.lock().expect("sink mutex");
+        let skips: Vec<&String> = got.iter().filter(|l| l.contains("пропущен")).collect();
+        assert_eq!(skips.len(), 1, "ровно одна строка-пропуск, реально: {got:?}");
+        assert!(
+            skips[0].contains("libcuda.so пропущен") && skips[0].contains("драйвер системы"),
+            "текст пропуска: {}",
+            skips[0]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

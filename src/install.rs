@@ -5,7 +5,8 @@
 //! <https://developer.download.nvidia.com/compute/cudnn/redist/…>) → план
 //! компонентов ([cuda_cudart, libcublas, libcurand, cudnn]) → потоковое
 //! скачивание `.tar.xz` ([`download_with_progress`], ureq+rustls, без openssl)
-//! → распаковка только `lib/*.so*` ([`unpack_so_files`], tar+xz2) →
+//! → распаковка только `lib/*.so*` ([`unpack_so_files`], tar+xz2; заглушка
+//! драйвера `libcuda.so*` исключается — настоящий драйвер резолвит система) →
 //! манифест [`Manifest`] рядом с библиотеками.
 //!
 //! Движок затем делает preload этих библиотек по полным путям
@@ -472,7 +473,9 @@ fn http_agent() -> ureq::Agent {
 /// кладёт файлы плоско в `lib_dir` (имя файла = последний сегмент пути —
 /// path traversal исключён по построению), права 0755. Симлинки и не-`lib`
 /// записи пропускаются (soname-файлы `.so.12` — обычные файлы внутри архива).
-/// Возвращает список распакованных файлов (относительно корня установки).
+/// Заглушка драйвера `libcuda.so*` ([`is_cuda_driver_stub_name`]) НЕ
+/// извлекается и в манифест не попадает. Возвращает список распакованных
+/// файлов (относительно корня установки).
 ///
 /// # Errors
 /// [`AppError::Install`]: не читается xz/tar, ошибка записи файла.
@@ -525,13 +528,28 @@ pub fn unpack_so_files(archive_path: &Path, lib_dir: &Path) -> Result<Vec<Manife
 }
 
 /// Фильтр записей архива: есть сегмент `lib`/`lib64` И имя файла содержит
-/// `.so`. Возвращает плоское имя файла для lib_dir.
+/// `.so`, КРОМЕ заглушки драйвера ([`is_cuda_driver_stub_name`]).
+/// Возвращает плоское имя файла для lib_dir.
 fn keep_so_entry(path: &Path) -> Option<String> {
+    let file_name = path.file_name()?.to_str()?;
+    // Заглушку отсеиваем по имени сразу — в lib/ и манифест она не попадает.
+    if is_cuda_driver_stub_name(file_name) {
+        return None;
+    }
     let has_lib = path
         .components()
         .any(|c| matches!(c, std::path::Component::Normal(seg) if seg == "lib" || seg == "lib64"));
-    let file_name = path.file_name()?.to_str()?;
     (has_lib && file_name.contains(".so")).then(|| file_name.to_string())
+}
+
+/// Заглушка драйвера CUDA из архива NVIDIA: `libcuda.so` или
+/// `libcuda.so.NNN` (SONAME заглушки — `libcuda.so.1`). Если такую положить в
+/// наш каталог и открыть при preload, она перехватит soname НАСТОЯЩЕГО
+/// драйвера в процессе, и ORT получит «CUDA driver is a stub library» вместо
+/// драйвера. Настоящий `libcuda.so.1` резолвится системой (NEEDED провайдера
+/// → ldconfig). `libnvblas.so*` НЕ заглушка и не исключается (безвреден).
+fn is_cuda_driver_stub_name(file_name: &str) -> bool {
+    file_name == "libcuda.so" || file_name.starts_with("libcuda.so.")
 }
 
 /// Установка по плану: скачать каждый компонент во временный файл →
@@ -932,6 +950,60 @@ mod tests {
         let err = unpack_so_files(&archive_path, &root.join("out")).unwrap_err();
         assert!(matches!(err, AppError::Install(_)), "реально: {err}");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unpack_excludes_cuda_driver_stub_but_keeps_cudart() {
+        // Мок-архив в духе cuda_cudart от NVIDIA: заглушка libcuda.so (+
+        // версионированная libcuda.so.1) и обычная libcudart.so.9. Заглушки
+        // НЕ извлекаются (в lib/ и манифест не попадают — иначе перехватили
+        // бы soname libcuda.so.1 настоящего драйвера), cudart извлечён.
+        let root = std::env::temp_dir().join(format!("hexastem_unpack_stub_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let archive_path = root.join("stub.tar.xz");
+        let lib_dir = root.join("out");
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        let tar_xz = File::create(&archive_path).unwrap();
+        let enc = xz2::write::XzEncoder::new(tar_xz, 0);
+        let mut builder = tar::Builder::new(enc);
+        let add = |b: &mut tar::Builder<xz2::write::XzEncoder<File>>, path: &str, data: &[u8]| {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append_data(&mut h, path, data).unwrap();
+        };
+        add(&mut builder, "topdir/lib/libcuda.so", b"STUB_PLAIN");
+        add(&mut builder, "topdir/lib/libcuda.so.1", b"STUB_SONAME");
+        add(&mut builder, "topdir/lib64/libcudart.so.9", b"REAL_CUDART");
+        builder.into_inner().unwrap().finish().unwrap();
+
+        let files = unpack_so_files(&archive_path, &lib_dir).unwrap();
+        assert_eq!(files.len(), 1, "в манифест только cudart: {files:?}");
+        assert_eq!(files[0].path, "lib/libcudart.so.9");
+        assert!(!lib_dir.join("libcuda.so").exists(), "заглушка не извлечена");
+        assert!(!lib_dir.join("libcuda.so.1").exists(), "заглушка .1 не извлечена");
+        assert_eq!(fs::read(lib_dir.join("libcudart.so.9")).unwrap(), b"REAL_CUDART");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cuda_stub_filter_covers_only_libcuda_so_names() {
+        // Границы фильтра: заглушки — да, всё остальное (cudart, nvblas,
+        // похожие имена) — нет. libnvblas.so* НЕ исключается (безвреден).
+        for stub in ["libcuda.so", "libcuda.so.1", "libcuda.so.580.82.07"] {
+            assert!(is_cuda_driver_stub_name(stub), "{stub} — заглушка");
+        }
+        for keep in [
+            "libcudart.so.12",
+            "libnvblas.so.12",
+            "libcurand.so.10",
+            "libcuda_compat.so",
+        ] {
+            assert!(!is_cuda_driver_stub_name(keep), "{keep} — не заглушка");
+        }
     }
 
     #[test]
