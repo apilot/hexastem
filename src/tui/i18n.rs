@@ -106,6 +106,10 @@ pub struct StrTable {
     pub wf_processed: &'static str,
     pub wf_left: &'static str,
 
+    // --- статус-зона (текущий файл) ---
+    pub current_file_title: &'static str,
+    pub status_idle_hint: &'static str,
+
     // --- таб Dedup ---
     pub dedup_title: &'static str,
     pub dedup_empty: &'static str,
@@ -263,6 +267,9 @@ static RU: StrTable = StrTable {
     wf_processed: "обработано",
     wf_left: "осталось",
 
+    current_file_title: " Текущий файл ",
+    status_idle_hint: "ожидание прогона — график появится при старте",
+
     dedup_title: " Дубли ",
     dedup_empty: "дублей не найдено",
     th_dup: "ДУБЛ",
@@ -417,6 +424,9 @@ static EN: StrTable = StrTable {
     details_empty: "no file selected",
     wf_processed: "processed",
     wf_left: "left",
+
+    current_file_title: " Current file ",
+    status_idle_hint: "idle — waveform appears on run",
 
     dedup_title: " Dedup ",
     dedup_empty: "no duplicates found",

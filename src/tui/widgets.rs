@@ -1258,8 +1258,10 @@ fn centered(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
 // --- композиция кадра и карта для мыши ------------------------------------------
 
 /// Полный кадр: шапка → табы → статус-зона → контент активного таба → footer.
+/// Зоны всегда зарезервированы с одинаковыми координатами: вне прогона
+/// статус-зона рендерится затенённой (dim), см. [`render_status_line`].
 pub fn render_screen(frame: &mut Frame, area: Rect, view: &ScreenView, tr: &StrTable) {
-    let status_height = status_zone_height(view.current.is_some(), area.height);
+    let status_height = status_zone_height(area.height);
     let zones = compute_zones(area, status_height);
     render_header(frame, zones.header, &view.header, tr);
     render_tab_bar(frame, zones.tabs, view.tab, tr);
@@ -1287,10 +1289,11 @@ fn render_files_tab(frame: &mut Frame, zones: ScreenZones, view: &ScreenView, tr
     render_details_or_empty(frame, details_area, view.details.as_ref(), tr);
 }
 
-/// Статус-зона: баннер отмены (приоритет, вся зона) либо индикатор текущего
-/// файла — строка «спиннер ▶ имя ─ стадия ─ бар NN%» + крупная брайль-карта
-/// стерео-огибающей на всю ширину с подписью (высота зоны — clamp(40%
-/// экрана, 6, 14), см. [`status_zone_height`]).
+/// Статус-зона: баннер отмены (приоритет, вся зона); в прогоне — индикатор
+/// текущего файла (строка «спиннер ▶ имя ─ стадия ─ бар NN%» + крупная
+/// брайль-карта стерео-огибающей); вне прогона — затенённая рамка
+/// «Текущий файл» с подсказкой. Высота зоны — clamp(40% экрана, 6, 14),
+/// см. [`status_zone_height`].
 fn render_status_line(
     frame: &mut Frame,
     area: Rect,
@@ -1304,11 +1307,31 @@ fn render_status_line(
         return;
     }
     let Some(current) = current else {
+        render_status_idle(frame, area, tr);
         return;
     };
     let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
     render_current_line(frame, rows[0], current);
     render_waveform(frame, rows[1], &current.waveform, tr);
+}
+
+/// Затенённая (dim) статус-зона вне прогона: та же рамка «Текущий файл»,
+/// внутри — подсказка «график появится при старте». Зона занята всегда,
+/// чтобы кадр не «прыгал» между состояниями.
+fn render_status_idle(frame: &mut Frame, area: Rect, tr: &StrTable) {
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .title(Span::styled(tr.current_file_title, STYLE_DIM))
+        .border_style(STYLE_DIM);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.is_empty() {
+        return;
+    }
+    let hint = Line::from(tr.status_idle_hint)
+        .style(STYLE_DIM)
+        .alignment(Alignment::Center);
+    frame.render_widget(Paragraph::new(hint), inner);
 }
 
 /// Строка индикатора: спиннер, имя, стадия с таймером, бар/индeterminate, %.
@@ -1339,19 +1362,17 @@ pub fn files_table_area(content: Rect, has_details: bool) -> Rect {
     content_split(content, has_details).0
 }
 
-/// Высота статус-зоны: без текущего файла — одна строка (баннер/пусто);
-/// с индикатором — КРУПНАЯ карта: clamp(40% высоты экрана, 6, 14) текстовых
-/// рядов (решение владельца 2026-10-14). Значение общее для рендера и карты
-/// кликов мыши — расхождений зон нет.
-pub fn status_zone_height(has_current: bool, screen_height: u16) -> u16 {
-    if !has_current {
-        return 1;
-    }
+/// Высота статус-зоны: КРУПНАЯ карта всегда (и в прогоне, и в простое —
+/// стабильный лэйаут 2026-10-20, зона не зависит от состояния):
+/// clamp(40% высоты экрана, 6, 14) текстовых рядов (решение владельца
+/// 2026-10-14). Значение общее для рендера и карты кликов мыши —
+/// расхождений зон нет.
+pub fn status_zone_height(screen_height: u16) -> u16 {
     let share = (f64::from(screen_height) * STATUS_ZONE_SHARE).round() as u16;
     share.clamp(STATUS_ZONE_MIN_ROWS, STATUS_ZONE_MAX_ROWS)
 }
 
-/// Зоны кадра: шапка 3, табы 1, статус-зона (1 или крупная карта, см.
+/// Зоны кадра: шапка 3, табы 1, статус-зона (крупная карта, см.
 /// [`status_zone_height`]), контент Min(1), footer 1.
 pub fn compute_zones(area: Rect, status_height: u16) -> ScreenZones {
     let rows = Layout::vertical([
@@ -1655,28 +1676,20 @@ mod tests {
 
     #[test]
     fn zones_layout_is_stable() {
-        let zones = compute_zones(Rect::new(0, 0, 80, 24), 1);
+        let zones = compute_zones(Rect::new(0, 0, 80, 24), status_zone_height(24));
         assert_eq!(zones.header, Rect::new(0, 0, 80, 3));
         assert_eq!(zones.tabs, Rect::new(0, 3, 80, 1));
-        assert_eq!(zones.status, Rect::new(0, 4, 80, 1));
-        assert_eq!(zones.content, Rect::new(0, 5, 80, 18));
+        assert_eq!(zones.status, Rect::new(0, 4, 80, 10), "зона всегда крупная (40% от 24)");
+        assert_eq!(zones.content, Rect::new(0, 14, 80, 9));
         assert_eq!(zones.footer, Rect::new(0, 23, 80, 1));
     }
 
     #[test]
-    fn zones_grow_status_zone_for_current_file() {
-        let zones = compute_zones(Rect::new(0, 0, 80, 24), status_zone_height(true, 24));
-        assert_eq!(zones.status, Rect::new(0, 4, 80, 10), "крупная карта: 40% от 24 → 10 рядов");
-        assert_eq!(zones.content, Rect::new(0, 14, 80, 9), "контент ужался, но жив");
-        assert_eq!(status_zone_height(false, 24), 1, "без текущего файла — одна строка");
-    }
-
-    #[test]
     fn status_zone_height_clamps_share_of_screen() {
-        assert_eq!(status_zone_height(true, 24), 10, "40% от 24 → 10");
-        assert_eq!(status_zone_height(true, 30), 12, "40% от 30 → 12");
-        assert_eq!(status_zone_height(true, 40), 14, "40% от 40 = 16 → cap 14");
-        assert_eq!(status_zone_height(true, 10), 6, "40% от 10 = 4 → floor 6");
+        assert_eq!(status_zone_height(24), 10, "40% от 24 → 10");
+        assert_eq!(status_zone_height(30), 12, "40% от 30 → 12");
+        assert_eq!(status_zone_height(40), 14, "40% от 40 = 16 → cap 14");
+        assert_eq!(status_zone_height(10), 6, "40% от 10 = 4 → floor 6");
     }
 
     // --- инфографика: таймеры/ETA/анимация (багфикс-волна G) ---
@@ -2378,13 +2391,75 @@ mod tests {
         let terminal = render_frame(80, 40, |f, area| render_screen(f, area, &view, tr()));
         let text = buffer_text(&terminal);
         let symbol_at = |x: u16, y: u16| terminal.backend().buffer()[(x, y)].symbol().to_string();
-        assert_eq!(status_zone_height(true, 40), 14, "40% от 40 → cap 14");
+        assert_eq!(status_zone_height(40), 14, "40% от 40 → cap 14");
         assert!(text.contains("ФАЙЛЫ"), "таблица FILES жива: {text}");
         assert!(text.contains("a.wav"), "строка файла на месте: {text}");
         assert_eq!(symbol_at(5, 5), "⣿", "верх карты");
         assert_eq!(symbol_at(5, 15), "⣿", "карта реально высокая (12 рядов канваса)");
         assert_ne!(symbol_at(5, 17), "⣿", "ниже карты — подпись, не канвас");
         assert!(text.contains("50%"), "подпись под картой: {text}");
+    }
+
+    /// Вне прогона (current = None) статус-зона не пустеет: затенённая рамка
+    /// «Текущий файл» с подсказкой (стабильный лэйаут).
+    #[test]
+    fn status_zone_idle_renders_dim_frame_with_hint() {
+        let terminal = render_frame(80, 10, |f, area| {
+            render_status_line(f, area, None, None, tr());
+        });
+        let text = buffer_text(&terminal);
+        assert!(text.contains("Текущий файл"), "рамка с заголовком: {text}");
+        assert!(text.contains("ожидание прогона"), "подсказка: {text}");
+        assert_eq!(fg_at(&terminal, 0, 0), Color::DarkGray, "рамка затенена (dim)");
+    }
+
+    /// Координатный тест стабильного лэйаута: в Idle и Running зона статуса
+    /// занимает ОДНИ И ТЕ ЖЕ координаты — рамка-плейсхолдер точно там, где
+    /// при прогоне строка индикатора и карта огибающей. Кадр не «прыгает».
+    #[test]
+    fn screen_status_zone_coordinates_identical_idle_and_running() {
+        let status = compute_zones(Rect::new(0, 0, 80, 24), status_zone_height(24)).status;
+        assert_eq!(status, Rect::new(0, 4, 80, 10), "зона: y 4..13, вся ширина");
+        let at = |t: &Terminal<TestBackend>, x: u16, y: u16| {
+            t.backend().buffer()[(x, y)].symbol().to_string()
+        };
+        let row = |t: &Terminal<TestBackend>, y: u16| {
+            (0..80).map(|x| t.backend().buffer()[(x, y)].symbol()).collect::<String>()
+        };
+
+        // Idle: затенённая рамка ровно по границам зоны.
+        let idle = screen_view(Vec::new(), None);
+        let idle_term = render_frame(80, 24, |f, area| render_screen(f, area, &idle, tr()));
+        let right = status.right() - 1;
+        let bottom = status.bottom() - 1;
+        assert_eq!(at(&idle_term, status.x, status.y), "╭", "левый верх рамки");
+        assert_eq!(at(&idle_term, right, status.y), "╮", "правый верх рамки");
+        assert_eq!(at(&idle_term, status.x, bottom), "╰", "левый низ рамки");
+        assert_eq!(at(&idle_term, right, bottom), "╯", "правый низ рамки");
+        assert_eq!(fg_at(&idle_term, status.x, status.y), Color::DarkGray, "рамка затенена");
+        let idle_text = buffer_text(&idle_term);
+        assert!(idle_text.contains("Текущий файл"), "заголовок зоны: {idle_text}");
+        assert!(idle_text.contains("ожидание прогона"), "подсказка: {idle_text}");
+
+        // Running: индикатор и карта в тех же координатах.
+        let mut running = screen_view(Vec::new(), None);
+        running.current = Some(CurrentFileView {
+            name: "a.wav".into(),
+            stage: "separate".into(),
+            pct: Some(50.0),
+            estimated: false,
+            phase: 0,
+            stage_elapsed: 3.0,
+            waveform: WaveformView {
+                pct: 50.0,
+                duration_secs: None,
+                estimated: false,
+                envelope: flat_envelope(80, 1.0),
+            },
+        });
+        let run_term = render_frame(80, 24, |f, area| render_screen(f, area, &running, tr()));
+        assert!(row(&run_term, status.y).contains("▶ a.wav"), "строка индикатора на y=4");
+        assert_eq!(at(&run_term, 5, status.y + 1), "⣿", "карта там же, где рамка Idle");
     }
 
     #[test]
@@ -2593,7 +2668,9 @@ mod tests {
     #[test]
     fn help_overlay_renders_all_keybind_groups() {
         let view = tab_view(Tab::Help, |_| {});
-        let terminal = render_frame(100, 30, |f, area| render_screen(f, area, &view, tr()));
+        // Экран 100×45: статус-зона всегда занимает 40% (cap 14), попапу
+        // справки (88% контента ≥ 17 строк) нужен запас по высоте.
+        let terminal = render_frame(100, 45, |f, area| render_screen(f, area, &view, tr()));
         let text = buffer_text(&terminal);
 
         assert!(text.contains("Справка"));

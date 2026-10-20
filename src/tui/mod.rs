@@ -440,9 +440,9 @@ pub fn handle_mouse(app: &mut App, mouse: MouseEvent, area: Rect) {
     {
         return;
     }
-    // Высота статус-зоны та же, что у рендера: крупная карта с текущим файлом.
-    let status_height =
-        widgets::status_zone_height(current_file_view(app, tr(app.lang())).is_some(), area.height);
+    // Высота статус-зоны та же, что у рендера: крупная карта, не зависит
+    // от состояния (стабильный лэйаут).
+    let status_height = widgets::status_zone_height(area.height);
     let zones = widgets::compute_zones(area, status_height);
     if covers(zones.tabs, mouse.row) {
         if let Some(tab) = widgets::tab_at(mouse.column, zones.tabs) {
@@ -526,7 +526,8 @@ fn cancel_banner(app: &App, table: &StrTable) -> Option<String> {
 }
 
 /// Индикатор текущего файла: первый файл без терминального исхода в Running.
-/// Наличие индикатора определяет и высоту статус-зоны (рендер и мышь).
+/// Высота статус-зоны от него больше НЕ зависит — зона всегда зарезервирована
+/// (стабильный лэйаут), вне прогона она рендерится затенённой.
 fn current_file_view(app: &App, table: &StrTable) -> Option<CurrentFileView> {
     if app.state() != State::Running {
         return None;
@@ -887,6 +888,9 @@ mod tests {
         assert!(text.contains("hexastem"));
         assert!(text.contains("нет файлов — Esc → настройка"));
         assert!(text.contains("[s]тарт"));
+        // Стабильный лэйаут: статус-зона занята затенённой рамкой и в Idle.
+        assert!(text.contains("Текущий файл"), "рамка статус-зоны: {text}");
+        assert!(text.contains("ожидание прогона"), "подсказка простоя: {text}");
     }
 
     #[test]
@@ -1421,7 +1425,9 @@ mod tests {
         let mut app = App::new();
         app.handle(&key(crossterm::event::KeyCode::Char('4')));
 
-        let text = render(100, 30, &app);
+        // Экран 100×45: статус-зона всегда занимает 40% (cap 14), поэтому для
+        // полного help-попапа (88% контента ≥ 17 строк) нужен запас по высоте.
+        let text = render(100, 45, &app);
 
         assert!(text.contains("Справка"));
         assert!(text.contains("[1–4]/Tab"), "навигация табов");

@@ -526,8 +526,9 @@ async fn e2e_retry_after_engine_failure_via_ui_makes_batch_clean() {
     assert_eq!(app.outcome().map(|outcome| outcome.failed), Some(1));
 
     // Мышью выбираем строку b.wav (вторая строка таблицы; контент начинается
-    // со строки 5 — добавилась статус-строка между табами и таблицей) и жмём `r`.
-    handle_mouse(&mut app, click_up(10, 8), SCREEN);
+    // со строки 16 — статус-зона теперь всегда крупная: 40% от 30 = 12 рядов)
+    // и жмём `r`.
+    handle_mouse(&mut app, click_up(10, 19), SCREEN);
     assert_eq!(app.selected_file().map(|file| file.name.as_str()), Some("b.wav"));
     app.handle(&key(KeyCode::Char('r')));
     let retries = app.take_retry_requests();
@@ -792,6 +793,36 @@ fn e2e_empty_working_dir_is_red_then_validated_start_works() {
     assert_eq!(app.take_confirmed_start().as_ref(), Some(&spec));
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Стабильный лэйаут: в Idle рамка «Текущий файл» стоит ровно на тех же
+/// координатах, где при прогоне индикатор и карта огибающей; рамка затенена.
+#[test]
+fn e2e_idle_status_zone_reserved_at_running_coordinates() {
+    let app = App::new();
+    let terminal = render_term(&app);
+    let status = hexastem::tui::widgets::compute_zones(
+        SCREEN,
+        hexastem::tui::widgets::status_zone_height(SCREEN.height),
+    )
+    .status;
+    assert_eq!(status, ratatui::layout::Rect::new(0, 4, 140, 12), "40% от 30 = 12 рядов");
+
+    let at = |x: u16, y: u16| terminal.backend().buffer()[(x, y)].symbol().to_string();
+    let right = status.right() - 1;
+    let bottom = status.bottom() - 1;
+    assert_eq!(at(status.x, status.y), "╭", "левый верх рамки в Idle");
+    assert_eq!(at(right, status.y), "╮", "правый верх рамки в Idle");
+    assert_eq!(at(status.x, bottom), "╰", "левый низ рамки в Idle");
+    assert_eq!(at(right, bottom), "╯", "правый низ рамки в Idle");
+    assert_eq!(
+        terminal.backend().buffer()[(status.x, status.y)].fg,
+        ratatui::style::Color::DarkGray,
+        "рамка затенена (dim)"
+    );
+    let text = buffer_text_of(&terminal);
+    assert!(text.contains("Текущий файл"), "заголовок зоны: {text}");
+    assert!(text.contains("ожидание прогона"), "подсказка простоя: {text}");
 }
 
 // --- сценарий 6: native-движок (нативные события протокола) -------------------
