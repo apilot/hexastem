@@ -337,8 +337,8 @@ impl OrtSession {
                     .with_conv_algorithm_search(ort::ep::cuda::ConvAlgorithmSearch::Heuristic)
                     .build()
                     .error_on_failure();
-                let builder = ort::session::Session::builder(env).map_err(ort_err)?;
-                builder
+                ort::session::Session::builder(env)
+                    .map_err(ort_err)?
                     .with_execution_providers([cuda])
                     .map_err(ort_err)?
                     // Запрет молчаливого отката CUDA→CPU внутри сессии:

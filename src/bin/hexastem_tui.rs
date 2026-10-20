@@ -9,6 +9,10 @@ use clap::Parser as _;
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
+    // Самое первое: каталог CUDA-установки в LD_LIBRARY_PATH (re-exec,
+    // если дописали) — dlopen("libcudnn.so") ищет пути, зафиксированные
+    // при старте процесса.
+    hexastem::install::ensure_cuda_ld_path();
     let _args = hexastem::tui::TuiArgs::parse();
     let exit_code = hexastem::tui::run().await?;
     std::process::exit(exit_code);

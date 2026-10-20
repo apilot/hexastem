@@ -14,9 +14,14 @@ use hexastem::Config;
 
 use hexastem::engine::native::NativeEngine;
 use hexastem::error::AppError;
+use hexastem::install;
 use hexastem::local_fs::LocalFs;
 
 fn main() {
+    // Самое первое: каталог CUDA-установки в LD_LIBRARY_PATH (re-exec,
+    // если дописали) — dlopen("libcudnn.so") ищет пути, зафиксированные
+    // при старте процесса.
+    install::ensure_cuda_ld_path();
     let config = Config::parse();
     std::process::exit(run(&config));
 }

@@ -11,8 +11,10 @@
 //!
 //! Движок затем делает preload этих библиотек по полным путям
 //! ([`crate::engine::ort_session::preload_cuda_libs`]) — soname'ы уже в
-//! памяти к моменту загрузки CUDA-провайдера ORT; LD_LIBRARY_PATH и sudo
-//! не нужны.
+//! памяти к моменту загрузки CUDA-провайдера ORT; sudo не нужен. Для
+//! голого `dlopen("libcudnn.so")` (ORT зовёт лениво) создаётся симлинк
+//! [`link_cudnn_bare_soname`], а каталог установки дописывается в
+//! `LD_LIBRARY_PATH` с перезапуском процесса — [`ensure_cuda_ld_path`].
 //!
 //! Честно вне скоупа E1: проверка sha256 (хэш из JSON сохраняется в манифесте
 //! для будущей верификации), резюм докачки, удаление старой установки.
@@ -20,6 +22,7 @@
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -29,8 +32,10 @@ use serde::Deserialize;
 use crate::error::AppError;
 
 /// CUDA-редист: линейка 12.x (живой URL проверен 2026-10-20, HTTP 200).
+/// 12.6, а не новее: у cublas 12.9.1.4 боевой сегфолт ORT `commit_from_file`
+/// (бинарным поиском локализован в 12.9.1.4; 12.6.4.1 — сессия строится).
 pub const CUDA_REDIST_JSON_URL: &str =
-    "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.9.1.json";
+    "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.6.3.json";
 /// База для `relative_path` из CUDA-редист-JSON.
 pub const CUDA_REDIST_BASE_URL: &str = "https://developer.download.nvidia.com/compute/cuda/redist/";
 /// cuDNN-редист: свежая 9.x (живой URL проверен 2026-10-20, HTTP 200).
@@ -68,7 +73,7 @@ impl ComponentKind {
     ];
 
     /// Ключи компонента в редист-JSON: разные поколения JSON используют
-    /// разные имена (в 12.9.1 — `libcublas`, в старых — `cublas`).
+    /// разные имена (в 12.6.3 — `libcublas`, в старых — `cublas`).
     fn json_keys(self) -> &'static [&'static str] {
         match self {
             ComponentKind::Cudart => &["cuda_cudart", "cudart"],
@@ -112,7 +117,7 @@ impl Redist {
 
 /// Ссылка на тарболл компонента для платформы (формат NVIDIA redist).
 ///
-/// Реальные JSON неоднородны: у CUDA 12.9.1 поля лежат прямо в объекте
+/// Реальные JSON неоднородны: у CUDA 12.6.3 поля лежат прямо в объекте
 /// платформы (`relative_path`/`sha256`/`size`, размер — СТРОКОЙ), у cuDNN 9.x
 /// внутри платформы варианты `cuda11`/`cuda12`. Поля `Option` + ручной выбор
 /// варианта покрывают оба формата (и легаси-обёртку `archive` на всякий случай).
@@ -200,9 +205,9 @@ where
 /// Один компонент плана: где взять и сколько ждать.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComponentPlan {
-    /// Каноническое имя (ключ в редист-JSON, как в 12.9.1: `cuda_cudart`…).
+    /// Каноническое имя (ключ в редист-JSON, как в 12.6.3: `cuda_cudart`…).
     pub name: String,
-    /// Версия компонента из JSON (например, `12.9.1.4`).
+    /// Версия компонента из JSON (например, `12.6.4.1`).
     pub version: String,
     /// Полный URL тарболла (база редиста + `relative_path`).
     pub url: String,
@@ -552,6 +557,34 @@ fn is_cuda_driver_stub_name(file_name: &str) -> bool {
     file_name == "libcuda.so" || file_name.starts_with("libcuda.so.")
 }
 
+/// После распаковки cuDNN создаёт в `lib_dir` симлинк `libcudnn.so` →
+/// реальный файл `libcudnn.so.9*` из списка распакованных. Зачем: ORT лениво
+/// зовёт `dlopen("libcudnn.so")` (голое имя) на первом cuDNN-узле, а в
+/// тарболле NVIDIA голое имя — симлинк, который [`unpack_so_files`] пропускает.
+/// Симлинк в манифест НЕ пишется: это производная распакованного файла, и
+/// [`manifest_complete`] не должен его требовать.
+///
+/// # Errors
+/// [`AppError::Install`]: среди распакованных файлов нет `libcudnn.so.9*`
+/// (неожиданный состав архива) или симлинк не создаётся.
+fn link_cudnn_bare_soname(files: &[ManifestFile], lib_dir: &Path) -> Result<(), AppError> {
+    let target = files
+        .iter()
+        .filter_map(|f| f.path.rsplit('/').next())
+        .find(|name| *name == "libcudnn.so.9" || name.starts_with("libcudnn.so.9."))
+        .ok_or_else(|| {
+            AppError::Install(
+                "в распакованном cudnn нет libcudnn.so.9* — голый soname не восстановить"
+                    .to_string(),
+            )
+        })?;
+    let link = lib_dir.join("libcudnn.so");
+    // Идемпотентность повторной установки: старый симлинк заменяем.
+    let _ = fs::remove_file(&link);
+    std::os::unix::fs::symlink(target, &link)
+        .map_err(|e| io_install(&link, "симлинк libcudnn.so", e))
+}
+
 /// Установка по плану: скачать каждый компонент во временный файл →
 /// распаковать `lib/*.so*` → в конце записать манифест. Прогресс —
 /// `on_progress(component_idx, done, total)` суммарно по компонентам.
@@ -613,6 +646,11 @@ fn install_inner(
             comp.size
         };
         let files = unpack_so_files(&dest, &lib_dir)?;
+        // cuDNN: голый soname `libcudnn.so` в тарболле NVIDIA — симлинк, который
+        // распаковка пропускает; восстанавливаем его файлом-целью из манифеста.
+        if comp.name == "cudnn" {
+            link_cudnn_bare_soname(&files, &lib_dir)?;
+        }
         // Временный тарболл больше не нужен (лучшее усилие — не валим установку).
         let _ = fs::remove_file(&dest);
         manifest_components.push(ManifestComponent {
@@ -719,37 +757,98 @@ impl Manifest {
     }
 }
 
+/// Метка «`LD_LIBRARY_PATH` уже дописан, процесс перезапущен» (единый
+/// префикс HEXASTEM_) — защита от бесконечного re-exec.
+const LD_PATCHED_ENV: &str = "HEXASTEM_LD_PATCHED";
+
+/// Чисто собирает значение `LD_LIBRARY_PATH`: `lib_dir` впереди, затем
+/// существующие пути в исходном порядке; дубли (первое вхождение выигрывает)
+/// и пустые сегменты убираются.
+fn build_ld_value(current: Option<&str>, lib_dir: &Path) -> String {
+    let mut parts = vec![lib_dir.to_string_lossy().into_owned()];
+    for part in current.into_iter().flat_map(|v| v.split(':')) {
+        if part.is_empty() || parts.iter().any(|p| p == part) {
+            continue;
+        }
+        parts.push(part.to_string());
+    }
+    parts.join(":")
+}
+
+/// Гарантирует, что каталог CUDA-установки входит в `LD_LIBRARY_PATH`
+/// текущего процесса. Если манифест установки существует, каталог ещё не в
+/// пути и метка [`LD_PATCHED_ENV`] не выставлена — дописывает каталог
+/// ([`build_ld_value`]), выставляет метку и перезапускает себя через exec.
+///
+/// Зачем перезапуск: `dlopen("libcudnn.so")` — голое имя, ORT зовёт его
+/// лениво на первом cuDNN-узле; набор путей поиска фиксируется при старте
+/// процесса, поэтому симлинк из нашей установки без `LD_LIBRARY_PATH`
+/// не находится. Вызывать в самом начале `main` (до остального кода).
+///
+/// Возвращает `true`, если перезапуск не потребовался (нечего патчить /
+/// уже пропатчено) или exec не удался (работаем дальше — preload по полным
+/// путям всё равно выполняется). При успешном exec управление сюда
+/// НЕ возвращается.
+pub fn ensure_cuda_ld_path() -> bool {
+    let dir = match cuda12_install_dir() {
+        Ok(dir) => dir,
+        Err(_) => return true, // нет ни XDG_DATA_HOME, ни HOME — установки нет
+    };
+    if Manifest::read(&dir).is_err() {
+        return true; // установки нет — патчить нечего
+    }
+    let lib_dir = dir.join("lib");
+    let current = std::env::var_os("LD_LIBRARY_PATH");
+    let already_listed = current
+        .as_ref()
+        .is_some_and(|v| std::env::split_paths(v).any(|p| p == lib_dir));
+    if already_listed || std::env::var_os(LD_PATCHED_ENV).is_some() {
+        return true;
+    }
+    let patched = build_ld_value(current.as_deref().and_then(|v| v.to_str()), &lib_dir);
+    std::env::set_var("LD_LIBRARY_PATH", patched);
+    std::env::set_var(LD_PATCHED_ENV, "1");
+    // Аргументы без argv[0] — его задаст Command::new; /proc/self/exe — сам
+    // бинарник (работает и для обоих entry-поинтов).
+    let exec_err = std::process::Command::new("/proc/self/exe")
+        .args(std::env::args_os().skip(1))
+        .exec();
+    // Сюда попадаем только при ошибке exec — не фатально (см. док).
+    eprintln!("hexastem: повторный запуск с LD_LIBRARY_PATH не удался: {exec_err}");
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // --- ФИКСТУРЫ: структура повторяет живые JSON 12.9.1 / 9.10.2
+    // --- ФИКСТУРЫ: структура повторяет живые JSON 12.6.3 / 9.10.2
     // (ключи libcublas/libcurand, размер СТРОКОЙ, у cuDNN варианты cuda11/cuda12).
     const FIX_CUDA: &str = r#"{
-        "release_label": "12.9.1",
+        "release_label": "12.6.3",
         "cuda_cudart": {
             "name": "CUDA Runtime (cudart)",
-            "version": "12.9.79",
+            "version": "12.6.77",
             "linux-x86_64": {
-                "relative_path": "cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-12.9.79-archive.tar.xz",
+                "relative_path": "cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-12.6.77-archive.tar.xz",
                 "sha256": "aaa1",
                 "size": "1500000"
             }
         },
-        "cublas": {
+        "libcublas": {
             "name": "CUDA cuBLAS",
-            "version": "12.9.1.4",
+            "version": "12.6.4.1",
             "linux-x86_64": {
-                "relative_path": "libcublas/linux-x86_64/libcublas-linux-x86_64-12.9.1.4-archive.tar.xz",
+                "relative_path": "libcublas/linux-x86_64/libcublas-linux-x86_64-12.6.4.1-archive.tar.xz",
                 "sha256": "bbb2",
                 "size": "933502976"
             }
         },
         "libcurand": {
             "name": "CUDA cuRAND",
-            "version": "10.3.10.19",
+            "version": "10.3.7.77",
             "linux-x86_64": {
-                "relative_path": "libcurand/linux-x86_64/libcurand-linux-x86_64-10.3.10.19-archive.tar.xz",
+                "relative_path": "libcurand/linux-x86_64/libcurand-linux-x86_64-10.3.7.77-archive.tar.xz",
                 "sha256": "ccc3",
                 "size": "89582256"
             }
@@ -803,18 +902,19 @@ mod tests {
         let names: Vec<&str> = plan.components().iter().map(|c| c.name.as_str()).collect();
         // Порядок = порядок preload: cudart первым, cudnn последним.
         // Каноническое имя = первый ключ-кандидат (стабильно между
-        // поколениями JSON: 12.9.1 зовёт компонент "libcublas", старые — "cublas").
+        // поколениями JSON: 12.6.3 зовёт компонент "libcublas", старые — "cublas").
         assert_eq!(names, ["cuda_cudart", "cublas", "curand", "cudnn"]);
         let cudart = &plan.components()[0];
-        assert_eq!(cudart.version, "12.9.79");
+        assert_eq!(cudart.version, "12.6.77");
         assert_eq!(cudart.size, 1_500_000);
         assert_eq!(
             cudart.url,
-            format!("{CUDA_REDIST_BASE_URL}cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-12.9.79-archive.tar.xz")
+            format!("{CUDA_REDIST_BASE_URL}cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-12.6.77-archive.tar.xz")
         );
-        // Ключ-кандидат `cublas` найден в JSON напрямую, каноническое имя сохранено.
+        // Ключ `libcublas` (второй кандидат) найден в JSON 12.6.3,
+        // каноническое имя нормализовано к `cublas`.
         assert_eq!(plan.components()[1].name, "cublas");
-        // `libcurand` из JSON 12.9.1 нормализован к каноническому `curand`.
+        // `libcurand` из JSON 12.6.3 нормализован к каноническому `curand`.
         assert_eq!(plan.components()[2].name, "curand");
         // cuDNN: выбран cuda12-вариант (не cuda11).
         let cudnn = &plan.components()[3];
@@ -853,7 +953,7 @@ mod tests {
     #[test]
     fn plan_size_may_be_number_and_broken_json_is_error() {
         // Числовой размер (не строка) — легально.
-        let json = r#"{ "cuda_cudart": { "version": "12.9.79",
+        let json = r#"{ "cuda_cudart": { "version": "12.6.77",
             "linux-x86_64": { "relative_path": "a/b.tar.xz", "size": 1500 } } }"#;
         let plan = build_plan_with(json, FIX_CUDNN, &[ComponentKind::Cudart]).unwrap();
         assert_eq!(plan.components()[0].size, 1500);
@@ -1007,6 +1107,125 @@ mod tests {
     }
 
     #[test]
+    fn cudnn_unpack_gets_bare_soname_symlink_and_complete_manifest() {
+        // Боевой случай: ORT лениво зовёт dlopen("libcudnn.so") — голое имя.
+        // В тарболле NVIDIA это симлинк (распаковка его пропускает), поэтому
+        // после unpack восстанавливаем симлинк на libcudnn.so.9.
+        let root =
+            std::env::temp_dir().join(format!("hexastem_cudnn_link_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let archive_path = root.join("cudnn.tar.xz");
+        let lib_dir = root.join("out");
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        // Мини-архив в духе cudnn от NVIDIA: голое имя — симлинк, soname и
+        // суб-библиотеки — обычные файлы.
+        let tar_xz = File::create(&archive_path).unwrap();
+        let enc = xz2::write::XzEncoder::new(tar_xz, 0);
+        let mut builder = tar::Builder::new(enc);
+        let add = |b: &mut tar::Builder<xz2::write::XzEncoder<File>>, path: &str, data: &[u8]| {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append_data(&mut h, path, data).unwrap();
+        };
+        add(&mut builder, "topdir/lib/libcudnn.so.9", b"CUDNN_SONAME");
+        add(&mut builder, "topdir/lib/libcudnn_graph.so.9", b"CUDNN_GRAPH");
+        let mut h = tar::Header::new_gnu();
+        h.set_size(0);
+        h.set_entry_type(tar::EntryType::Symlink);
+        h.set_mode(0o777);
+        h.set_cksum();
+        builder
+            .append_data(&mut h, "topdir/lib/libcudnn.so", std::io::empty())
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+
+        let files = unpack_so_files(&archive_path, &lib_dir).unwrap();
+        assert_eq!(files.len(), 2, "симлинк в манифест не попадает: {files:?}");
+
+        link_cudnn_bare_soname(&files, &lib_dir).unwrap();
+        let link = lib_dir.join("libcudnn.so");
+        let meta = fs::symlink_metadata(&link).unwrap();
+        assert!(meta.file_type().is_symlink(), "libcudnn.so — симлинк");
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("libcudnn.so.9"));
+        // Повторная установка: симлинк идемпотентно перезаписывается.
+        link_cudnn_bare_soname(&files, &lib_dir).unwrap();
+
+        // Манифест, собранный из факта распаковки (БЕЗ симлинк-записи) —
+        // полный план: manifest_complete TRUE и без симлинка.
+        let component = |name: &str, files: Vec<ManifestFile>| ManifestComponent {
+            name: name.to_string(),
+            version: "t".to_string(),
+            url: String::new(),
+            sha256: None,
+            size: 0,
+            files,
+        };
+        let manifest = Manifest {
+            install: ManifestMeta {
+                installed_unix: 0,
+                total_bytes: 0,
+                installer_version: "t".to_string(),
+            },
+            components: vec![
+                component("cuda_cudart", vec![]),
+                component("cublas", vec![]),
+                component("curand", vec![]),
+                component("cudnn", files),
+            ],
+        };
+        assert!(manifest_complete(&manifest), "симлинк не требуется для полного плана");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cudnn_link_without_soname_file_is_error() {
+        let root =
+            std::env::temp_dir().join(format!("hexastem_cudnn_link_err_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let lib_dir = root.join("out");
+        fs::create_dir_all(&lib_dir).unwrap();
+        // Нет libcudnn.so.9* — голый soname восстановить не из чего.
+        let files = vec![ManifestFile {
+            path: "lib/libcudnn_graph.so.9".to_string(),
+            size: 5,
+        }];
+        let err = link_cudnn_bare_soname(&files, &lib_dir).unwrap_err();
+        assert!(matches!(err, AppError::Install(_)), "реально: {err}");
+        assert!(!lib_dir.join("libcudnn.so").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ld_value_empty_current_is_just_lib_dir() {
+        let lib = Path::new("/home/u/.local/share/hexastem/cuda12/lib");
+        assert_eq!(build_ld_value(None, lib), "/home/u/.local/share/hexastem/cuda12/lib");
+        // Пустые сегменты (пустой путь = «текущий каталог») выбрасываются.
+        assert_eq!(build_ld_value(Some(""), lib), "/home/u/.local/share/hexastem/cuda12/lib");
+        assert_eq!(build_ld_value(Some("::"), lib), "/home/u/.local/share/hexastem/cuda12/lib");
+    }
+
+    #[test]
+    fn ld_value_existing_lib_dir_not_duplicated() {
+        let lib = Path::new("/our/lib");
+        // Каталог уже в пути: дубль не добавляется, позиция — впереди.
+        assert_eq!(build_ld_value(Some("/a:/our/lib:/b"), lib), "/our/lib:/a:/b");
+        assert_eq!(build_ld_value(Some("/our/lib"), lib), "/our/lib");
+    }
+
+    #[test]
+    fn ld_value_prepends_lib_dir_and_keeps_order() {
+        let lib = Path::new("/our/lib");
+        assert_eq!(
+            build_ld_value(Some("/usr/local/lib:/x"), lib),
+            "/our/lib:/usr/local/lib:/x"
+        );
+    }
+
+    #[test]
     fn manifest_round_trip() {
         let root = std::env::temp_dir().join(format!("hexastem_manifest_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -1019,7 +1238,7 @@ mod tests {
             },
             components: vec![ManifestComponent {
                 name: "cuda_cudart".to_string(),
-                version: "12.9.79".to_string(),
+                version: "12.6.77".to_string(),
                 url: format!("{CUDA_REDIST_BASE_URL}cuda_cudart/x.tar.xz"),
                 sha256: Some("deadbeef".to_string()),
                 size: 1_500_000,
@@ -1029,7 +1248,7 @@ mod tests {
                         size: 712_544,
                     },
                     ManifestFile {
-                        path: "lib/libcudart.so.12.9.79".to_string(),
+                        path: "lib/libcudart.so.12.6.77".to_string(),
                         size: 712_544,
                     },
                 ],
