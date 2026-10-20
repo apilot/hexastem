@@ -1580,7 +1580,13 @@ pub fn render_confirm(frame: &mut Frame, area: Rect, t: &Theme, tr: &StrTable) {
 /// дисклеймер про сеть/NVIDIA/манифест. Enter=установить, Esc=отмена —
 /// клавиши разбирает `App` (модальная фаза установщика).
 ///
-/// Геометрия по содержимому: ширина — самая длинная строка состава + рамки и
+/// Раскладка разнесена по блокам (пустая строка между блоками, боковые
+/// поля 2): таблица состава (имя | версия | размер по правому краю;
+/// ширины колонок — из данных плана), разделитель + акцентный «Всего»,
+/// «Куда:» с путём и содержимым каталога, абзац-дисклеймер; заголовок
+/// рамки и подсказка клавиш — по центру.
+///
+/// Геометрия по содержимому: ширина — самая широкая строка + рамки и
 /// паддинги (зажата в [40; 90% ширины экрана]), высота — точное число строк
 /// после переноса по словам длинных строк («Куда:», дисклеймер). Область
 /// попапа перед рендером очищается ([`Clear`]) — иначе сквозь него
@@ -1592,44 +1598,110 @@ pub fn render_install_confirm(
     t: &Theme,
     tr: &StrTable,
 ) {
-    let total = (tr.fmt_size)(plan.total_bytes());
-    let mut lines = vec![Line::from(Span::styled(tr.install_components, header(t)))];
-    for comp in plan.components() {
+    // --- таблица состава: моноширинная сетка, ширины колонок — из данных ---
+    let total_size = format!("~{}", (tr.fmt_size)(plan.total_bytes()));
+    let components: Vec<(&str, &str, String)> = plan
+        .components()
+        .iter()
+        .map(|comp| {
+            (
+                display_component_name(&comp.name),
+                comp.version.as_str(),
+                (tr.fmt_size)(comp.size),
+            )
+        })
+        .collect();
+    let name_w = components
+        .iter()
+        .map(|(name, _, _)| name.chars().count())
+        .chain([tr.th_component.chars().count()])
+        .max()
+        .unwrap_or(1);
+    let version_w = components
+        .iter()
+        .map(|(_, version, _)| version.chars().count())
+        .chain([tr.th_version.chars().count()])
+        .max()
+        .unwrap_or(1);
+    let size_w = components
+        .iter()
+        .map(|(_, _, size)| size.chars().count())
+        .chain([total_size.chars().count(), tr.th_size.chars().count()])
+        .max()
+        .unwrap_or(1);
+    // Строка таблицы: имя слева | версия слева | размер по правому краю.
+    let grid = |name: &str, version: &str, size: &str| {
+        format!("{:<name_w$}  {:<version_w$}  {:>size_w$}", name, version, size)
+    };
+    let table_w = name_w + 2 + version_w + 2 + size_w;
+
+    let mut lines = vec![
+        Line::default(),
+        Line::from(Span::styled(grid(tr.th_component, tr.th_version, tr.th_size), header(t))),
+    ];
+    for (name, version, size) in &components {
         lines.push(Line::from(vec![
-            Span::raw(display_component_name(&comp.name).to_string()),
-            Span::styled(format!(" — {}", (tr.fmt_size)(comp.size)), dim(t)),
+            Span::raw(format!("{:<name_w$}  {:<version_w$}  ", name, version)),
+            Span::styled(format!("{:>size_w$}", size), dim(t)),
         ]));
     }
-    lines.push(Line::from(Span::styled((tr.install_total)(&total), filled(t))));
-    // «Куда:» с длинным путём может не влезть — переносится, как дисклеймер.
-    let dest = crate::install::cuda12_install_dir()
+    // Итог: разделитель на всю таблицу + акцентная строка «Всего».
+    lines.push(Line::from(Span::styled("─".repeat(table_w), dim(t))));
+    lines.push(Line::from(Span::styled(
+        grid(tr.install_total_label, "", &total_size),
+        accent(t),
+    )));
+    lines.push(Line::default());
+
+    // «Куда:» — длинный путь может не влезть — переносится, как дисклеймер;
+    // вторая строка (содержимое каталога) — с отступом под путь (текст
+    // фиксированный и короткий — без переноса).
+    let dest_dir = crate::install::cuda12_install_dir()
         .ok()
-        .map(|dir| (tr.install_dest)(&dir.to_string_lossy()));
+        .map(|dir| dir.to_string_lossy().into_owned());
+    let dest = dest_dir.as_deref().map(|dir| (tr.install_dest)(dir));
+    let contents_indent = dest
+        .as_deref()
+        .zip(dest_dir.as_deref())
+        .map(|(line, dir)| line.chars().count() - dir.chars().count())
+        .unwrap_or(0);
+    let contents = format!("{}{}", " ".repeat(contents_indent), tr.install_dest_contents);
 
     // Ширина: контент + рамки/паддинги, зажим [40; 90% экрана] и не шире экрана.
-    let content_w = lines.iter().map(Line::width).max().unwrap_or(0);
-    let dest_w = dest.as_deref().map(|text| text.chars().count()).unwrap_or(0);
-    let width = (content_w.max(dest_w) + POPUP_PADDING_TOTAL)
+    let content_w = [
+        table_w,
+        dest.as_deref().map_or(0, |text| text.chars().count()),
+        contents.chars().count(),
+        tr.install_confirm_hints.chars().count(),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0);
+    let width = (content_w + POPUP_PADDING_TOTAL)
         .max(MIN_POPUP_WIDTH)
         .min((area.width * 9 / 10) as usize)
-        .max(40.min(area.width) as usize)
+        .max(MIN_POPUP_WIDTH.min(area.width as usize))
         .min(area.width as usize);
 
     // Высота: точное число строк после переноса по словам — без обрезки.
     let text_w = width.saturating_sub(POPUP_PADDING_TOTAL).max(1);
-    let dest_rows = dest.as_deref().map(|text| word_wrap(text, text_w)).unwrap_or_default();
-    let disc_rows = word_wrap(&(tr.install_disclaimer)(&total), text_w);
-    let height = (2
-        + lines.len()
-        + dest_rows.len()
-        + 1 // пустая строка перед дисклеймером
-        + disc_rows.len()
-        + 1 // «требуется сеть»
-        + 1 // пустая строка перед подсказкой
-        + 1 // подсказка
-    )
-    .min(area.height as usize) as u16;
+    let disc_rows = word_wrap(&(tr.install_disclaimer)(&total_size), text_w);
 
+    if let Some(dest_text) = dest.as_deref() {
+        for row in word_wrap(dest_text, text_w) {
+            lines.push(Line::from(Span::styled(row, dim(t))));
+        }
+        lines.push(Line::from(Span::styled(contents, dim(t))));
+        lines.push(Line::default());
+    }
+    lines.extend(disc_rows.iter().map(|row| Line::from(Span::styled(row.clone(), dim(t)))));
+    lines.push(Line::default());
+    // Подсказка — по центру нижней строки (выравнивание строки в абзаце).
+    lines.push(
+        Line::from(Span::styled(tr.install_confirm_hints, accent(t))).centered(),
+    );
+
+    let height = (lines.len() + 2).min(area.height as usize) as u16; // +2 — рамка
     let popup = Rect {
         x: area.x + area.width.saturating_sub(width as u16) / 2,
         y: area.y + area.height.saturating_sub(height) / 2,
@@ -1640,26 +1712,20 @@ pub fn render_install_confirm(
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(filled(t))
-        .title(tr.install_popup_title)
+        .title(Line::from(tr.install_popup_title).centered())
         .style(Style::new().bg(t.bg).fg(t.fg));
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
     if inner.is_empty() {
         return;
     }
-    lines.extend(dest_rows.iter().map(|row| Line::from(Span::styled(row.clone(), dim(t)))));
-    lines.push(Line::default());
-    lines.extend(disc_rows.iter().map(|row| Line::from(Span::styled(row.clone(), dim(t)))));
-    lines.push(Line::from(Span::styled(tr.install_network, Style::new().fg(t.warn))));
-    lines.push(Line::default());
-    lines.push(Line::from(Span::styled(tr.install_confirm_hints, accent(t))));
-    // Текстовая зона: боковой паддинг внутри рамки (вертикальный — как в popup.rs).
-    let text_area = Rect { x: inner.x + 1, width: inner.width.saturating_sub(2), ..inner };
+    // Текстовая зона: боковые поля 2 внутри рамки (вертикальный — как в popup.rs).
+    let text_area = Rect { x: inner.x + 2, width: inner.width.saturating_sub(4), ..inner };
     frame.render_widget(Paragraph::new(lines), text_area);
 }
 
-/// Горизонтальный запас попапа установки: рамка (2) + боковые паддинги (2).
-const POPUP_PADDING_TOTAL: usize = 4;
+/// Горизонтальный запас попапа установки: рамка (2) + боковые поля (2 × 2).
+const POPUP_PADDING_TOTAL: usize = 6;
 /// Минимальная ширина попапа установки (уже — нечитаемо).
 const MIN_POPUP_WIDTH: usize = 40;
 
@@ -3157,21 +3223,91 @@ mod tests {
         let text = buffer_text(&terminal);
 
         assert!(text.contains(" Установка CUDA-библиотек "), "заголовок попапа");
-        assert!(text.contains("Компоненты:"));
-        assert!(text.contains("cudart — 1.3 МиБ"), "размер из плана");
-        assert!(text.contains("cublas — 890 МиБ"), "размер из плана");
-        assert!(text.contains("Всего: ~891 МиБ"), "сумма из плана: {text}");
+        assert!(
+            text.contains("Компонент") && text.contains("Версия") && text.contains("Размер"),
+            "шапка таблицы состава: {text}"
+        );
+        assert!(text.contains("cudart") && text.contains("1.3 МиБ"), "размер из плана");
+        assert!(text.contains("cublas") && text.contains("890 МиБ"), "размер из плана");
+        assert!(
+            text.contains("Всего") && text.contains("~891 МиБ"),
+            "сумма из плана: {text}"
+        );
         assert!(text.contains("Куда: "), "каталог установки");
-        assert!(text.contains("manifest.toml"), "файл манифеста в назначении");
+        assert!(text.contains("lib/ + manifest.toml"), "содержимое каталога");
         // Длинный дисклеймер переносится по словам (слова не рвутся) —
         // начало и хвост присутствуют в кадре целиком.
-        assert!(text.contains("hexastem скачает 891 МиБ"), "начало дисклеймера: {text}");
+        assert!(text.contains("hexastem скачает ~891 МиБ"), "начало дисклеймера: {text}");
         assert!(
-            text.contains("манифест") && text.contains("установки"),
+            text.contains("манифест") && text.contains("установкой"),
             "хвост дисклеймера: {text}"
         );
-        assert!(text.contains("требуется сеть"));
+        assert!(text.contains("Потребуется сеть"), "сеть — в абзаце дисклеймера");
         assert!(text.contains("Enter — установить · Esc — отмена"));
+    }
+
+    /// Колонки таблицы: правая граница ячеек размера (шапка «Размер», строки,
+    /// «Всего») — один столбец; заголовок рамки и подсказка клавиш — по центру
+    /// (зазоры до рамки слева/справа равны ±1 — целочисленное округление).
+    #[test]
+    fn install_confirm_popup_aligns_columns_and_centers_title_and_hints() {
+        let plan = install_plan_fixture();
+        let terminal =
+            render_frame(100, 30, |f, area| render_install_confirm(f, area, &plan, t(), tr()));
+        let buffer = terminal.backend().buffer();
+        let row = |y: u16| (0..100u16).map(|x| buffer[(x, y)].symbol()).collect::<String>();
+        // Колонка маркера в строке буфера (в символах, не в байтах).
+        let col = |line: &str, marker: &str| {
+            let pos = line.find(marker).unwrap();
+            line[..pos].chars().count()
+        };
+
+        // Размер по правому краю.
+        let mut ends = Vec::new();
+        for y in 0..30u16 {
+            let line = row(y);
+            let marker = if line.contains("Компонент") {
+                "Размер"
+            } else if line.contains("cudart") {
+                "1.3 МиБ"
+            } else if line.contains("cublas") {
+                "890 МиБ"
+            } else if line.contains("Всего") {
+                "~891 МиБ"
+            } else {
+                continue;
+            };
+            ends.push(col(&line, marker) + marker.chars().count());
+        }
+        assert_eq!(ends.len(), 4, "все строки таблицы найдены: {ends:?}");
+        assert!(ends.windows(2).all(|w| w[0] == w[1]), "размер по правому краю: {ends:?}");
+
+        // Заголовок центрирован (рамка не на нулевой строке — попап
+        // центрирован: ищем строку верхней границы).
+        let top_y = (0..30u16).find(|&y| row(y).contains('╭')).unwrap();
+        let top = row(top_y);
+        let (lx, rx) = (col(&top, "╭"), col(&top, "╮"));
+        let start = col(&top, "Установка");
+        let end = col(&top, "библиотек") + "библиотек".chars().count();
+        let (gap_l, gap_r) = (start - lx - 1, rx - end);
+        assert!(gap_l == gap_r || gap_l + 1 == gap_r, "заголовок по центру: {top}");
+
+        // Подсказка центрирована в нижней строке попапа.
+        let mut checked = 0;
+        for y in 1..30u16 {
+            let line = row(y);
+            if !line.contains("Enter — установить") {
+                continue;
+            }
+            let lx = col(&line, "│");
+            let rx = line.rfind('│').map(|pos| line[..pos].chars().count()).unwrap();
+            let start = col(&line, "Enter");
+            let end = col(&line, "отмена") + "отмена".chars().count();
+            let (gap_l, gap_r) = (start - lx - 1, rx - end);
+            assert!(gap_l == gap_r || gap_l + 1 == gap_r, "подсказка по центру: {line}");
+            checked += 1;
+        }
+        assert_eq!(checked, 1, "подсказка ровно в одной строке");
     }
 
     /// Фон не просвечивает: подложка-строка на всей площади экрана, попап
@@ -3208,9 +3344,9 @@ mod tests {
         let terminal =
             render_frame(46, 24, |f, area| render_install_confirm(f, area, &plan, t(), tr()));
         let text = buffer_text(&terminal);
-        assert!(text.contains("hexastem скачает 891 МиБ"), "начало дисклеймера: {text}");
-        assert!(text.contains("установки"), "хвост дисклеймера виден: {text}");
-        assert!(text.contains("требуется сеть"), "строка сети на месте: {text}");
+        assert!(text.contains("hexastem скачает ~891 МиБ"), "начало дисклеймера: {text}");
+        assert!(text.contains("установкой"), "хвост дисклеймера виден: {text}");
+        assert!(text.contains("Потребуется сеть"), "сеть не вытеснена переносом: {text}");
         assert!(
             text.contains("Enter — установить · Esc — отмена"),
             "подсказка не вытеснена переносом: {text}"

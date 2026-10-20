@@ -994,15 +994,15 @@ fn e2e_install_popup_decline_leaves_panel_unchanged() {
     );
     let text = render(&app);
     assert!(text.contains(" Установка CUDA-библиотек "), "попап поверх: {text}");
-    assert!(text.contains("cudart — 1.4 МиБ"), "компонент и размер из плана");
-    assert!(text.contains("cublas — 890 МиБ"));
-    assert!(text.contains("curand — 85 МиБ"));
-    assert!(text.contains("cudnn — 957 МиБ"));
-    assert!(text.contains("Всего: ~1.9 ГиБ"), "сумма из плана");
+    assert!(text.contains("cudart") && text.contains("1.4 МиБ"), "компонент и размер из плана");
+    assert!(text.contains("cublas") && text.contains("890 МиБ"));
+    assert!(text.contains("curand") && text.contains("85 МиБ"));
+    assert!(text.contains("cudnn") && text.contains("957 МиБ"));
+    assert!(text.contains("Всего") && text.contains("~1.9 ГиБ"), "сумма из плана");
     assert!(text.contains("Куда: "), "каталог установки");
     assert!(text.contains("lib/ + manifest.toml"));
-    assert!(text.contains("hexastem скачает 1.9 ГиБ с серверов NVIDIA"));
-    assert!(text.contains("требуется сеть"));
+    assert!(text.contains("hexastem скачает ~1.9 ГиБ с серверов NVIDIA"));
+    assert!(text.contains("Потребуется сеть"), "сеть — в абзаце дисклеймера");
     assert!(text.contains("Enter — установить · Esc — отмена"));
 
     // Esc — отказ: фаза Idle, панель ровно та же, что до попапа.

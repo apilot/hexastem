@@ -153,11 +153,17 @@ pub struct StrTable {
     pub install_cancelled: &'static str,
     pub install_failed: fn(&str) -> String,
     pub install_popup_title: &'static str,
-    pub install_components: &'static str,
-    pub install_total: fn(&str) -> String,
+    /// Шапка таблицы состава: компонент | версия | размер (правый край).
+    pub th_component: &'static str,
+    pub th_version: &'static str,
+    pub th_size: &'static str,
+    /// Метка итоговой строки таблицы состава.
+    pub install_total_label: &'static str,
     pub install_dest: fn(&str) -> String,
+    /// Содержимое каталога установки — вторая строка «Куда:» (с отступом
+    /// под путь).
+    pub install_dest_contents: &'static str,
     pub install_disclaimer: fn(&str) -> String,
-    pub install_network: &'static str,
     pub install_confirm_hints: &'static str,
     pub install_progressing: &'static str,
     pub install_overall: &'static str,
@@ -366,16 +372,19 @@ static RU: StrTable = StrTable {
     install_cancelled: "установка отменена",
     install_failed: |err| format!("ошибка установки: {err}"),
     install_popup_title: " Установка CUDA-библиотек ",
-    install_components: "Компоненты:",
-    install_total: |size| format!("Всего: ~{size}"),
-    install_dest: |dir| format!("Куда: {dir} (lib/ + manifest.toml)"),
+    th_component: "Компонент",
+    th_version: "Версия",
+    th_size: "Размер",
+    install_total_label: "Всего",
+    install_dest: |dir| format!("Куда: {dir}"),
+    install_dest_contents: "lib/ + manifest.toml",
     install_disclaimer: |size| {
         format!(
             "hexastem скачает {size} с серверов NVIDIA, распакует и будет \
-             загружать эти библиотеки при прогонах; настройки — манифест установки"
+             загружать эти библиотеки при каждом прогоне; управление \
+             установкой — манифест. Потребуется сеть."
         )
     },
-    install_network: "требуется сеть",
     install_confirm_hints: "Enter — установить · Esc — отмена",
     install_progressing: "Установка:",
     install_overall: "всего",
@@ -592,16 +601,19 @@ static EN: StrTable = StrTable {
     install_cancelled: "installation cancelled",
     install_failed: |err| format!("installation failed: {err}"),
     install_popup_title: " Install CUDA libraries ",
-    install_components: "Components:",
-    install_total: |size| format!("Total: ~{size}"),
-    install_dest: |dir| format!("Destination: {dir} (lib/ + manifest.toml)"),
+    th_component: "Component",
+    th_version: "Version",
+    th_size: "Size",
+    install_total_label: "Total",
+    install_dest: |dir| format!("Destination: {dir}"),
+    install_dest_contents: "lib/ + manifest.toml",
     install_disclaimer: |size| {
         format!(
             "hexastem will download {size} from NVIDIA servers, unpack it and \
-             load these libraries on every run; configuration is the install manifest"
+             load these libraries on every run; the install manifest controls \
+             them. Network connection required."
         )
     },
-    install_network: "network connection required",
     install_confirm_hints: "Enter — install · Esc — cancel",
     install_progressing: "Installing:",
     install_overall: "overall",
