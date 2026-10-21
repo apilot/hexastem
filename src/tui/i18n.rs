@@ -147,6 +147,8 @@ pub struct StrTable {
     pub devices_libs_absent: &'static str,
     pub devices_libs_none: &'static str,
     pub devices_install_hint: &'static str,
+    /// Подсказка таба Devices: системная установка пакетным менеджером.
+    pub devices_sysinstall_hint: &'static str,
     pub install_planning: &'static str,
     pub install_already: &'static str,
     pub install_done_notice: &'static str,
@@ -165,6 +167,21 @@ pub struct StrTable {
     pub install_dest_contents: &'static str,
     pub install_disclaimer: fn(&str) -> String,
     pub install_confirm_hints: &'static str,
+
+    // --- попап «Системная инсталляция» (`o`, таб Devices; read-only) ---
+    pub sysinstall_title: &'static str,
+    /// Строка «Семейство: …» (метка определённого семейства из sysinstall).
+    pub sysinstall_family: fn(&str) -> String,
+    /// Семейство не определено (нет/неразборчив os-release).
+    pub sysinstall_family_unknown: &'static str,
+    /// Подпись над списком команд.
+    pub sysinstall_commands_label: &'static str,
+    /// Unknown-семейство: совет вместо выдуманных команд.
+    pub sysinstall_unknown_hint: &'static str,
+    /// Напоминание про встроенную установку без sudo.
+    pub sysinstall_inner_hint: &'static str,
+    /// Подсказка закрытия (по центру нижней строки).
+    pub sysinstall_close_hint: &'static str,
     pub install_progressing: &'static str,
     pub install_overall: &'static str,
     pub fmt_size: fn(u64) -> String,
@@ -218,6 +235,7 @@ pub struct StrTable {
     pub help_lang: &'static str,
     pub help_theme: &'static str,
     pub help_rescan: &'static str,
+    pub help_sysinstall: &'static str,
     pub help_clip_legend: &'static str,
 
     // --- confirm выхода ---
@@ -366,6 +384,7 @@ static RU: StrTable = StrTable {
     devices_libs_absent: "отсутствуют — i установит (~1.9 ГиБ)",
     devices_libs_none: "нет",
     devices_install_hint: "i — установить CUDA-библиотеки",
+    devices_sysinstall_hint: "o — системная установка (пакетный менеджер)",
     install_planning: "сборка плана установки (сеть)…",
     install_already: "CUDA-библиотеки уже установлены",
     install_done_notice: "готово — CUDA будет использована при следующем прогоне",
@@ -386,6 +405,14 @@ static RU: StrTable = StrTable {
         )
     },
     install_confirm_hints: "Enter — установить · Esc — отмена",
+
+    sysinstall_title: " Системная инсталляция ",
+    sysinstall_family: |family| format!("Семейство: {family}"),
+    sysinstall_family_unknown: "Семейство: определить не удалось (нет /etc/os-release)",
+    sysinstall_commands_label: "Команды установки cuDNN 9 + cuBLAS 12:",
+    sysinstall_unknown_hint: "Определите дистрибутив вручную и выберите его на странице:",
+    sysinstall_inner_hint: "i — встроенная установка без sudo, в ~/.local/share",
+    sysinstall_close_hint: "Esc — закрыть",
     install_progressing: "Установка:",
     install_overall: "всего",
     fmt_size: |bytes| {
@@ -448,6 +475,7 @@ static RU: StrTable = StrTable {
     help_lang: "язык интерфейса (ru/en)",
     help_theme: "тема оформления (следующая/предыдущая)",
     help_rescan: "пересканировать устройства (таб Устройства)",
+    help_sysinstall: "системная установка пакетным менеджером (таб Устройства)",
     help_clip_legend: " CLIP: K/D — клипует хранитель/дубль · REN: ✓ — переименован",
 
     confirm_title: " Подтверждение ",
@@ -595,6 +623,7 @@ static EN: StrTable = StrTable {
     devices_libs_absent: "missing — press i to install (~1.9 GiB)",
     devices_libs_none: "none",
     devices_install_hint: "i — install CUDA libraries",
+    devices_sysinstall_hint: "o — system install (package manager)",
     install_planning: "building install plan (network)…",
     install_already: "CUDA libraries are already installed",
     install_done_notice: "done — CUDA will be used on the next run",
@@ -615,6 +644,14 @@ static EN: StrTable = StrTable {
         )
     },
     install_confirm_hints: "Enter — install · Esc — cancel",
+
+    sysinstall_title: " System installation ",
+    sysinstall_family: |family| format!("Family: {family}"),
+    sysinstall_family_unknown: "Family: could not detect (no /etc/os-release)",
+    sysinstall_commands_label: "cuDNN 9 + cuBLAS 12 install commands:",
+    sysinstall_unknown_hint: "Identify your distribution manually and pick it on the page:",
+    sysinstall_inner_hint: "i — built-in install without sudo, into ~/.local/share",
+    sysinstall_close_hint: "Esc — close",
     install_progressing: "Installing:",
     install_overall: "overall",
     fmt_size: |bytes| {
@@ -677,6 +714,7 @@ static EN: StrTable = StrTable {
     help_lang: "interface language (ru/en)",
     help_theme: "color theme (next/previous)",
     help_rescan: "rescan devices (Devices tab)",
+    help_sysinstall: "system install via package manager (Devices tab)",
     help_clip_legend: " CLIP: K/D — keeper/duplicate clips · REN: ✓ — renamed",
 
     confirm_title: " Confirm ",
@@ -685,7 +723,8 @@ static EN: StrTable = StrTable {
     confirm_soft_body: "the current file will be finished by the runner.",
     confirm_soft_action: " — soft: finish the current file and quit · ",
     confirm_stay: " — stay",
-    confirm_force_head: "Second Enter/q on the «Interrupting…» banner — force: the engine will be killed,",
+    confirm_force_head:
+        "Second Enter/q on the «Interrupting…» banner — force: the engine will be killed,",
     confirm_force_body: "the current file stays without rename (resume will pick it up).",
 
     popup_title: " Run setup ",

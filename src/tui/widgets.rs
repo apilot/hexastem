@@ -27,6 +27,7 @@ use crate::pipeline::EXPECTED_STEM_COUNT;
 use crate::tui::devices::{recommend, CudaInstall, DeviceSnapshot, InstalledLib, Recommendation};
 use crate::tui::i18n::StrTable;
 use crate::tui::log::{LogBuffer, LogEntry};
+use crate::tui::sysinstall::{self, OsFamily};
 use crate::tui::theme::{self, Theme};
 
 // --- глифы и геометрия ----------------------------------------------------------
@@ -466,7 +467,10 @@ fn spark_level(value: u8) -> usize {
 /// `▁▂▃▄▅▆▇█` по величине; недостающие колонки слева — пробелы.
 pub fn sparkline(history: &[u8], width: usize) -> String {
     let skip = history.len().saturating_sub(width);
-    let bars: String = history[skip..].iter().map(|v| WAVE_BLOCKS[spark_level(*v)]).collect();
+    let bars: String = history[skip..]
+        .iter()
+        .map(|v| WAVE_BLOCKS[spark_level(*v)])
+        .collect();
     format!("{}{bars}", " ".repeat(width - (history.len() - skip)))
 }
 
@@ -495,7 +499,13 @@ pub fn indeterminate_bar(phase: u64, width: usize) -> String {
     let fill = (width / 4).clamp(1, width);
     let pos = (phase as usize) % (width + fill);
     (0..width)
-        .map(|col| if (pos..pos + fill).contains(&col) { BAR_FILLED } else { BAR_EMPTY })
+        .map(|col| {
+            if (pos..pos + fill).contains(&col) {
+                BAR_FILLED
+            } else {
+                BAR_EMPTY
+            }
+        })
         .collect()
 }
 
@@ -599,7 +609,10 @@ fn column_peak(peaks: &[f32], col: usize, columns: usize) -> f32 {
         return peaks[start];
     }
     let end = ((col + 1) * peaks.len() / columns).max(start + 1);
-    peaks[start..end.min(peaks.len())].iter().copied().fold(0.0_f32, f32::max)
+    peaks[start..end.min(peaks.len())]
+        .iter()
+        .copied()
+        .fold(0.0_f32, f32::max)
 }
 
 // --- рендеры ---------------------------------------------------------------------
@@ -671,7 +684,10 @@ fn gpu_spans(gpu: Option<&GpuView>, t: &Theme, tr: &StrTable) -> Vec<Span<'stati
     let (filled_part, empty_part) = progress_bar_parts(pct, GPU_BAR_WIDTH);
     spans.push(Span::styled(filled_part, filled(t)));
     spans.push(Span::styled(empty_part, empty(t)));
-    spans.push(Span::styled(format!(" {:.1}/{:.1}GiB", gpu.used_gib, gpu.total_gib), dim(t)));
+    spans.push(Span::styled(
+        format!(" {:.1}/{:.1}GiB", gpu.used_gib, gpu.total_gib),
+        dim(t),
+    ));
     spans
 }
 
@@ -684,7 +700,9 @@ pub fn render_tab_bar(frame: &mut Frame, area: Rect, selected: Tab, t: &Theme, t
         } else {
             dim(t)
         };
-        let line = Line::from(tab.label(tr)).style(style).alignment(Alignment::Center);
+        let line = Line::from(tab.label(tr))
+            .style(style)
+            .alignment(Alignment::Center);
         frame.render_widget(Paragraph::new(line), *chunk);
     }
 }
@@ -725,7 +743,11 @@ pub fn render_files(
     let table = Table::new(rows, widths)
         .header(header)
         .block(block)
-        .row_highlight_style(Style::new().fg(t.selection).add_modifier(Modifier::REVERSED))
+        .row_highlight_style(
+            Style::new()
+                .fg(t.selection)
+                .add_modifier(Modifier::REVERSED),
+        )
         .highlight_symbol("▸ ");
     let mut state = TableState::default();
     state.select(selected);
@@ -753,7 +775,10 @@ fn render_files_empty(frame: &mut Frame, area: Rect, t: &Theme, tr: &StrTable) {
 /// индeterminate-бар / стемы (моно-цифры).
 fn file_row(view: &FileRowView, t: &Theme, tr: &StrTable) -> Row<'static> {
     let badge = Cell::from(Span::styled(view.badge.cell(tr), view.badge.style(t)));
-    let stage = Cell::from(Span::styled(stage_cell(&view.stage, view.stage_elapsed), dim(t)));
+    let stage = Cell::from(Span::styled(
+        stage_cell(&view.stage, view.stage_elapsed),
+        dim(t),
+    ));
     let name = Cell::from(view.name.clone());
     let progress = match view.indeterminate {
         // Стадия без процента: анимированный бар вместо «мёртвых 0%».
@@ -826,7 +851,12 @@ pub fn render_details(frame: &mut Frame, area: Rect, view: &DetailsView, t: &The
 }
 
 /// Строки текстовой части Details (без waveform).
-fn details_lines(view: &DetailsView, t: &Theme, tr: &StrTable, max_lines: usize) -> Vec<Line<'static>> {
+fn details_lines(
+    view: &DetailsView,
+    t: &Theme,
+    tr: &StrTable,
+    max_lines: usize,
+) -> Vec<Line<'static>> {
     let eta = match view.eta_secs {
         Some(secs) => format!(" · ETA {}", format_mmss(secs)),
         None => String::new(),
@@ -861,7 +891,10 @@ fn stems_line(stems: &[StemView], t: &Theme) -> Line<'static> {
                 StemState::Pending => ("·", dim(t)),
             };
             let name = stem.name.clone();
-            [Span::styled(format!("{glyph} {name}"), style), Span::raw("  ")]
+            [
+                Span::styled(format!("{glyph} {name}"), style),
+                Span::raw("  "),
+            ]
         })
         .collect();
     Line::from(spans)
@@ -878,14 +911,22 @@ fn render_details_empty(frame: &mut Frame, area: Rect, t: &Theme, tr: &StrTable)
     if inner.is_empty() {
         return;
     }
-    let hint = Line::from(tr.details_empty).style(dim(t)).alignment(Alignment::Center);
+    let hint = Line::from(tr.details_empty)
+        .style(dim(t))
+        .alignment(Alignment::Center);
     frame.render_widget(Paragraph::new(hint), inner);
 }
 
 /// Waveform-прогресс: подпись, брайль-карта стерео-огибающей (Canvas от 2
 /// до 12 рядов — сколько даёт зона), метки времени. Без огибающей или в
 /// тесную высоту — прежний fallback.
-pub fn render_waveform(frame: &mut Frame, area: Rect, view: &WaveformView, t: &Theme, tr: &StrTable) {
+pub fn render_waveform(
+    frame: &mut Frame,
+    area: Rect,
+    view: &WaveformView,
+    t: &Theme,
+    tr: &StrTable,
+) {
     if area.is_empty() {
         return;
     }
@@ -960,7 +1001,13 @@ fn envelope_canvas<'a>(view: &'a WaveformView, t: &'a Theme, area: Rect) -> impl
 }
 
 /// Fallback (нет пиков / тесно): подпись + обычный прогресс-бар (+ метки).
-fn render_waveform_fallback(frame: &mut Frame, area: Rect, view: &WaveformView, t: &Theme, tr: &StrTable) {
+fn render_waveform_fallback(
+    frame: &mut Frame,
+    area: Rect,
+    view: &WaveformView,
+    t: &Theme,
+    tr: &StrTable,
+) {
     let mut lines = vec![waveform_label_line(view, t, tr)];
     if area.height > 1 {
         let (filled_part, empty_part) = progress_bar_parts(view.pct, area.width as usize);
@@ -1062,7 +1109,10 @@ pub fn keeper_reason_label(reason: &KeeperReason, tr: &StrTable) -> String {
 
 /// Corr по окнам: `0.99/1.00/0.99` (tabular-цифры, моноширинный шрифт).
 fn corr_cells(corr: &[f32]) -> String {
-    corr.iter().map(|c| format!("{c:.2}")).collect::<Vec<_>>().join("/")
+    corr.iter()
+        .map(|c| format!("{c:.2}"))
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Флаг клипа пары: текст + цвет (`color-not-only`). `K` — хранитель,
@@ -1121,7 +1171,13 @@ fn render_dedup_empty(frame: &mut Frame, area: Rect, t: &Theme, tr: &StrTable) {
     frame.render_widget(Paragraph::new(tr.dedup_empty).style(dim(t)), inner);
 }
 
-fn render_dedup_table(frame: &mut Frame, area: Rect, pairs: &[PairReport], t: &Theme, tr: &StrTable) {
+fn render_dedup_table(
+    frame: &mut Frame,
+    area: Rect,
+    pairs: &[PairReport],
+    t: &Theme,
+    tr: &StrTable,
+) {
     let header = Row::new([
         tr.th_dup,
         tr.th_kept,
@@ -1182,11 +1238,19 @@ fn render_devices(
     }
     lines.extend(install_lines(install, t, tr));
     lines.push(Line::from(String::new()));
-    // Подсказки клавиш: рескан всегда, установка — когда есть что ставить.
+    // Подсказки клавиш: рескан всегда, установка — когда есть что ставить,
+    // системная установка (`o`) — всегда (read-only справка).
     let mut hints = vec![Span::styled(tr.devices_rescan_hint, hint(t))];
     if install_offer_available(snapshot) {
-        hints.push(Span::styled(format!(" · {}", tr.devices_install_hint), hint(t)));
+        hints.push(Span::styled(
+            format!(" · {}", tr.devices_install_hint),
+            hint(t),
+        ));
     }
+    hints.push(Span::styled(
+        format!(" · {}", tr.devices_sysinstall_hint),
+        hint(t),
+    ));
     lines.push(Line::from(hints));
     frame.render_widget(Paragraph::new(lines), inner);
 }
@@ -1198,11 +1262,7 @@ fn install_offer_available(snapshot: &DeviceSnapshot) -> bool {
 }
 
 /// Строки установщика в панели: планирование / прогресс / уведомление / ошибка.
-fn install_lines(
-    install: &InstallPanelView,
-    t: &Theme,
-    tr: &StrTable,
-) -> Vec<Line<'static>> {
+fn install_lines(install: &InstallPanelView, t: &Theme, tr: &StrTable) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     match install.phase {
         InstallPhaseUi::Planning => {
@@ -1213,24 +1273,24 @@ fn install_lines(
                 let bar = progress_bar(*pct, PROGRESS_BAR_WIDTH);
                 lines.push(Line::from(vec![
                     Span::styled(format!("{} ", tr.install_progressing), header(t)),
-                    Span::styled(
-                        format!("{component} {bar} {pct:.0}%"),
-                        filled(t),
-                    ),
-                    Span::styled(
-                        format!(" · {} {overall:.0}%", tr.install_overall),
-                        dim(t),
-                    ),
+                    Span::styled(format!("{component} {bar} {pct:.0}%"), filled(t)),
+                    Span::styled(format!(" · {} {overall:.0}%", tr.install_overall), dim(t)),
                 ]));
             }
         }
         InstallPhaseUi::Idle | InstallPhaseUi::Confirm => {}
     }
     if let Some(notice) = install.notice.as_deref() {
-        lines.push(Line::from(Span::styled(notice.to_string(), Style::new().fg(t.ok))));
+        lines.push(Line::from(Span::styled(
+            notice.to_string(),
+            Style::new().fg(t.ok),
+        )));
     }
     if let Some(error) = install.error.as_deref() {
-        lines.push(Line::from(Span::styled(error.to_string(), Style::new().fg(t.warn))));
+        lines.push(Line::from(Span::styled(
+            error.to_string(),
+            Style::new().fg(t.warn),
+        )));
     }
     lines
 }
@@ -1289,19 +1349,16 @@ fn device_lines(snapshot: &DeviceSnapshot, t: &Theme, tr: &StrTable) -> Vec<Line
         (tr.devices_driver_missing, dim(t))
     };
     let (libs_value, libs_style) = match &snapshot.cuda_install {
-        CudaInstall::Installed(libs) => {
-            (installed_libs_list(libs, tr), Style::new().fg(t.ok))
-        }
+        CudaInstall::Installed(libs) => (installed_libs_list(libs, tr), Style::new().fg(t.ok)),
         CudaInstall::Absent if snapshot.cuda_libs_system => {
             (tr.devices_libs_system.to_string(), filled(t))
         }
         // Системные есть, но не мажора 12: провайдер не запустится —
         // честно предлагаем установку своих 12-х.
-        CudaInstall::Absent
-            if snapshot.gpu.is_some() && snapshot.cuda_libs_system_mismatch =>
-        {
-            (tr.devices_libs_mismatch.to_string(), Style::new().fg(t.warn))
-        }
+        CudaInstall::Absent if snapshot.gpu.is_some() && snapshot.cuda_libs_system_mismatch => (
+            tr.devices_libs_mismatch.to_string(),
+            Style::new().fg(t.warn),
+        ),
         CudaInstall::Absent if snapshot.gpu.is_some() => {
             (tr.devices_libs_absent.to_string(), Style::new().fg(t.warn))
         }
@@ -1327,10 +1384,19 @@ fn device_lines(snapshot: &DeviceSnapshot, t: &Theme, tr: &StrTable) -> Vec<Line
             .size_gb
             .map(|gb| (tr.devices_model_size)(gb))
             .unwrap_or_default();
-        let value = if size.is_empty() { name } else { format!("{name} — {size}") };
+        let value = if size.is_empty() {
+            name
+        } else {
+            format!("{name} — {size}")
+        };
         lines.push(label_value(tr.devices_model, &value, filled(t), t));
     } else {
-        lines.push(label_value(tr.devices_model, tr.devices_model_missing, error(t), t));
+        lines.push(label_value(
+            tr.devices_model,
+            tr.devices_model_missing,
+            error(t),
+            t,
+        ));
     }
     lines.push(Line::from(String::new()));
     lines.extend(reco_lines(snapshot, t, tr));
@@ -1345,9 +1411,11 @@ fn device_lines(snapshot: &DeviceSnapshot, t: &Theme, tr: &StrTable) -> Vec<Line
 fn reco_lines(snapshot: &DeviceSnapshot, t: &Theme, tr: &StrTable) -> Vec<Line<'static>> {
     let (value, why, note) = match recommend(snapshot) {
         Recommendation::CudaFp32 => (tr.reco_cuda_fp32, tr.reco_cuda_fp32_why, None),
-        Recommendation::CudaFp16 => {
-            (tr.reco_cuda_fp16, tr.reco_cuda_fp16_why, Some(tr.reco_fp16_note))
-        }
+        Recommendation::CudaFp16 => (
+            tr.reco_cuda_fp16,
+            tr.reco_cuda_fp16_why,
+            Some(tr.reco_fp16_note),
+        ),
         Recommendation::CpuFp32 => (tr.reco_cpu_fp32, tr.reco_cpu_fp32_why, None),
     };
     let mut spans = vec![
@@ -1388,7 +1456,10 @@ fn dedup_row(pair: &PairReport, t: &Theme, tr: &StrTable) -> Row<'static> {
         Cell::from(pair.kept.clone()),
         Cell::from(corr_cells(&pair.corr)),
         Cell::from(format!("{:+.1}", pair.gain_db)),
-        Cell::from(format!("{:.1}/{:.1}", pair.crest_kept_db, pair.crest_dup_db)),
+        Cell::from(format!(
+            "{:.1}/{:.1}",
+            pair.crest_kept_db, pair.crest_dup_db
+        )),
         Cell::from(Span::styled(clip, clip_style)),
         Cell::from(Span::styled(renamed, renamed_style)),
         Cell::from(Span::styled(keeper_reason_label(&pair.reason, tr), dim(t))),
@@ -1433,7 +1504,10 @@ fn render_log_lines(frame: &mut Frame, area: Rect, log: &LogBuffer, t: &Theme, t
     let height = area.height as usize;
     let start = visible.len().saturating_sub(height + log.scroll());
     let end = (start + height).min(visible.len());
-    let lines: Vec<Line> = visible[start..end].iter().map(|e| log_entry_line(e, t)).collect();
+    let lines: Vec<Line> = visible[start..end]
+        .iter()
+        .map(|e| log_entry_line(e, t))
+        .collect();
     frame.render_widget(Paragraph::new(lines), area);
 }
 
@@ -1531,6 +1605,7 @@ fn help_lines(tr: &StrTable) -> Vec<(&'static str, &'static str)> {
         ("p", tr.help_pause),
         ("r", tr.help_retry),
         ("r", tr.help_rescan),
+        ("o", tr.help_sysinstall),
         ("x", tr.help_clear_files),
         ("↑/↓, j/k", tr.help_select),
         ("f", tr.help_filter),
@@ -1631,13 +1706,19 @@ pub fn render_install_confirm(
         .unwrap_or(1);
     // Строка таблицы: имя слева | версия слева | размер по правому краю.
     let grid = |name: &str, version: &str, size: &str| {
-        format!("{:<name_w$}  {:<version_w$}  {:>size_w$}", name, version, size)
+        format!(
+            "{:<name_w$}  {:<version_w$}  {:>size_w$}",
+            name, version, size
+        )
     };
     let table_w = name_w + 2 + version_w + 2 + size_w;
 
     let mut lines = vec![
         Line::default(),
-        Line::from(Span::styled(grid(tr.th_component, tr.th_version, tr.th_size), header(t))),
+        Line::from(Span::styled(
+            grid(tr.th_component, tr.th_version, tr.th_size),
+            header(t),
+        )),
     ];
     for (name, version, size) in &components {
         lines.push(Line::from(vec![
@@ -1665,7 +1746,11 @@ pub fn render_install_confirm(
         .zip(dest_dir.as_deref())
         .map(|(line, dir)| line.chars().count() - dir.chars().count())
         .unwrap_or(0);
-    let contents = format!("{}{}", " ".repeat(contents_indent), tr.install_dest_contents);
+    let contents = format!(
+        "{}{}",
+        " ".repeat(contents_indent),
+        tr.install_dest_contents
+    );
 
     // Ширина: контент + рамки/паддинги, зажим [40; 90% экрана] и не шире экрана.
     let content_w = [
@@ -1694,12 +1779,14 @@ pub fn render_install_confirm(
         lines.push(Line::from(Span::styled(contents, dim(t))));
         lines.push(Line::default());
     }
-    lines.extend(disc_rows.iter().map(|row| Line::from(Span::styled(row.clone(), dim(t)))));
+    lines.extend(
+        disc_rows
+            .iter()
+            .map(|row| Line::from(Span::styled(row.clone(), dim(t)))),
+    );
     lines.push(Line::default());
     // Подсказка — по центру нижней строки (выравнивание строки в абзаце).
-    lines.push(
-        Line::from(Span::styled(tr.install_confirm_hints, accent(t))).centered(),
-    );
+    lines.push(Line::from(Span::styled(tr.install_confirm_hints, accent(t))).centered());
 
     let height = (lines.len() + 2).min(area.height as usize) as u16; // +2 — рамка
     let popup = Rect {
@@ -1720,7 +1807,111 @@ pub fn render_install_confirm(
         return;
     }
     // Текстовая зона: боковые поля 2 внутри рамки (вертикальный — как в popup.rs).
-    let text_area = Rect { x: inner.x + 2, width: inner.width.saturating_sub(4), ..inner };
+    let text_area = Rect {
+        x: inner.x + 2,
+        width: inner.width.saturating_sub(4),
+        ..inner
+    };
+    frame.render_widget(Paragraph::new(lines), text_area);
+}
+
+/// Read-only попап «Системная инсталляция» (клавиша `o`, таб «Устройства»):
+/// определённое семейство ОС и готовые команды системного пакетного
+/// менеджера для cuDNN 9 + cuBLAS 12 ([`sysinstall::commands`]). Только
+/// текст — ничего не исполняется; для Unknown-семейства команд нет —
+/// заглушка со ссылкой на официальную страницу CUDA.
+///
+/// Геометрия — по образцу установочного попапа: ширина по самой длинной
+/// строке (зажата в [40; 90% экрана]), высота — точное число строк после
+/// переноса по словам; область перед рендером очищается ([`Clear`]) —
+/// иначе сквозь попап просвечивает панель устройств (урок 3de826f).
+pub fn render_system_install(
+    frame: &mut Frame,
+    area: Rect,
+    family: OsFamily,
+    t: &Theme,
+    tr: &StrTable,
+) {
+    let cmds = sysinstall::commands(family);
+    // Строка семейства: определённое — из метки, Unknown — i18n-заглушка.
+    let family_line = if family == OsFamily::Unknown {
+        tr.sysinstall_family_unknown.to_string()
+    } else {
+        (tr.sysinstall_family)(sysinstall::family_label(family))
+    };
+    // Сырые длинные строки (переносятся по словам после выбора ширины).
+    let unknown_advice = (family == OsFamily::Unknown).then_some(tr.sysinstall_unknown_hint);
+
+    // Ширина: самый широкий контент + рамки/паддинги, зажим [40; 90% экрана].
+    let content_w = cmds
+        .iter()
+        .map(|cmd| cmd.chars().count())
+        .chain([
+            family_line.chars().count(),
+            tr.sysinstall_commands_label.chars().count(),
+            tr.sysinstall_inner_hint.chars().count(),
+            tr.sysinstall_close_hint.chars().count(),
+            sysinstall::CUDA_DOWNLOADS_URL.chars().count(),
+            unknown_advice.map_or(0, |text| text.chars().count()),
+        ])
+        .max()
+        .unwrap_or(0);
+    let width = (content_w + POPUP_PADDING_TOTAL)
+        .max(MIN_POPUP_WIDTH)
+        .min((area.width * 9 / 10) as usize)
+        .max(MIN_POPUP_WIDTH.min(area.width as usize))
+        .min(area.width as usize);
+
+    // Высота: точное число строк после переноса по словам — без обрезки.
+    let text_w = width.saturating_sub(POPUP_PADDING_TOTAL).max(1);
+
+    let mut lines = vec![
+        Line::from(Span::styled(family_line, filled(t))),
+        Line::default(),
+        Line::from(Span::styled(tr.sysinstall_commands_label, header(t))),
+    ];
+    // Команды — моноширинным списком; длинные (URL репозитория) переносятся.
+    for cmd in &cmds {
+        for row in word_wrap(cmd, text_w) {
+            lines.push(Line::from(Span::styled(row, hint(t))));
+        }
+    }
+    if let Some(advice) = unknown_advice {
+        lines.push(Line::from(Span::styled(advice, dim(t))));
+        lines.push(Line::from(Span::styled(
+            sysinstall::CUDA_DOWNLOADS_URL,
+            accent(t),
+        )));
+    }
+    lines.push(Line::default());
+    // Встроенная установка — альтернативный путь (без sudo), приглушённо.
+    lines.push(Line::from(Span::styled(tr.sysinstall_inner_hint, dim(t))));
+    // Подсказка — по центру нижней строки (как у установочного попапа).
+    lines.push(Line::from(Span::styled(tr.sysinstall_close_hint, accent(t))).centered());
+
+    let height = (lines.len() + 2).min(area.height as usize) as u16; // +2 — рамка
+    let popup = Rect {
+        x: area.x + area.width.saturating_sub(width as u16) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width: width as u16,
+        height,
+    };
+    frame.render_widget(Clear, popup);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(filled(t))
+        .title(Line::from(tr.sysinstall_title).centered())
+        .style(Style::new().bg(t.bg).fg(t.fg));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.is_empty() {
+        return;
+    }
+    let text_area = Rect {
+        x: inner.x + 2,
+        width: inner.width.saturating_sub(4),
+        ..inner
+    };
     frame.render_widget(Paragraph::new(lines), text_area);
 }
 
@@ -1789,22 +1980,40 @@ fn centered(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
 /// статус-зона рендерится затенённой (dim), см. [`render_status_line`].
 pub fn render_screen(frame: &mut Frame, area: Rect, view: &ScreenView, t: &Theme, tr: &StrTable) {
     // Фон/передний план всей площади экрана (темы с фоном, не только Reset).
-    frame.render_widget(
-        Block::new().style(Style::new().bg(t.bg).fg(t.fg)),
-        area,
-    );
+    frame.render_widget(Block::new().style(Style::new().bg(t.bg).fg(t.fg)), area);
     let status_height = status_zone_height(area.height);
     let zones = compute_zones(area, status_height);
     render_header(frame, zones.header, &view.header, t, tr);
     render_tab_bar(frame, zones.tabs, view.tab, t, tr);
-    render_status_line(frame, zones.status, view.banner.as_deref(), view.current.as_ref(), t, tr);
+    render_status_line(
+        frame,
+        zones.status,
+        view.banner.as_deref(),
+        view.current.as_ref(),
+        t,
+        tr,
+    );
     match view.tab {
         Tab::Files => render_files_tab(frame, zones, view, t, tr),
         Tab::Dedup => {
-            render_dedup(frame, zones.content, &view.dedup_pairs, &view.dedup_unparseable, t, tr);
+            render_dedup(
+                frame,
+                zones.content,
+                &view.dedup_pairs,
+                &view.dedup_unparseable,
+                t,
+                tr,
+            );
         }
         Tab::Log => {
-            render_log(frame, zones.content, &view.log, view.log_filter_input.as_ref(), t, tr);
+            render_log(
+                frame,
+                zones.content,
+                &view.log,
+                view.log_filter_input.as_ref(),
+                t,
+                tr,
+            );
         }
         Tab::Devices => {
             render_devices(
@@ -1827,7 +2036,13 @@ pub fn render_screen(frame: &mut Frame, area: Rect, view: &ScreenView, t: &Theme
 }
 
 /// Классический вид таба Files: таблица + DETAILS в полном режиме.
-fn render_files_tab(frame: &mut Frame, zones: ScreenZones, view: &ScreenView, t: &Theme, tr: &StrTable) {
+fn render_files_tab(
+    frame: &mut Frame,
+    zones: ScreenZones,
+    view: &ScreenView,
+    t: &Theme,
+    tr: &StrTable,
+) {
     let has_details = view.details.is_some();
     let (files_area, details_area) = content_split(zones.content, has_details);
     render_files(frame, files_area, &view.files, view.selected, t, tr);
@@ -1886,15 +2101,27 @@ fn render_current_line(frame: &mut Frame, area: Rect, current: &CurrentFileView,
         Some(pct) if current.estimated => {
             (progress_bar(pct, PROGRESS_BAR_WIDTH), format!("~{pct:.0}%"))
         }
-        Some(pct) => (progress_bar(pct, PROGRESS_BAR_WIDTH), format!("{pct:>3.0}%")),
-        None => (indeterminate_bar(current.phase, PROGRESS_BAR_WIDTH), "··".to_string()),
+        Some(pct) => (
+            progress_bar(pct, PROGRESS_BAR_WIDTH),
+            format!("{pct:>3.0}%"),
+        ),
+        None => (
+            indeterminate_bar(current.phase, PROGRESS_BAR_WIDTH),
+            "··".to_string(),
+        ),
     };
     let line = Line::from(vec![
         Span::styled(spinner(current.phase).to_string(), filled(t)),
         Span::raw(" ▶ "),
-        Span::styled(current.name.clone(), Style::new().add_modifier(Modifier::BOLD)),
+        Span::styled(
+            current.name.clone(),
+            Style::new().add_modifier(Modifier::BOLD),
+        ),
         Span::raw(" ─ "),
-        Span::styled(stage_cell(&current.stage, Some(current.stage_elapsed)), dim(t)),
+        Span::styled(
+            stage_cell(&current.stage, Some(current.stage_elapsed)),
+            dim(t),
+        ),
         Span::raw(" ─ "),
         Span::styled(bar, filled(t)),
         Span::styled(format!(" {pct_label}"), dim(t)),
@@ -1983,8 +2210,8 @@ mod tests {
     use super::*;
     use crate::tui::devices::{CpuInfo, CudaInstall, DeviceGpu, InstalledLib, ModelInfo};
     use crate::tui::i18n::{self, Lang};
-    use ratatui::Terminal;
     use ratatui::style::Color;
+    use ratatui::Terminal;
     use std::path::PathBuf;
 
     /// Активная тема в golden-тестах: terminal-default сохраняет прежний вид.
@@ -2010,7 +2237,13 @@ mod tests {
 
     /// Весь текст буфера одной строкой.
     fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
-        terminal.backend().buffer().content().iter().map(|cell| cell.symbol()).collect()
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
     }
 
     /// Цвет ячейки буфера.
@@ -2138,7 +2371,13 @@ mod tests {
     fn badge_cells_are_padded_to_four_columns_in_both_locales() {
         for lang in [Lang::Ru, Lang::En] {
             let table = i18n::tr(lang);
-            for badge in [FileBadge::Run, FileBadge::Ok, FileBadge::Fail, FileBadge::Skip, FileBadge::Dup] {
+            for badge in [
+                FileBadge::Run,
+                FileBadge::Ok,
+                FileBadge::Fail,
+                FileBadge::Skip,
+                FileBadge::Dup,
+            ] {
                 assert_eq!(badge.cell(table).chars().count(), 4, "{lang:?}: {badge:?}");
             }
         }
@@ -2146,13 +2385,21 @@ mod tests {
 
     #[test]
     fn badge_colors_are_distinct_in_every_theme() {
-        let badges = [FileBadge::Run, FileBadge::Ok, FileBadge::Fail, FileBadge::Skip, FileBadge::Dup];
+        let badges = [
+            FileBadge::Run,
+            FileBadge::Ok,
+            FileBadge::Fail,
+            FileBadge::Skip,
+            FileBadge::Dup,
+        ];
         for theme in theme::ALL {
             for (i, a) in badges.iter().enumerate() {
                 for b in &badges[i + 1..] {
                     assert_ne!(
-                        a.style(theme).fg, b.style(theme).fg,
-                        "{:?}: {a:?} и {b:?} одного цвета", theme.name
+                        a.style(theme).fg,
+                        b.style(theme).fg,
+                        "{:?}: {a:?} и {b:?} одного цвета",
+                        theme.name
                     );
                 }
             }
@@ -2195,7 +2442,11 @@ mod tests {
         let zones = compute_zones(Rect::new(0, 0, 80, 24), status_zone_height(24));
         assert_eq!(zones.header, Rect::new(0, 0, 80, 3));
         assert_eq!(zones.tabs, Rect::new(0, 3, 80, 1));
-        assert_eq!(zones.status, Rect::new(0, 4, 80, 10), "зона всегда крупная (40% от 24)");
+        assert_eq!(
+            zones.status,
+            Rect::new(0, 4, 80, 10),
+            "зона всегда крупная (40% от 24)"
+        );
         assert_eq!(zones.content, Rect::new(0, 14, 80, 9));
         assert_eq!(zones.footer, Rect::new(0, 23, 80, 1));
     }
@@ -2213,20 +2464,34 @@ mod tests {
     #[test]
     fn indeterminate_bar_moves_window_and_loops() {
         let width = 12;
-        assert_ne!(indeterminate_bar(0, width), indeterminate_bar(1, width), "анимация по фазе");
+        assert_ne!(
+            indeterminate_bar(0, width),
+            indeterminate_bar(1, width),
+            "анимация по фазе"
+        );
         // Окно = width/4; период = width + fill → фаза циклится.
         let fill = width / 4;
         assert_eq!(
-            indeterminate_bar(0, width).chars().filter(|c| *c == BAR_FILLED).count(),
+            indeterminate_bar(0, width)
+                .chars()
+                .filter(|c| *c == BAR_FILLED)
+                .count(),
             fill
         );
-        assert_eq!(indeterminate_bar(0, width), indeterminate_bar((width + fill) as u64, width));
+        assert_eq!(
+            indeterminate_bar(0, width),
+            indeterminate_bar((width + fill) as u64, width)
+        );
         assert_eq!(indeterminate_bar(0, 0), "");
     }
 
     #[test]
     fn eta_secs_is_average_times_remaining() {
-        assert_eq!(eta_secs(20.0, 0, 10), None, "до первого завершённого ETA нет");
+        assert_eq!(
+            eta_secs(20.0, 0, 10),
+            None,
+            "до первого завершённого ETA нет"
+        );
         assert_eq!(eta_secs(20.0, 10, 10), None, "всё завершено");
         assert_eq!(eta_secs(20.0, 2, 0), None, "пустой план");
         let eta = eta_secs(20.0, 2, 5).expect("ETA по двум завершённым");
@@ -2248,23 +2513,40 @@ mod tests {
 
     #[test]
     fn header_shows_model_load_indicator_only_while_active() {
-        let loading = HeaderView { model_pct: Some(37.4), ..HeaderView::default() };
-        let text = buffer_text(&render_frame(100, 3, |f, a| render_header(f, a, &loading, t(), tr())));
-        assert!(text.contains("модель: 37%"), "глобальная загрузка модели видна");
+        let loading = HeaderView {
+            model_pct: Some(37.4),
+            ..HeaderView::default()
+        };
+        let text = buffer_text(&render_frame(100, 3, |f, a| {
+            render_header(f, a, &loading, t(), tr())
+        }));
+        assert!(
+            text.contains("модель: 37%"),
+            "глобальная загрузка модели видна"
+        );
 
         let idle = HeaderView::default();
-        let text = buffer_text(&render_frame(100, 3, |f, a| render_header(f, a, &idle, t(), tr())));
+        let text = buffer_text(&render_frame(100, 3, |f, a| {
+            render_header(f, a, &idle, t(), tr())
+        }));
         assert!(!text.contains("модель:"), "вне загрузки слот скрыт");
     }
 
     #[test]
     fn header_model_loading_label_in_both_locales() {
-        let loading = HeaderView { model_pct: Some(37.4), ..HeaderView::default() };
-        let text = buffer_text(&render_frame(100, 3, |f, a| render_header(f, a, &loading, t(), tr())));
+        let loading = HeaderView {
+            model_pct: Some(37.4),
+            ..HeaderView::default()
+        };
+        let text = buffer_text(&render_frame(100, 3, |f, a| {
+            render_header(f, a, &loading, t(), tr())
+        }));
         assert!(text.contains("модель: 37%"), "ru: {text}");
 
         let en = i18n::tr(Lang::En);
-        let text = buffer_text(&render_frame(100, 3, |f, a| render_header(f, a, &loading, t(), en)));
+        let text = buffer_text(&render_frame(100, 3, |f, a| {
+            render_header(f, a, &loading, t(), en)
+        }));
         assert!(text.contains("model: 37%"), "en: {text}");
         assert!(!text.contains("модель:"), "ru-строка ушла: {text}");
     }
@@ -2280,16 +2562,31 @@ mod tests {
             stage_elapsed: 5.0,
             waveform: WaveformView::default(),
         };
-        let text = buffer_text(&render_frame(100, 1, |f, a| render_status_line(f, a, None, Some(&current), t(), tr())));
+        let text = buffer_text(&render_frame(100, 1, |f, a| {
+            render_status_line(f, a, None, Some(&current), t(), tr())
+        }));
         assert!(text.contains("a.wav"));
         assert!(text.contains("download · 00:05"), "таймер стадии");
-        assert!(text.contains("··"), "стадия без процента — индeterminate-бар");
+        assert!(
+            text.contains("··"),
+            "стадия без процента — индeterminate-бар"
+        );
 
         let text = buffer_text(&render_frame(100, 1, |f, a| {
-            render_status_line(f, a, Some("Прерывание… текущий файл доигрывается"), Some(&current), t(), tr())
+            render_status_line(
+                f,
+                a,
+                Some("Прерывание… текущий файл доигрывается"),
+                Some(&current),
+                t(),
+                tr(),
+            )
         }));
         assert!(text.contains("Прерывание…"), "баннер приоритетен");
-        assert!(!text.contains("a.wav"), "индикатор файла скрыт под баннером");
+        assert!(
+            !text.contains("a.wav"),
+            "индикатор файла скрыт под баннером"
+        );
     }
 
     #[test]
@@ -2331,9 +2628,14 @@ mod tests {
             },
         };
         // Зона 4 ряда: строка индикатора + карта 2 ряда + подпись.
-        let terminal = render_frame(80, 4, |f, a| render_status_line(f, a, None, Some(&current), t(), tr()));
+        let terminal = render_frame(80, 4, |f, a| {
+            render_status_line(f, a, None, Some(&current), t(), tr())
+        });
         let text = buffer_text(&terminal);
-        assert!(text.contains("▶ a.wav"), "индикатор в первой строке: {text}");
+        assert!(
+            text.contains("▶ a.wav"),
+            "индикатор в первой строке: {text}"
+        );
         assert!(text.contains("50%"), "подпись под картой: {text}");
         // Карта — брайль-точки на всю ширину; пройденная часть слева —
         // градиент по амплитуде (0.75 → середина жёлто-красного), справа
@@ -2353,7 +2655,9 @@ mod tests {
             stage_elapsed: 1.0,
             waveform: WaveformView::default(),
         };
-        let terminal = render_frame(80, 4, |f, a| render_status_line(f, a, None, Some(&current), t(), tr()));
+        let terminal = render_frame(80, 4, |f, a| {
+            render_status_line(f, a, None, Some(&current), t(), tr())
+        });
         let text = buffer_text(&terminal);
         assert!(text.contains('░'), "fallback-бар вместо карты: {text}");
     }
@@ -2378,7 +2682,11 @@ mod tests {
             render_status_line(f, a, Some("Прерывание…"), Some(&current), t(), tr())
         });
         assert!(buffer_text(&terminal).contains("Прерывание…"));
-        assert_ne!(fg_at(&terminal, 5, 2), mid_peak(), "карта скрыта под баннером");
+        assert_ne!(
+            fg_at(&terminal, 5, 2),
+            mid_peak(),
+            "карта скрыта под баннером"
+        );
     }
 
     #[test]
@@ -2393,7 +2701,9 @@ mod tests {
             stage_elapsed: Some(65.0),
             indeterminate: Some(3),
         }];
-        let text = buffer_text(&render_frame(100, 8, |f, a| render_files(f, a, &rows, None, t(), tr())));
+        let text = buffer_text(&render_frame(100, 8, |f, a| {
+            render_files(f, a, &rows, None, t(), tr())
+        }));
         assert!(text.contains("download · 01:05"));
         assert!(text.contains("··"), "индeterminate-бар");
         assert!(!text.contains("  0%"), "мёртвых 0% больше нет");
@@ -2416,22 +2726,43 @@ mod tests {
         let mut view = header_view();
         view.compute_device = Some("NVIDIA GeForce RTX 4090".into());
 
-        let text = buffer_text(&render_frame(140, 3, |f, a| render_header(f, a, &view, t(), tr())));
-        assert!(text.contains("Считает: NVIDIA GeForce RTX 4090"), "ru: {text}");
-        assert!(text.contains("GPU"), "GPU-виджет не вытесняется слотом устройства");
+        let text = buffer_text(&render_frame(140, 3, |f, a| {
+            render_header(f, a, &view, t(), tr())
+        }));
+        assert!(
+            text.contains("Считает: NVIDIA GeForce RTX 4090"),
+            "ru: {text}"
+        );
+        assert!(
+            text.contains("GPU"),
+            "GPU-виджет не вытесняется слотом устройства"
+        );
 
         let en = i18n::tr(Lang::En);
-        let text = buffer_text(&render_frame(140, 3, |f, a| render_header(f, a, &view, t(), en)));
-        assert!(text.contains("Compute: NVIDIA GeForce RTX 4090"), "en: {text}");
+        let text = buffer_text(&render_frame(140, 3, |f, a| {
+            render_header(f, a, &view, t(), en)
+        }));
+        assert!(
+            text.contains("Compute: NVIDIA GeForce RTX 4090"),
+            "en: {text}"
+        );
         assert!(!text.contains("Считает:"), "ru-строка ушла: {text}");
     }
 
     #[test]
     fn header_without_device_keeps_gpu_na_slot() {
         let view = header_view();
-        let text = buffer_text(&render_frame(100, 3, |f, a| render_header(f, a, &view, t(), tr())));
-        assert!(text.contains("GPU: n/a"), "прежнее поведение до события device: {text}");
-        assert!(!text.contains("Считает:"), "слот устройства скрыт, пока неизвестно");
+        let text = buffer_text(&render_frame(100, 3, |f, a| {
+            render_header(f, a, &view, t(), tr())
+        }));
+        assert!(
+            text.contains("GPU: n/a"),
+            "прежнее поведение до события device: {text}"
+        );
+        assert!(
+            !text.contains("Считает:"),
+            "слот устройства скрыт, пока неизвестно"
+        );
     }
 
     fn file_row_view(badge: FileBadge, name: &str, pct: f64, stems: Option<u8>) -> FileRowView {
@@ -2451,7 +2782,10 @@ mod tests {
     /// детерминированный golden. Цвет пройденной части при `peak = 0.75` —
     /// середина жёлто-красного сегмента градиента.
     fn flat_envelope(columns: usize, peak: f32) -> Arc<StereoEnvelope> {
-        Arc::new(StereoEnvelope { left: vec![peak; columns], right: vec![peak; columns] })
+        Arc::new(StereoEnvelope {
+            left: vec![peak; columns],
+            right: vec![peak; columns],
+        })
     }
 
     /// Цвет пройденной части карты при амплитуде 0.75 (середина жёлто-красного
@@ -2462,7 +2796,9 @@ mod tests {
 
     #[test]
     fn header_renders_connection_and_gpu_placeholder() {
-        let terminal = render_frame(80, 3, |f, area| render_header(f, area, &header_view(), t(), tr()));
+        let terminal = render_frame(80, 3, |f, area| {
+            render_header(f, area, &header_view(), t(), tr())
+        });
         let text = buffer_text(&terminal);
         assert!(text.contains("hexastem"));
         assert!(text.contains("//nas.local/media"));
@@ -2485,7 +2821,10 @@ mod tests {
         let text = buffer_text(&terminal);
         // 2.1/6.0 = 35% → 2 из 6 полуколонок заполнены.
         assert!(text.contains("GPU 63%"), "утилизация процентом: {text}");
-        assert!(text.contains("▂▄▅▇"), "спарклайн по истории [10,40,63,90]: {text}");
+        assert!(
+            text.contains("▂▄▅▇"),
+            "спарклайн по истории [10,40,63,90]: {text}"
+        );
         assert!(text.contains("▓"), "разделитель VRAM-бара: {text}");
         assert!(text.contains("██░░░░"));
         assert!(text.contains("2.1/6.0GiB"));
@@ -2513,8 +2852,16 @@ mod tests {
     fn sparkline_maps_values_to_blocks_right_aligned() {
         assert_eq!(sparkline(&[], 4), "    ", "пустая история — пробелы");
         assert_eq!(sparkline(&[100], 4), "   █", "хвост выравнивается вправо");
-        assert_eq!(sparkline(&[0, 50, 100], 4), " ▁▅█", "уровень 50 → round(3.5) → ▅");
-        assert_eq!(sparkline(&[10, 20, 30, 40], 2), "▃▄", "берутся последние width значений");
+        assert_eq!(
+            sparkline(&[0, 50, 100], 4),
+            " ▁▅█",
+            "уровень 50 → round(3.5) → ▅"
+        );
+        assert_eq!(
+            sparkline(&[10, 20, 30, 40], 2),
+            "▃▄",
+            "берутся последние width значений"
+        );
         assert_eq!(sparkline(&[255], 4), "   █", "значения выше 100 клампятся");
     }
 
@@ -2523,19 +2870,27 @@ mod tests {
         assert_eq!(files_progress(tr(), 0, 3), "файлы 0/3 ░░░░░░ 0%");
         assert_eq!(files_progress(tr(), 1, 3), "файлы 1/3 ██░░░░ 33%");
         assert_eq!(files_progress(tr(), 3, 3), "файлы 3/3 ██████ 100%");
-        assert_eq!(files_progress(tr(), 0, 0), "файлы 0/0", "пустой план — без бара");
+        assert_eq!(
+            files_progress(tr(), 0, 0),
+            "файлы 0/0",
+            "пустой план — без бара"
+        );
     }
 
     #[test]
     fn table_marks_estimated_pct_with_tilde() {
         let mut row = file_row_view(FileBadge::Run, "a.wav", 63.0, None);
         row.estimated = true;
-        let terminal = render_frame(80, 10, |f, area| render_files(f, area, &[row], None, t(), tr()));
+        let terminal = render_frame(80, 10, |f, area| {
+            render_files(f, area, &[row], None, t(), tr())
+        });
         let text = buffer_text(&terminal);
         assert!(text.contains("~63%"), "оценка помечается тильдой: {text}");
 
         let real = file_row_view(FileBadge::Run, "a.wav", 63.0, None);
-        let terminal = render_frame(80, 10, |f, area| render_files(f, area, &[real], None, t(), tr()));
+        let terminal = render_frame(80, 10, |f, area| {
+            render_files(f, area, &[real], None, t(), tr())
+        });
         let text = buffer_text(&terminal);
         assert!(text.contains(" 63%"), "фактический — без тильды: {text}");
     }
@@ -2549,7 +2904,9 @@ mod tests {
             file_row_view(FileBadge::Skip, "d.wav", 0.0, None),
             file_row_view(FileBadge::Dup, "e.wav", 0.0, None),
         ];
-        let terminal = render_frame(80, 10, |f, area| render_files(f, area, &files, None, t(), tr()));
+        let terminal = render_frame(80, 10, |f, area| {
+            render_files(f, area, &files, None, t(), tr())
+        });
         let text = buffer_text(&terminal);
         assert!(text.contains("ПРЦ"));
         assert!(text.contains("ГОТ"));
@@ -2572,9 +2929,13 @@ mod tests {
     #[test]
     fn table_selected_row_is_marked_with_arrow() {
         let files = [file_row_view(FileBadge::Run, "a.wav", 10.0, None)];
-        let terminal = render_frame(60, 8, |f, area| render_files(f, area, &files, Some(0), t(), tr()));
+        let terminal = render_frame(60, 8, |f, area| {
+            render_files(f, area, &files, Some(0), t(), tr())
+        });
         assert!(buffer_text(&terminal).contains("▸"));
-        let unselected = render_frame(60, 8, |f, area| render_files(f, area, &files, None, t(), tr()));
+        let unselected = render_frame(60, 8, |f, area| {
+            render_files(f, area, &files, None, t(), tr())
+        });
         assert!(!buffer_text(&unselected).contains("▸"));
     }
 
@@ -2588,7 +2949,12 @@ mod tests {
 
     #[test]
     fn waveform_at_zero_percent_all_dim() {
-        let view = WaveformView { pct: 0.0, duration_secs: Some(120.0), estimated: false, envelope: flat_envelope(80, 0.75) };
+        let view = WaveformView {
+            pct: 0.0,
+            duration_secs: Some(120.0),
+            estimated: false,
+            envelope: flat_envelope(80, 0.75),
+        };
         let terminal = render_frame(80, 5, |f, area| render_waveform(f, area, &view, t(), tr()));
         let text = buffer_text(&terminal);
         assert!(text.contains("0% · обработано 00:00 · осталось 02:00"));
@@ -2601,7 +2967,12 @@ mod tests {
 
     #[test]
     fn waveform_at_fifty_percent_boundary_on_column() {
-        let view = WaveformView { pct: 50.0, duration_secs: Some(120.0), estimated: false, envelope: flat_envelope(80, 0.75) };
+        let view = WaveformView {
+            pct: 50.0,
+            duration_secs: Some(120.0),
+            estimated: false,
+            envelope: flat_envelope(80, 0.75),
+        };
         let terminal = render_frame(80, 5, |f, area| render_waveform(f, area, &view, t(), tr()));
         assert!(buffer_text(&terminal).contains("50% · обработано 01:00 · осталось 01:00"));
         // Граница заливки в пикселях канваса (2 px на колонку): 40 колонок
@@ -2612,7 +2983,12 @@ mod tests {
 
     #[test]
     fn waveform_at_hundred_percent_all_bright() {
-        let view = WaveformView { pct: 100.0, duration_secs: Some(120.0), estimated: false, envelope: flat_envelope(80, 0.75) };
+        let view = WaveformView {
+            pct: 100.0,
+            duration_secs: Some(120.0),
+            estimated: false,
+            envelope: flat_envelope(80, 0.75),
+        };
         let terminal = render_frame(80, 5, |f, area| render_waveform(f, area, &view, t(), tr()));
         let text = buffer_text(&terminal);
         assert!(text.contains("100% · обработано 02:00 · осталось 00:00"));
@@ -2627,18 +3003,32 @@ mod tests {
         // Карта — брайль-символы: полная амплитуда в средней строке канваса
         // закрашивает все 2×4 точки ячейки → «⣿»; в ячейку колонки попадают
         // обе пиксельные колонки (2× разрешение по горизонтали).
-        let view = WaveformView { pct: 0.0, duration_secs: None, estimated: false, envelope: flat_envelope(80, 1.0) };
+        let view = WaveformView {
+            pct: 0.0,
+            duration_secs: None,
+            estimated: false,
+            envelope: flat_envelope(80, 1.0),
+        };
         let terminal = render_frame(80, 4, |f, area| render_waveform(f, area, &view, t(), tr()));
         let symbol_at = |x: u16, y: u16| terminal.backend().buffer()[(x, y)].symbol().to_string();
         assert_eq!(symbol_at(0, 2), "⣿", "полный след — все точки ячейки");
         assert_eq!(symbol_at(40, 2), "⣿", "карта тянется на всю ширину");
-        assert_eq!(symbol_at(0, 1), "⣿", "полная амплитуда закрашивает и верхний ряд");
+        assert_eq!(
+            symbol_at(0, 1),
+            "⣿",
+            "полная амплитуда закрашивает и верхний ряд"
+        );
     }
 
     #[test]
     fn waveform_silence_renders_no_dots() {
         // Тихие колонки дают пустую ячейку (след симметрично сжат в точку).
-        let view = WaveformView { pct: 0.0, duration_secs: None, estimated: false, envelope: flat_envelope(80, 0.0) };
+        let view = WaveformView {
+            pct: 0.0,
+            duration_secs: None,
+            estimated: false,
+            envelope: flat_envelope(80, 0.0),
+        };
         let terminal = render_frame(80, 4, |f, area| render_waveform(f, area, &view, t(), tr()));
         let symbol_at = |x: u16, y: u16| terminal.backend().buffer()[(x, y)].symbol().to_string();
         assert_eq!(symbol_at(0, 2), " ", "тишина — точек нет");
@@ -2653,21 +3043,35 @@ mod tests {
             pct: 100.0,
             duration_secs: None,
             estimated: false,
-            envelope: Arc::new(StereoEnvelope { left: vec![1.0; 80], right: vec![0.0; 80] }),
+            envelope: Arc::new(StereoEnvelope {
+                left: vec![1.0; 80],
+                right: vec![0.0; 80],
+            }),
         };
-        let terminal = render_frame(80, 4, |f, area| render_waveform(f, area, &loud_left, t(), tr()));
+        let terminal = render_frame(80, 4, |f, area| {
+            render_waveform(f, area, &loud_left, t(), tr())
+        });
         let symbol_at = |x: u16, y: u16| terminal.backend().buffer()[(x, y)].symbol().to_string();
         assert_ne!(symbol_at(0, 0), " ", "верх карты — канал L");
         assert_eq!(symbol_at(0, 2), " ", "низ карты пуст: R тише");
-        assert_eq!(fg_at(&terminal, 0, 0), theme::amplitude_color(t(), 1.0), "пройденное — градиент");
+        assert_eq!(
+            fg_at(&terminal, 0, 0),
+            theme::amplitude_color(t(), 1.0),
+            "пройденное — градиент"
+        );
 
         let loud_right = WaveformView {
             pct: 0.0,
             duration_secs: None,
             estimated: false,
-            envelope: Arc::new(StereoEnvelope { left: vec![0.0; 80], right: vec![1.0; 80] }),
+            envelope: Arc::new(StereoEnvelope {
+                left: vec![0.0; 80],
+                right: vec![1.0; 80],
+            }),
         };
-        let terminal = render_frame(80, 4, |f, area| render_waveform(f, area, &loud_right, t(), tr()));
+        let terminal = render_frame(80, 4, |f, area| {
+            render_waveform(f, area, &loud_right, t(), tr())
+        });
         let symbol_at = |x: u16, y: u16| terminal.backend().buffer()[(x, y)].symbol().to_string();
         assert_eq!(symbol_at(0, 0), " ", "верх пуст: L тише");
         assert_ne!(symbol_at(0, 2), " ", "низ карты — канал R");
@@ -2676,12 +3080,26 @@ mod tests {
 
     #[test]
     fn waveform_label_marks_estimated_with_tilde() {
-        let estimated = WaveformView { pct: 42.0, duration_secs: None, estimated: true, envelope: Arc::default() };
-        let terminal = render_frame(40, 2, |f, area| render_waveform(f, area, &estimated, t(), tr()));
+        let estimated = WaveformView {
+            pct: 42.0,
+            duration_secs: None,
+            estimated: true,
+            envelope: Arc::default(),
+        };
+        let terminal = render_frame(40, 2, |f, area| {
+            render_waveform(f, area, &estimated, t(), tr())
+        });
         assert!(buffer_text(&terminal).contains("~42%"));
 
-        let real = WaveformView { pct: 42.0, duration_secs: None, estimated: false, envelope: Arc::default() };
-        let text = buffer_text(&render_frame(40, 2, |f, area| render_waveform(f, area, &real, t(), tr())));
+        let real = WaveformView {
+            pct: 42.0,
+            duration_secs: None,
+            estimated: false,
+            envelope: Arc::default(),
+        };
+        let text = buffer_text(&render_frame(40, 2, |f, area| {
+            render_waveform(f, area, &real, t(), tr())
+        }));
         assert!(text.contains("42%"), "фактический — без тильды: {text}");
         assert!(!text.contains('~'), "никаких тильд у фактического: {text}");
     }
@@ -2690,17 +3108,31 @@ mod tests {
     fn waveform_narrow_height_degrades_to_two_canvas_rows() {
         // 3 ряда: карта 2 ряда (8 пиксельных) + подпись под ней; метки времени
         // уходят первыми.
-        let view = WaveformView { pct: 50.0, duration_secs: Some(120.0), estimated: false, envelope: flat_envelope(40, 0.75) };
+        let view = WaveformView {
+            pct: 50.0,
+            duration_secs: Some(120.0),
+            estimated: false,
+            envelope: flat_envelope(40, 0.75),
+        };
         let terminal = render_frame(40, 3, |f, area| render_waveform(f, area, &view, t(), tr()));
         let text = buffer_text(&terminal);
         assert!(text.contains("50% ·"), "подпись под картой: {text}");
-        assert_eq!(fg_at(&terminal, 5, 1), mid_peak(), "карта жива: окрашенные колонки");
+        assert_eq!(
+            fg_at(&terminal, 5, 1),
+            mid_peak(),
+            "карта жива: окрашенные колонки"
+        );
         assert!(!text.contains("00:00"), "метки времени не влезли — скрыты");
     }
 
     #[test]
     fn waveform_falls_back_to_plain_bar_without_peaks() {
-        let view = WaveformView { pct: 40.0, duration_secs: Some(120.0), estimated: false, envelope: Arc::default() };
+        let view = WaveformView {
+            pct: 40.0,
+            duration_secs: Some(120.0),
+            estimated: false,
+            envelope: Arc::default(),
+        };
         let terminal = render_frame(40, 5, |f, area| render_waveform(f, area, &view, t(), tr()));
         let text = buffer_text(&terminal);
         assert!(text.contains('█'));
@@ -2710,7 +3142,12 @@ mod tests {
 
     #[test]
     fn waveform_too_short_area_falls_back_without_panic() {
-        let view = WaveformView { pct: 50.0, duration_secs: None, estimated: false, envelope: flat_envelope(40, 0.75) };
+        let view = WaveformView {
+            pct: 50.0,
+            duration_secs: None,
+            estimated: false,
+            envelope: flat_envelope(40, 0.75),
+        };
         render_frame(40, 1, |f, area| render_waveform(f, area, &view, t(), tr()));
         render_frame(0, 0, |f, area| render_waveform(f, area, &view, t(), tr()));
     }
@@ -2724,9 +3161,18 @@ mod tests {
             eta_secs: Some(252.0),
             format: "flac".into(),
             stems: vec![
-                StemView { name: "vocals".into(), state: StemState::Done },
-                StemView { name: "drums".into(), state: StemState::Current },
-                StemView { name: "bass".into(), state: StemState::Pending },
+                StemView {
+                    name: "vocals".into(),
+                    state: StemState::Done,
+                },
+                StemView {
+                    name: "drums".into(),
+                    state: StemState::Current,
+                },
+                StemView {
+                    name: "bass".into(),
+                    state: StemState::Pending,
+                },
             ],
             events: vec!["download ok".into(), "separate 45%".into()],
             waveform: WaveformView::default(),
@@ -2746,13 +3192,18 @@ mod tests {
 
     #[test]
     fn details_empty_state_when_nothing_selected() {
-        let terminal = render_frame(50, 10, |f, area| render_details_or_empty(f, area, None, t(), tr()));
+        let terminal = render_frame(50, 10, |f, area| {
+            render_details_or_empty(f, area, None, t(), tr())
+        });
         assert!(buffer_text(&terminal).contains("нет выбранного файла"));
     }
 
     #[test]
     fn footer_renders_keyhints_and_summary() {
-        let view = FooterView { summary: "OK 3 · FAIL 1 · DUP 2".into(), theme_name: String::new() };
+        let view = FooterView {
+            summary: "OK 3 · FAIL 1 · DUP 2".into(),
+            theme_name: String::new(),
+        };
         // 100 колонок: подсказки (60) + сводка (21) влезают с зазором.
         let terminal = render_frame(100, 1, |f, area| render_footer(f, area, &view, t(), tr()));
         let text = buffer_text(&terminal);
@@ -2772,7 +3223,10 @@ mod tests {
             files,
             selected: Some(0),
             details,
-            footer: FooterView { summary: "ETA 04:12".into(), theme_name: String::new() },
+            footer: FooterView {
+                summary: "ETA 04:12".into(),
+                theme_name: String::new(),
+            },
             ..Default::default()
         }
     }
@@ -2812,7 +3266,10 @@ mod tests {
             source: "//nas/media/a.wav".into(),
             eta_secs: Some(60.0),
             format: "flac".into(),
-            stems: vec![StemView { name: "vocals".into(), state: StemState::Done }],
+            stems: vec![StemView {
+                name: "vocals".into(),
+                state: StemState::Done,
+            }],
             events: vec!["separate 50%".into()],
             waveform: WaveformView {
                 pct: 50.0,
@@ -2881,8 +3338,16 @@ mod tests {
         let symbol_at = |x: u16, y: u16| terminal.backend().buffer()[(x, y)].symbol().to_string();
         assert!(text.contains("ФАЙЛЫ"), "таблица FILES жива: {text}");
         assert!(text.contains("a.wav"), "строка файла на месте: {text}");
-        assert_eq!(symbol_at(5, 5), "⣿", "карта начинается сразу под индикатором");
-        assert_eq!(symbol_at(5, 11), "⣿", "карта высокая — рисует в нижних рядах зоны");
+        assert_eq!(
+            symbol_at(5, 5),
+            "⣿",
+            "карта начинается сразу под индикатором"
+        );
+        assert_eq!(
+            symbol_at(5, 11),
+            "⣿",
+            "карта высокая — рисует в нижних рядах зоны"
+        );
         assert!(text.contains("50%"), "подпись под картой: {text}");
     }
 
@@ -2913,7 +3378,11 @@ mod tests {
         assert!(text.contains("ФАЙЛЫ"), "таблица FILES жива: {text}");
         assert!(text.contains("a.wav"), "строка файла на месте: {text}");
         assert_eq!(symbol_at(5, 5), "⣿", "верх карты");
-        assert_eq!(symbol_at(5, 15), "⣿", "карта реально высокая (12 рядов канваса)");
+        assert_eq!(
+            symbol_at(5, 15),
+            "⣿",
+            "карта реально высокая (12 рядов канваса)"
+        );
         assert_ne!(symbol_at(5, 17), "⣿", "ниже карты — подпись, не канвас");
         assert!(text.contains("50%"), "подпись под картой: {text}");
     }
@@ -2942,7 +3411,9 @@ mod tests {
             t.backend().buffer()[(x, y)].symbol().to_string()
         };
         let row = |t: &Terminal<TestBackend>, y: u16| {
-            (0..80).map(|x| t.backend().buffer()[(x, y)].symbol()).collect::<String>()
+            (0..80)
+                .map(|x| t.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
         };
 
         // Idle: затенённая рамка ровно по границам зоны.
@@ -2954,10 +3425,20 @@ mod tests {
         assert_eq!(at(&idle_term, right, status.y), "╮", "правый верх рамки");
         assert_eq!(at(&idle_term, status.x, bottom), "╰", "левый низ рамки");
         assert_eq!(at(&idle_term, right, bottom), "╯", "правый низ рамки");
-        assert_eq!(fg_at(&idle_term, status.x, status.y), t().dim, "рамка затенена");
+        assert_eq!(
+            fg_at(&idle_term, status.x, status.y),
+            t().dim,
+            "рамка затенена"
+        );
         let idle_text = buffer_text(&idle_term);
-        assert!(idle_text.contains("Текущий файл"), "заголовок зоны: {idle_text}");
-        assert!(idle_text.contains("ожидание прогона"), "подсказка: {idle_text}");
+        assert!(
+            idle_text.contains("Текущий файл"),
+            "заголовок зоны: {idle_text}"
+        );
+        assert!(
+            idle_text.contains("ожидание прогона"),
+            "подсказка: {idle_text}"
+        );
 
         // Running: индикатор и карта в тех же координатах.
         let mut running = screen_view(Vec::new(), None);
@@ -2975,9 +3456,18 @@ mod tests {
                 envelope: flat_envelope(80, 1.0),
             },
         });
-        let run_term = render_frame(80, 24, |f, area| render_screen(f, area, &running, t(), tr()));
-        assert!(row(&run_term, status.y).contains("▶ a.wav"), "строка индикатора на y=4");
-        assert_eq!(at(&run_term, 5, status.y + 1), "⣿", "карта там же, где рамка Idle");
+        let run_term = render_frame(80, 24, |f, area| {
+            render_screen(f, area, &running, t(), tr())
+        });
+        assert!(
+            row(&run_term, status.y).contains("▶ a.wav"),
+            "строка индикатора на y=4"
+        );
+        assert_eq!(
+            at(&run_term, 5, status.y + 1),
+            "⣿",
+            "карта там же, где рамка Idle"
+        );
     }
 
     #[test]
@@ -3005,7 +3495,10 @@ mod tests {
         let terminal = render_frame(40, 12, |f, area| render_screen(f, area, &view, t(), tr()));
         let text = buffer_text(&terminal);
         assert!(text.contains("hexastem"));
-        assert!(text.contains("ETA 04:12"), "сводка видна даже в узком кадре");
+        assert!(
+            text.contains("ETA 04:12"),
+            "сводка видна даже в узком кадре"
+        );
     }
 
     #[test]
@@ -3048,22 +3541,37 @@ mod tests {
 
     /// Экран с нестандартным табом/данными поверх базовой фикстуры.
     fn tab_view(tab: Tab, fill: impl FnOnce(&mut ScreenView)) -> ScreenView {
-        let mut view = ScreenView { tab, ..ScreenView::default() };
+        let mut view = ScreenView {
+            tab,
+            ..ScreenView::default()
+        };
         view.header = header_view();
-        view.footer = FooterView { summary: String::new(), theme_name: String::new() };
+        view.footer = FooterView {
+            summary: String::new(),
+            theme_name: String::new(),
+        };
         fill(&mut view);
         view
     }
 
     #[test]
     fn keeper_reason_labels_cover_all_variants() {
-        assert_eq!(keeper_reason_label(&KeeperReason::SoleCandidate, tr()), "единственный кандидат");
-        assert_eq!(keeper_reason_label(&KeeperReason::OnlyNonClipped, tr()), "без клипа");
+        assert_eq!(
+            keeper_reason_label(&KeeperReason::SoleCandidate, tr()),
+            "единственный кандидат"
+        );
+        assert_eq!(
+            keeper_reason_label(&KeeperReason::OnlyNonClipped, tr()),
+            "без клипа"
+        );
         assert_eq!(
             keeper_reason_label(&KeeperReason::CleanerDynamics { margin_db: 3.25 }, tr()),
             "динамичнее на 3.2 дБ"
         );
-        assert_eq!(keeper_reason_label(&KeeperReason::Louder { margin_db: 11.1 }, tr()), "громче на 11.1 дБ");
+        assert_eq!(
+            keeper_reason_label(&KeeperReason::Louder { margin_db: 11.1 }, tr()),
+            "громче на 11.1 дБ"
+        );
         assert_eq!(
             keeper_reason_label(&KeeperReason::AllClipped { margin_db: 0.5 }, tr()),
             "макс. crest при клипе (+0.5 дБ)"
@@ -3095,15 +3603,24 @@ mod tests {
         assert!(text.contains("28.2/23.0"), "crest пары");
         assert!(text.contains("✓"), "переименован");
         assert!(text.contains("громче на 11.1 дБ"), "решение с причиной");
-        assert!(text.contains("не разобраны как WAV: broken.wav"), "примечание");
+        assert!(
+            text.contains("не разобраны как WAV: broken.wav"),
+            "примечание"
+        );
     }
 
     // --- таб Devices -----------------------------------------------------------
 
     fn device_snapshot_fixture() -> DeviceSnapshot {
         DeviceSnapshot {
-            cpu: CpuInfo { model: Some("Intel Test CPU".into()), cores: 12 },
-            gpu: Some(DeviceGpu { name: "RTX 4090".into(), vram_mib: Some(24564) }),
+            cpu: CpuInfo {
+                model: Some("Intel Test CPU".into()),
+                cores: 12,
+            },
+            gpu: Some(DeviceGpu {
+                name: "RTX 4090".into(),
+                vram_mib: Some(24564),
+            }),
             cuda_driver: true,
             cuda_libs_system: true,
             cuda_libs_system_mismatch: false,
@@ -3118,7 +3635,9 @@ mod tests {
 
     #[test]
     fn devices_tab_renders_hardware_card() {
-        let view = tab_view(Tab::Devices, |v| v.devices = Some(device_snapshot_fixture()));
+        let view = tab_view(Tab::Devices, |v| {
+            v.devices = Some(device_snapshot_fixture())
+        });
         let terminal = render_frame(100, 30, |f, area| render_screen(f, area, &view, t(), tr()));
         let text = buffer_text(&terminal);
 
@@ -3130,12 +3649,18 @@ mod tests {
         // Честное состояние: драйвер и библиотеки — отдельные строки.
         assert!(text.contains("Драйвер CUDA: есть"));
         assert!(text.contains("CUDA-библиотеки: есть (системные)"));
-        assert!(!text.contains("предварительно"), "старой формулировки быть не должно");
+        assert!(
+            !text.contains("предварительно"),
+            "старой формулировки быть не должно"
+        );
         assert!(text.contains("финальный вердикт — при старте движка"));
         assert!(text.contains("Модель: bs_roformer.onnx"));
         assert!(text.contains("1.2 ГБ"));
         assert!(text.contains("Рекомендация: CUDA + fp32 (текущая модель)"));
-        assert!(text.contains("r — пересканировать устройства"), "подсказка клавиши");
+        assert!(
+            text.contains("r — пересканировать устройства"),
+            "подсказка клавиши"
+        );
         // GPU есть, полного манифеста нет — панель предлагает установку.
         assert!(text.contains("i — установить CUDA-библиотеки"));
     }
@@ -3145,10 +3670,22 @@ mod tests {
         let mut snap = device_snapshot_fixture();
         snap.cuda_libs_system = false;
         snap.cuda_install = CudaInstall::Installed(vec![
-            InstalledLib { name: "cuda_cudart".into(), version: "12.9.79".into() },
-            InstalledLib { name: "cublas".into(), version: "12.9.1.4".into() },
-            InstalledLib { name: "curand".into(), version: "10.3.10.19".into() },
-            InstalledLib { name: "cudnn".into(), version: "9.10.2.21".into() },
+            InstalledLib {
+                name: "cuda_cudart".into(),
+                version: "12.9.79".into(),
+            },
+            InstalledLib {
+                name: "cublas".into(),
+                version: "12.9.1.4".into(),
+            },
+            InstalledLib {
+                name: "curand".into(),
+                version: "10.3.10.19".into(),
+            },
+            InstalledLib {
+                name: "cudnn".into(),
+                version: "9.10.2.21".into(),
+            },
         ]);
         let view = tab_view(Tab::Devices, |v| v.devices = Some(snap));
         let terminal = render_frame(110, 30, |f, area| render_screen(f, area, &view, t(), tr()));
@@ -3156,7 +3693,9 @@ mod tests {
 
         // Зелёная строка из манифеста: имена без технического префикса cuda_,
         // версии до двух сегментов.
-        assert!(text.contains("CUDA-библиотеки: установлены (cudart 12.9, cublas 12.9, curand 10.3, cudnn 9.10)"));
+        assert!(text.contains(
+            "CUDA-библиотеки: установлены (cudart 12.9, cublas 12.9, curand 10.3, cudnn 9.10)"
+        ));
         // Полный набор — предложение установки не рисуется.
         assert!(!text.contains("i — установить"));
         assert!(text.contains("r — пересканировать устройства"));
@@ -3173,12 +3712,16 @@ mod tests {
         assert!(text.contains("CUDA-библиотеки: отсутствуют — i установит (~1.9 ГиБ)"));
         assert!(text.contains("i — установить CUDA-библиотеки"));
         // Матрица НЕ меняется — только подпись.
-        assert!(text.contains("Рекомендация: CUDA + fp32 (текущая модель) — после установки библиотек"));
+        assert!(
+            text.contains("Рекомендация: CUDA + fp32 (текущая модель) — после установки библиотек")
+        );
     }
 
     #[test]
     fn install_panel_lines_render_progress_notice_error() {
-        let mut view = tab_view(Tab::Devices, |v| v.devices = Some(device_snapshot_fixture()));
+        let mut view = tab_view(Tab::Devices, |v| {
+            v.devices = Some(device_snapshot_fixture())
+        });
         view.install = InstallPanelView {
             phase: InstallPhaseUi::Running,
             progress: Some(("cublas".to_string(), 50.0, 25.0)),
@@ -3190,7 +3733,10 @@ mod tests {
         let text = buffer_text(&terminal);
 
         // 50% из 12 сегментов — 6 заполненных.
-        assert!(text.contains("Установка: cublas ██████░░░░░░ 50% · всего 25%"), "прогресс-строка: {text}");
+        assert!(
+            text.contains("Установка: cublas ██████░░░░░░ 50% · всего 25%"),
+            "прогресс-строка: {text}"
+        );
         assert!(text.contains("готово — CUDA будет использована при следующем прогоне"));
         assert!(text.contains("сеть недоступна"), "ошибка видна текстом");
     }
@@ -3218,17 +3764,27 @@ mod tests {
     #[test]
     fn install_confirm_popup_renders_plan_components_and_disclaimer() {
         let plan = install_plan_fixture();
-        let terminal =
-            render_frame(100, 30, |f, area| render_install_confirm(f, area, &plan, t(), tr()));
+        let terminal = render_frame(100, 30, |f, area| {
+            render_install_confirm(f, area, &plan, t(), tr())
+        });
         let text = buffer_text(&terminal);
 
-        assert!(text.contains(" Установка CUDA-библиотек "), "заголовок попапа");
+        assert!(
+            text.contains(" Установка CUDA-библиотек "),
+            "заголовок попапа"
+        );
         assert!(
             text.contains("Компонент") && text.contains("Версия") && text.contains("Размер"),
             "шапка таблицы состава: {text}"
         );
-        assert!(text.contains("cudart") && text.contains("1.3 МиБ"), "размер из плана");
-        assert!(text.contains("cublas") && text.contains("890 МиБ"), "размер из плана");
+        assert!(
+            text.contains("cudart") && text.contains("1.3 МиБ"),
+            "размер из плана"
+        );
+        assert!(
+            text.contains("cublas") && text.contains("890 МиБ"),
+            "размер из плана"
+        );
         assert!(
             text.contains("Всего") && text.contains("~891 МиБ"),
             "сумма из плана: {text}"
@@ -3237,12 +3793,18 @@ mod tests {
         assert!(text.contains("lib/ + manifest.toml"), "содержимое каталога");
         // Длинный дисклеймер переносится по словам (слова не рвутся) —
         // начало и хвост присутствуют в кадре целиком.
-        assert!(text.contains("hexastem скачает ~891 МиБ"), "начало дисклеймера: {text}");
+        assert!(
+            text.contains("hexastem скачает ~891 МиБ"),
+            "начало дисклеймера: {text}"
+        );
         assert!(
             text.contains("манифест") && text.contains("установкой"),
             "хвост дисклеймера: {text}"
         );
-        assert!(text.contains("Потребуется сеть"), "сеть — в абзаце дисклеймера");
+        assert!(
+            text.contains("Потребуется сеть"),
+            "сеть — в абзаце дисклеймера"
+        );
         assert!(text.contains("Enter — установить · Esc — отмена"));
     }
 
@@ -3252,10 +3814,15 @@ mod tests {
     #[test]
     fn install_confirm_popup_aligns_columns_and_centers_title_and_hints() {
         let plan = install_plan_fixture();
-        let terminal =
-            render_frame(100, 30, |f, area| render_install_confirm(f, area, &plan, t(), tr()));
+        let terminal = render_frame(100, 30, |f, area| {
+            render_install_confirm(f, area, &plan, t(), tr())
+        });
         let buffer = terminal.backend().buffer();
-        let row = |y: u16| (0..100u16).map(|x| buffer[(x, y)].symbol()).collect::<String>();
+        let row = |y: u16| {
+            (0..100u16)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        };
         // Колонка маркера в строке буфера (в символах, не в байтах).
         let col = |line: &str, marker: &str| {
             let pos = line.find(marker).unwrap();
@@ -3280,7 +3847,10 @@ mod tests {
             ends.push(col(&line, marker) + marker.chars().count());
         }
         assert_eq!(ends.len(), 4, "все строки таблицы найдены: {ends:?}");
-        assert!(ends.windows(2).all(|w| w[0] == w[1]), "размер по правому краю: {ends:?}");
+        assert!(
+            ends.windows(2).all(|w| w[0] == w[1]),
+            "размер по правому краю: {ends:?}"
+        );
 
         // Заголовок центрирован (рамка не на нулевой строке — попап
         // центрирован: ищем строку верхней границы).
@@ -3290,7 +3860,10 @@ mod tests {
         let start = col(&top, "Установка");
         let end = col(&top, "библиотек") + "библиотек".chars().count();
         let (gap_l, gap_r) = (start - lx - 1, rx - end);
-        assert!(gap_l == gap_r || gap_l + 1 == gap_r, "заголовок по центру: {top}");
+        assert!(
+            gap_l == gap_r || gap_l + 1 == gap_r,
+            "заголовок по центру: {top}"
+        );
 
         // Подсказка центрирована в нижней строке попапа.
         let mut checked = 0;
@@ -3300,14 +3873,82 @@ mod tests {
                 continue;
             }
             let lx = col(&line, "│");
-            let rx = line.rfind('│').map(|pos| line[..pos].chars().count()).unwrap();
+            let rx = line
+                .rfind('│')
+                .map(|pos| line[..pos].chars().count())
+                .unwrap();
             let start = col(&line, "Enter");
             let end = col(&line, "отмена") + "отмена".chars().count();
             let (gap_l, gap_r) = (start - lx - 1, rx - end);
-            assert!(gap_l == gap_r || gap_l + 1 == gap_r, "подсказка по центру: {line}");
+            assert!(
+                gap_l == gap_r || gap_l + 1 == gap_r,
+                "подсказка по центру: {line}"
+            );
             checked += 1;
         }
         assert_eq!(checked, 1, "подсказка ровно в одной строке");
+    }
+
+    /// Попап системной установки: семейство, подпись и команды присутствуют,
+    /// длинные строки (URL keyring) не рвутся посреди слова.
+    #[test]
+    fn system_install_popup_renders_family_and_commands() {
+        let terminal = render_frame(120, 30, |f, area| {
+            render_system_install(f, area, OsFamily::Debian, t(), tr())
+        });
+        let text = buffer_text(&terminal);
+
+        assert!(text.contains(" Системная инсталляция "), "заголовок попапа");
+        assert!(
+            text.contains("Семейство: Debian / Ubuntu (apt)"),
+            "строка семейства: {text}"
+        );
+        assert!(
+            text.contains("Команды установки cuDNN 9 + cuBLAS 12:"),
+            "подпись команд: {text}"
+        );
+        // Команды: keyring URL целиком (перенос между словами, не внутри).
+        assert!(text.contains("wget"), "загрузка keyring: {text}");
+        assert!(
+            text.contains("cuda-keyring_1.1-1_all.deb"),
+            "URL keyring не разорван: {text}"
+        );
+        assert!(text.contains("sudo dpkg -i"), "установка keyring");
+        assert!(text.contains("sudo apt update"));
+        assert!(
+            text.contains("cudnn9-cuda-12") && text.contains("libcublas-12-6"),
+            "пакеты cuDNN/cuBLAS: {text}"
+        );
+        assert!(
+            text.contains("i — встроенная установка без sudo"),
+            "подсказка про `i`"
+        );
+        assert!(text.contains("Esc — закрыть"));
+    }
+
+    /// Unknown-семейство: заглушка без выдуманных команд, ссылка на NVIDIA.
+    #[test]
+    fn system_install_unknown_family_shows_stub_without_commands() {
+        let terminal = render_frame(120, 30, |f, area| {
+            render_system_install(f, area, OsFamily::Unknown, t(), tr())
+        });
+        let text = buffer_text(&terminal);
+
+        assert!(
+            text.contains("определить не удалось"),
+            "строка неизвестного семейства: {text}"
+        );
+        assert!(text.contains("cuda-downloads"), "ссылка на NVIDIA: {text}");
+        // Никаких выдуманных команд: ни одного менеджера/пакета.
+        assert!(!text.contains("sudo "), "нет команд с sudo: {text}");
+        assert!(
+            !text.contains("apt")
+                && !text.contains("dnf")
+                && !text.contains("zypper")
+                && !text.contains("pacman")
+                && !text.contains("cudnn9-cuda-12"),
+            "нет команд установки: {text}"
+        );
     }
 
     /// Фон не просвечивает: подложка-строка на всей площади экрана, попап
@@ -3319,8 +3960,9 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         terminal
             .draw(|frame| {
-                let rows: Vec<Line> =
-                    (0..frame.area().height).map(|_| Line::from(backdrop.clone())).collect();
+                let rows: Vec<Line> = (0..frame.area().height)
+                    .map(|_| Line::from(backdrop.clone()))
+                    .collect();
                 frame.render_widget(Paragraph::new(rows), frame.area());
                 render_install_confirm(frame, frame.area(), &plan, t(), tr());
             })
@@ -3330,7 +3972,11 @@ mod tests {
         // высота ≥ 13, центрирование ⇒ область 45..55 × 13..16 всегда внутренняя.
         for y in 13..17 {
             for x in 45..56 {
-                assert_ne!(buffer[(x, y)].symbol(), "Ф", "фон просвечивает в ({x}, {y})");
+                assert_ne!(
+                    buffer[(x, y)].symbol(),
+                    "Ф",
+                    "фон просвечивает в ({x}, {y})"
+                );
             }
         }
     }
@@ -3341,12 +3987,22 @@ mod tests {
     #[test]
     fn install_confirm_wraps_long_disclaimer_without_clipping() {
         let plan = install_plan_fixture();
-        let terminal =
-            render_frame(46, 24, |f, area| render_install_confirm(f, area, &plan, t(), tr()));
+        let terminal = render_frame(46, 24, |f, area| {
+            render_install_confirm(f, area, &plan, t(), tr())
+        });
         let text = buffer_text(&terminal);
-        assert!(text.contains("hexastem скачает ~891 МиБ"), "начало дисклеймера: {text}");
-        assert!(text.contains("установкой"), "хвост дисклеймера виден: {text}");
-        assert!(text.contains("Потребуется сеть"), "сеть не вытеснена переносом: {text}");
+        assert!(
+            text.contains("hexastem скачает ~891 МиБ"),
+            "начало дисклеймера: {text}"
+        );
+        assert!(
+            text.contains("установкой"),
+            "хвост дисклеймера виден: {text}"
+        );
+        assert!(
+            text.contains("Потребуется сеть"),
+            "сеть не вытеснена переносом: {text}"
+        );
         assert!(
             text.contains("Enter — установить · Esc — отмена"),
             "подсказка не вытеснена переносом: {text}"
@@ -3358,8 +4014,14 @@ mod tests {
     #[test]
     fn word_wrap_packs_words_and_hard_splits_overlong_tokens() {
         assert_eq!(word_wrap("альфа бета", 10), vec!["альфа бета"]);
-        assert_eq!(word_wrap("альфа бета гамма", 11), vec!["альфа бета", "гамма"]);
-        assert_eq!(word_wrap("альфа бета гамма", 6), vec!["альфа", "бета", "гамма"]);
+        assert_eq!(
+            word_wrap("альфа бета гамма", 11),
+            vec!["альфа бета", "гамма"]
+        );
+        assert_eq!(
+            word_wrap("альфа бета гамма", 6),
+            vec!["альфа", "бета", "гамма"]
+        );
         assert_eq!(
             word_wrap("/very/long/path/without/spaces", 9),
             vec!["/very/lon", "g/path/wi", "thout/spa", "ces"]
@@ -3381,14 +4043,20 @@ mod tests {
             text.contains("CUDA-библиотеки: есть, но не CUDA 12 — i установит"),
             "честный вердикт вместо «есть (системные)»: {text}"
         );
-        assert!(!text.contains("есть (системные)"), "ложного позитива нет: {text}");
+        assert!(
+            !text.contains("есть (системные)"),
+            "ложного позитива нет: {text}"
+        );
     }
 
     #[test]
     fn devices_tab_marks_fp16_as_planned() {
         let view = tab_view(Tab::Devices, |v| {
             v.devices = Some(DeviceSnapshot {
-                gpu: Some(DeviceGpu { name: "RTX 3050".into(), vram_mib: Some(6132) }),
+                gpu: Some(DeviceGpu {
+                    name: "RTX 3050".into(),
+                    vram_mib: Some(6132),
+                }),
                 ..device_snapshot_fixture()
             });
         });
@@ -3420,8 +4088,14 @@ mod tests {
 
         assert!(text.contains("GPU NVIDIA не обнаружена"));
         assert!(text.contains("Драйвер CUDA: нет"));
-        assert!(text.contains("CUDA-библиотеки: нет"), "без GPU — «нет», не предложение");
-        assert!(!text.contains("i — установить"), "без GPU клавиша недоступна");
+        assert!(
+            text.contains("CUDA-библиотеки: нет"),
+            "без GPU — «нет», не предложение"
+        );
+        assert!(
+            !text.contains("i — установить"),
+            "без GPU клавиша недоступна"
+        );
         assert!(text.contains("Модель: файл не найден"));
         assert!(text.contains("Рекомендация: CPU + текущая модель fp32"));
     }
@@ -3431,7 +4105,10 @@ mod tests {
         // GPU есть, VRAM драйвер не дал — честное «неизвестно», CPU-рекомендация.
         let view = tab_view(Tab::Devices, |v| {
             v.devices = Some(DeviceSnapshot {
-                gpu: Some(DeviceGpu { name: "RTX A2000".into(), vram_mib: None }),
+                gpu: Some(DeviceGpu {
+                    name: "RTX A2000".into(),
+                    vram_mib: None,
+                }),
                 ..device_snapshot_fixture()
             });
         });
@@ -3451,10 +4128,11 @@ mod tests {
 
     #[test]
     fn devices_tab_en_locale() {
-        let view = tab_view(Tab::Devices, |v| v.devices = Some(device_snapshot_fixture()));
+        let view = tab_view(Tab::Devices, |v| {
+            v.devices = Some(device_snapshot_fixture())
+        });
         let en = i18n::tr(Lang::En);
-        let terminal =
-            render_frame(100, 30, |f, area| render_screen(f, area, &view, t(), en));
+        let terminal = render_frame(100, 30, |f, area| render_screen(f, area, &view, t(), en));
         let text = buffer_text(&terminal);
 
         assert!(text.contains(" Devices "));
@@ -3548,7 +4226,10 @@ mod tests {
         view.log = log;
         let head = render_frame(80, 24, |f, area| render_screen(f, area, &view, t(), tr()));
         let head_text = buffer_text(&head);
-        assert!(head_text.contains("msg-00"), "прокрутка вверх: голова видна");
+        assert!(
+            head_text.contains("msg-00"),
+            "прокрутка вверх: голова видна"
+        );
         assert!(head_text.contains("от хвоста"), "индикатор отступа");
     }
 
@@ -3607,12 +4288,20 @@ mod tests {
         let terminal = render_frame(140, 1, |f, area| render_footer(f, area, &view, t(), tr()));
         let text = buffer_text(&terminal);
         assert!(text.contains("ETA 04:12"), "сводка на месте: {text}");
-        assert!(text.contains("· tokyo-night"), "имя темы после сводки: {text}");
+        assert!(
+            text.contains("· tokyo-night"),
+            "имя темы после сводки: {text}"
+        );
         assert!(text.contains("[s]тарт"), "подсказки влезают: {text}");
 
         // Пустая сводка: тема одна в хвосте, подсказки слева.
-        let only_theme = FooterView { summary: String::new(), theme_name: "nord".into() };
-        let text = buffer_text(&render_frame(140, 1, |f, area| render_footer(f, area, &only_theme, t(), tr())));
+        let only_theme = FooterView {
+            summary: String::new(),
+            theme_name: "nord".into(),
+        };
+        let text = buffer_text(&render_frame(140, 1, |f, area| {
+            render_footer(f, area, &only_theme, t(), tr())
+        }));
         assert!(text.contains("nord"), "имя темы видно: {text}");
     }
 }

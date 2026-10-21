@@ -26,6 +26,7 @@ use crate::tui::log::{format_hhmmss, now_unix_secs, LogBuffer, PAGE_LINES};
 use crate::tui::pathmode::normalize_pasted_path;
 use crate::tui::persist::TuiSettings;
 use crate::tui::popup::{PopupView, TextFieldView};
+use crate::tui::sysinstall::OsFamily;
 use crate::tui::widgets::{GpuView, Tab, TABS};
 
 /// Глубина истории утилизации GPU для спарклайна шапки (btop-стиль).
@@ -67,7 +68,10 @@ pub enum ValidationStatus {
     /// Ошибка (текст показывается в попапе); `field` — поле, к которому
     /// привязана ошибка быстрых проверок (`None` — тяжёлая валидация/сеть:
     /// конкретное поле по тексту ошибки не определяется).
-    Failed { message: String, field: Option<FieldError> },
+    Failed {
+        message: String,
+        field: Option<FieldError>,
+    },
 }
 
 impl ValidationStatus {
@@ -214,7 +218,10 @@ impl TextField {
 
 /// Байтовый индекс символа с номером `char_index` (для `String::insert`).
 fn byte_index(value: &str, char_index: usize) -> usize {
-    value.char_indices().nth(char_index).map_or(value.len(), |(byte, _)| byte)
+    value
+        .char_indices()
+        .nth(char_index)
+        .map_or(value.len(), |(byte, _)| byte)
 }
 
 /// Фокус попапа запуска: четыре текстовых поля и два переключателя.
@@ -241,18 +248,27 @@ const FOCUS_ORDER: [Focus; 6] = [
 
 impl Focus {
     pub fn next(self) -> Self {
-        let index = FOCUS_ORDER.iter().position(|f| *f == self).unwrap_or_default();
+        let index = FOCUS_ORDER
+            .iter()
+            .position(|f| *f == self)
+            .unwrap_or_default();
         FOCUS_ORDER[(index + 1) % FOCUS_ORDER.len()]
     }
 
     pub fn prev(self) -> Self {
-        let index = FOCUS_ORDER.iter().position(|f| *f == self).unwrap_or_default();
+        let index = FOCUS_ORDER
+            .iter()
+            .position(|f| *f == self)
+            .unwrap_or_default();
         FOCUS_ORDER[(index + FOCUS_ORDER.len() - 1) % FOCUS_ORDER.len()]
     }
 
     /// Активный элемент — текстовое поле (принимает ввод/вставку).
     pub fn is_text(self) -> bool {
-        matches!(self, Self::Host | Self::Share | Self::RemoteDir | Self::LocalDir)
+        matches!(
+            self,
+            Self::Host | Self::Share | Self::RemoteDir | Self::LocalDir
+        )
     }
 }
 
@@ -385,7 +401,10 @@ impl ConfigState {
 
     /// Клавиатура попапа: навигация фокуса, редактирование, переключатели.
     fn on_key(&mut self, key: KeyEvent) {
-        if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
             return; // системные комбинации в поля не вводим
         }
         match key.code {
@@ -579,6 +598,12 @@ pub struct App {
     install_confirm: Option<InstallPlan>,
     /// Запрошена отмена установки (drain → AtomicBool для загрузчика).
     install_cancel_requested: bool,
+    /// Открыт read-only попап «Системная инсталляция» (`o`, таб Devices):
+    /// модален — Esc закрывает, остальные клавиши глотаются.
+    system_install_open: bool,
+    /// Семейство ОС для попапа (лениво детектится при первом открытии
+    /// и кешируется: os-release не меняется в течение сессии).
+    system_install_family: Option<OsFamily>,
 }
 
 impl App {
@@ -739,7 +764,10 @@ impl App {
     /// Вид попапа для рендера (`None` — настройки не открыты).
     pub fn popup_view(&self) -> Option<PopupView> {
         let cfg = self.config.as_ref()?;
-        let field = |f: &TextField| TextFieldView { value: f.as_str().to_string(), cursor: f.cursor() };
+        let field = |f: &TextField| TextFieldView {
+            value: f.as_str().to_string(),
+            cursor: f.cursor(),
+        };
         Some(PopupView {
             host: field(&cfg.host),
             share: field(&cfg.share),
@@ -884,6 +912,26 @@ impl App {
         self.confirm_quit
     }
 
+    /// Открыт ли read-only попап «Системная инсталляция» (рендер поверх).
+    pub fn system_install_open(&self) -> bool {
+        self.system_install_open
+    }
+
+    /// Семейство ОС для попапа (`None` после детекта — Unknown).
+    pub fn system_install_family(&self) -> OsFamily {
+        self.system_install_family.unwrap_or(OsFamily::Unknown)
+    }
+
+    /// Клавиша `o`: открыть попап системной установки. Информационный —
+    /// без гвардов на скан/GPU (смотреть можно всегда); семейство
+    /// детектится один раз и кешируется.
+    fn open_system_install(&mut self) {
+        if self.system_install_family.is_none() {
+            self.system_install_family = Some(crate::tui::sysinstall::detect_system_family());
+        }
+        self.system_install_open = true;
+    }
+
     /// Буфер журнала (рендер таба Log).
     pub fn log(&self) -> &LogBuffer {
         &self.log
@@ -913,7 +961,11 @@ impl App {
                 self.devices = Some((**snapshot).clone());
                 self.devices_scanning = false;
             }
-            AppEvent::ValidationFinished { spec, error, wav_count } => {
+            AppEvent::ValidationFinished {
+                spec,
+                error,
+                wav_count,
+            } => {
                 self.on_validation_finished(spec.clone(), error.clone(), *wav_count);
             }
             AppEvent::RunStarted { plan } => self.on_run_started(plan),
@@ -921,7 +973,7 @@ impl App {
                 self.run_error = Some(error.clone());
                 self.state = State::Finished;
                 self.model_pct = None; // индикатор загрузки модели — только на время прогона
-                // Форс-отмена: раннер упал из-за kill — выходим не дожидаясь.
+                                       // Форс-отмена: раннер упал из-за kill — выходим не дожидаясь.
                 if self.cancelling {
                     self.quit_requested = true;
                 }
@@ -937,7 +989,12 @@ impl App {
                     file.estimated = false;
                 }
             }),
-            AppEvent::FileProgress { name, stage, pct, estimated } => {
+            AppEvent::FileProgress {
+                name,
+                stage,
+                pct,
+                estimated,
+            } => {
                 self.update_file(name, |file| {
                     if file.stage != *stage {
                         file.stage = *stage;
@@ -963,17 +1020,23 @@ impl App {
                 file.stage_started = None;
             }),
             AppEvent::FileFailed { name, error } => self.update_file(name, |file| {
-                file.outcome = Some(FileOutcome::Failed { error: error.clone() });
+                file.outcome = Some(FileOutcome::Failed {
+                    error: error.clone(),
+                });
                 file.stage_started = None;
             }),
             AppEvent::FileDuplicate { name } => self.update_file(name, |file| {
-                file.outcome = Some(FileOutcome::Duplicate { kept: String::new() });
+                file.outcome = Some(FileOutcome::Duplicate {
+                    kept: String::new(),
+                });
                 file.stage_started = None;
             }),
             AppEvent::DuplicatesKnown { names } => {
                 for name in names {
                     self.update_file(name, |file| {
-                        file.outcome = Some(FileOutcome::Duplicate { kept: String::new() });
+                        file.outcome = Some(FileOutcome::Duplicate {
+                            kept: String::new(),
+                        });
                         file.pct = None;
                         file.stage_started = None;
                     });
@@ -998,7 +1061,11 @@ impl App {
                     }
                 }
             }
-            AppEvent::InstallProgress { component, done, total } => {
+            AppEvent::InstallProgress {
+                component,
+                done,
+                total,
+            } => {
                 self.on_install_progress(component, *done, *total);
             }
             AppEvent::InstallDone { outcome } => self.on_install_done(outcome),
@@ -1104,6 +1171,14 @@ impl App {
             }
             return;
         }
+        // Read-only попап системной установки модален: Esc закрывает,
+        // остальные клавиши (q, t, Tab, …) поглощаются — как confirm выхода.
+        if self.system_install_open {
+            if key.code == KeyCode::Esc {
+                self.system_install_open = false;
+            }
+            return;
+        }
         if self.on_key_global(key) {
             return;
         }
@@ -1204,6 +1279,12 @@ impl App {
                 self.request_install();
                 return true;
             }
+            // Системная установка (пакетный менеджер) — read-only попап
+            // с командами по семейству ОС; модальность обрабатывается выше.
+            KeyCode::Char('o') if self.active_tab == Tab::Devices => {
+                self.open_system_install();
+                return true;
+            }
             KeyCode::Tab => {
                 self.cycle_tab(1);
                 return true;
@@ -1302,7 +1383,10 @@ impl App {
 
     /// Модальный ввод фильтра журнала: Enter — применить, Esc — отменить.
     fn on_key_log_filter(&mut self, key: KeyEvent) {
-        if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
             return; // системные комбинации в поле не вводим
         }
         match key.code {
@@ -1352,16 +1436,29 @@ impl App {
         self.files = plan
             .pending
             .iter()
-            .map(|name| FileView { name: name.clone(), ..FileView::default() })
-            .chain(plan.skipped_converted.iter().map(|name| skipped_view(name, SkipReason::Converted)))
+            .map(|name| FileView {
+                name: name.clone(),
+                ..FileView::default()
+            })
+            .chain(
+                plan.skipped_converted
+                    .iter()
+                    .map(|name| skipped_view(name, SkipReason::Converted)),
+            )
             // Известные заранее дубли (`DUPLICATE_*`) — сразу DUP-строки,
             // а не «мёртвый» download 0%.
             .chain(plan.skipped_duplicate.iter().map(|name| FileView {
                 name: name.clone(),
-                outcome: Some(FileOutcome::Duplicate { kept: String::new() }),
+                outcome: Some(FileOutcome::Duplicate {
+                    kept: String::new(),
+                }),
                 ..FileView::default()
             }))
-            .chain(plan.skipped_done.iter().map(|name| skipped_view(name, SkipReason::Done)))
+            .chain(
+                plan.skipped_done
+                    .iter()
+                    .map(|name| skipped_view(name, SkipReason::Done)),
+            )
             .collect();
         self.selected = 0;
         self.state = State::Running;
@@ -1415,7 +1512,7 @@ impl App {
         self.outcome = Some(outcome.clone());
         self.state = State::Finished;
         self.model_pct = None; // индикатор загрузки модели — только на время прогона
-        // Мягкая отмена доиграла текущий файл — штатный быстрый выход.
+                               // Мягкая отмена доиграла текущий файл — штатный быстрый выход.
         if self.cancelling {
             self.quit_requested = true;
         }
@@ -1568,7 +1665,10 @@ impl App {
         };
         match error {
             Some(message) => {
-                cfg.validation = ValidationStatus::Failed { message, field: None };
+                cfg.validation = ValidationStatus::Failed {
+                    message,
+                    field: None,
+                };
             }
             None => cfg.validation = ValidationStatus::Ok { wav_count },
         }
@@ -1626,7 +1726,12 @@ mod tests {
     }
 
     fn file_result(name: &str, status: FileStatus) -> FileResult {
-        FileResult { name: name.to_string(), status, error: None, elapsed: Duration::from_secs(1) }
+        FileResult {
+            name: name.to_string(),
+            status,
+            error: None,
+            elapsed: Duration::from_secs(1),
+        }
     }
 
     fn outcome_fixture() -> BatchOutcome {
@@ -1731,7 +1836,9 @@ mod tests {
         let mut app = App::new();
         app.handle(&press(KeyCode::Enter));
         app.handle(&press(KeyCode::Enter));
-        app.handle(&AppEvent::BatchFinished { outcome: outcome_fixture() });
+        app.handle(&AppEvent::BatchFinished {
+            outcome: outcome_fixture(),
+        });
         app.handle(&press(KeyCode::Enter));
         assert_eq!(app.state(), State::Idle);
     }
@@ -1741,7 +1848,9 @@ mod tests {
         let mut app = App::new();
         app.handle(&press(KeyCode::Enter));
         app.handle(&press(KeyCode::Enter));
-        app.handle(&AppEvent::BatchFinished { outcome: outcome_fixture() });
+        app.handle(&AppEvent::BatchFinished {
+            outcome: outcome_fixture(),
+        });
         app.handle(&press(KeyCode::Char('q')));
         assert!(app.should_quit());
     }
@@ -1750,7 +1859,10 @@ mod tests {
     fn tick_and_resize_do_not_change_state() {
         let mut app = App::new();
         app.handle(&AppEvent::Tick);
-        app.handle(&AppEvent::Resize { width: 100, height: 30 });
+        app.handle(&AppEvent::Resize {
+            width: 100,
+            height: 30,
+        });
         app.handle(&AppEvent::Ignored);
         assert_eq!(app.state(), State::Idle);
     }
@@ -1776,13 +1888,37 @@ mod tests {
 
         assert_eq!(app.state(), State::Running);
         let names: Vec<&str> = app.files().iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(names, ["a.wav", "b.wav", "CONVERTED_old.wav", "DUPLICATE_z.wav", "done.wav"]);
+        assert_eq!(
+            names,
+            [
+                "a.wav",
+                "b.wav",
+                "CONVERTED_old.wav",
+                "DUPLICATE_z.wav",
+                "done.wav"
+            ]
+        );
         assert_eq!(app.files()[0].stage, Stage::Queued);
         assert_eq!(app.files()[0].outcome, None);
-        assert_eq!(app.files()[2].outcome, Some(FileOutcome::Skipped { reason: SkipReason::Converted }));
+        assert_eq!(
+            app.files()[2].outcome,
+            Some(FileOutcome::Skipped {
+                reason: SkipReason::Converted
+            })
+        );
         // Известный заранее дубль — сразу DUP-строка (не SKIP, не download).
-        assert_eq!(app.files()[3].outcome, Some(FileOutcome::Duplicate { kept: String::new() }));
-        assert_eq!(app.files()[4].outcome, Some(FileOutcome::Skipped { reason: SkipReason::Done }));
+        assert_eq!(
+            app.files()[3].outcome,
+            Some(FileOutcome::Duplicate {
+                kept: String::new()
+            })
+        );
+        assert_eq!(
+            app.files()[4].outcome,
+            Some(FileOutcome::Skipped {
+                reason: SkipReason::Done
+            })
+        );
     }
 
     #[test]
@@ -1791,7 +1927,9 @@ mod tests {
         start_run(&mut app);
         app.handle(&press(KeyCode::Esc));
         app.handle(&press(KeyCode::Char('p')));
-        app.handle(&AppEvent::BatchFinished { outcome: outcome_fixture() });
+        app.handle(&AppEvent::BatchFinished {
+            outcome: outcome_fixture(),
+        });
 
         start_run(&mut app);
 
@@ -1809,7 +1947,10 @@ mod tests {
         let mut app = App::new();
         start_run(&mut app);
 
-        app.handle(&AppEvent::FileStage { name: "a.wav".into(), stage: Stage::Download });
+        app.handle(&AppEvent::FileStage {
+            name: "a.wav".into(),
+            stage: Stage::Download,
+        });
         assert_eq!(app.files()[0].stage, Stage::Download);
 
         app.handle(&AppEvent::FileProgress {
@@ -1821,9 +1962,16 @@ mod tests {
         assert_eq!(app.files()[0].stage, Stage::Separate);
         assert_eq!(app.files()[0].pct, Some(40.0));
 
-        app.handle(&AppEvent::FileStage { name: "a.wav".into(), stage: Stage::Upload });
+        app.handle(&AppEvent::FileStage {
+            name: "a.wav".into(),
+            stage: Stage::Upload,
+        });
         assert_eq!(app.files()[0].stage, Stage::Upload);
-        assert_eq!(app.files()[0].pct, None, "вне separate процент сбрасывается");
+        assert_eq!(
+            app.files()[0].pct,
+            None,
+            "вне separate процент сбрасывается"
+        );
     }
 
     #[test]
@@ -1834,7 +1982,11 @@ mod tests {
         app.handle(&AppEvent::ModelProgress { pct: 75.0 });
 
         assert_eq!(app.model_pct(), Some(75.0));
-        assert_eq!(app.files()[0].pct, None, "загрузка модели — не прогресс файла");
+        assert_eq!(
+            app.files()[0].pct,
+            None,
+            "загрузка модели — не прогресс файла"
+        );
     }
 
     #[test]
@@ -1859,10 +2011,19 @@ mod tests {
             estimated: true,
         });
         assert_eq!(app.files()[0].stage, Stage::Separate);
-        assert!(app.files()[0].estimated, "est-прогресс помечается оценочным");
+        assert!(
+            app.files()[0].estimated,
+            "est-прогресс помечается оценочным"
+        );
 
-        app.handle(&AppEvent::FileStage { name: "a.wav".into(), stage: Stage::Upload });
-        assert!(!app.files()[0].estimated, "смена стадии сбрасывает оценочность");
+        app.handle(&AppEvent::FileStage {
+            name: "a.wav".into(),
+            stage: Stage::Upload,
+        });
+        assert!(
+            !app.files()[0].estimated,
+            "смена стадии сбрасывает оценочность"
+        );
     }
 
     #[test]
@@ -1879,7 +2040,11 @@ mod tests {
 
         let gpu = app.gpu().expect("gpu snapshot present");
         assert_eq!(gpu.util_history.len(), 40, "история ограничена cap'ом");
-        assert_eq!(gpu.util_history.first(), Some(&20), "старые значения вытеснены");
+        assert_eq!(
+            gpu.util_history.first(),
+            Some(&20),
+            "старые значения вытеснены"
+        );
         assert_eq!(gpu.util_history.last(), Some(&59));
         assert_eq!(gpu.util_pct, Some(59.0));
     }
@@ -1895,7 +2060,9 @@ mod tests {
             pct: 50.0,
             estimated: false,
         });
-        app.handle(&AppEvent::FileDone { name: "ghost.wav".into() });
+        app.handle(&AppEvent::FileDone {
+            name: "ghost.wav".into(),
+        });
 
         assert!(app.files().iter().all(|f| f.name != "ghost.wav"));
         assert_eq!(app.files()[0].outcome, None);
@@ -1914,7 +2081,9 @@ mod tests {
             pct: 80.0,
             estimated: false,
         });
-        app.handle(&AppEvent::FileDone { name: "a.wav".into() });
+        app.handle(&AppEvent::FileDone {
+            name: "a.wav".into(),
+        });
 
         assert_eq!(app.files()[0].outcome, Some(FileOutcome::Ok));
         assert_eq!(app.files()[0].pct, Some(100.0));
@@ -1927,9 +2096,16 @@ mod tests {
         let mut app = App::new();
         start_run(&mut app);
 
-        app.handle(&AppEvent::FileStems { name: "a.wav".into(), count: 6 });
+        app.handle(&AppEvent::FileStems {
+            name: "a.wav".into(),
+            count: 6,
+        });
 
-        assert_eq!(app.files()[0].stems_done, Some(6), "живой счётчик от движка");
+        assert_eq!(
+            app.files()[0].stems_done,
+            Some(6),
+            "живой счётчик от движка"
+        );
         assert_eq!(app.files()[0].outcome, None, "терминальный исход не тронут");
     }
 
@@ -1938,7 +2114,10 @@ mod tests {
         let mut app = App::new();
         start_run(&mut app);
 
-        app.handle(&AppEvent::FileStems { name: "ghost.wav".into(), count: 6 });
+        app.handle(&AppEvent::FileStems {
+            name: "ghost.wav".into(),
+            count: 6,
+        });
 
         assert!(app.files().iter().all(|file| file.stems_done.is_none()));
     }
@@ -1948,12 +2127,25 @@ mod tests {
         let mut app = App::new();
         start_run(&mut app);
         // b.wav: separate прошёл (6 стемов создано), upload упал.
-        app.handle(&AppEvent::FileStems { name: "b.wav".into(), count: 6 });
+        app.handle(&AppEvent::FileStems {
+            name: "b.wav".into(),
+            count: 6,
+        });
 
-        app.handle(&AppEvent::BatchFinished { outcome: outcome_fixture() }); // a ok, b failed
+        app.handle(&AppEvent::BatchFinished {
+            outcome: outcome_fixture(),
+        }); // a ok, b failed
 
-        assert_eq!(app.files()[0].stems_done, Some(6), "Ok — авторитетно полный набор");
-        assert_eq!(app.files()[1].stems_done, Some(6), "Failed — живой факт не перезаписан");
+        assert_eq!(
+            app.files()[0].stems_done,
+            Some(6),
+            "Ok — авторитетно полный набор"
+        );
+        assert_eq!(
+            app.files()[1].stems_done,
+            Some(6),
+            "Failed — живой факт не перезаписан"
+        );
     }
 
     #[test]
@@ -1961,7 +2153,12 @@ mod tests {
         let mut app = App::new();
         start_run(&mut app);
         let mut outcome = outcome_fixture();
-        outcome.results[1] = file_result("b.wav", FileStatus::Duplicate { kept: "a.wav".to_string() });
+        outcome.results[1] = file_result(
+            "b.wav",
+            FileStatus::Duplicate {
+                kept: "a.wav".to_string(),
+            },
+        );
 
         app.handle(&AppEvent::BatchFinished { outcome });
 
@@ -1973,18 +2170,30 @@ mod tests {
         let mut app = App::new();
         app.handle(&AppEvent::RunStarted {
             plan: PlanSummary {
-                pending: ["a.wav", "b.wav", "c.wav"].iter().map(|s| s.to_string()).collect(),
+                pending: ["a.wav", "b.wav", "c.wav"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
                 ..PlanSummary::default()
             },
         });
-        app.handle(&AppEvent::FileStems { name: "c.wav".into(), count: 6 });
+        app.handle(&AppEvent::FileStems {
+            name: "c.wav".into(),
+            count: 6,
+        });
 
         // В итог попали только a (ok) и b (failed): c отменён до результата —
         // строка живая, авторитетной сверке она не принадлежит.
-        app.handle(&AppEvent::BatchFinished { outcome: outcome_fixture() });
+        app.handle(&AppEvent::BatchFinished {
+            outcome: outcome_fixture(),
+        });
 
         assert_eq!(app.files()[2].outcome, None, "живая строка остаётся живой");
-        assert_eq!(app.files()[2].stems_done, Some(6), "счётчик живой строки не сброшен");
+        assert_eq!(
+            app.files()[2].stems_done,
+            Some(6),
+            "счётчик живой строки не сброшен"
+        );
         assert_eq!(app.state(), State::Finished);
     }
 
@@ -1992,11 +2201,16 @@ mod tests {
     fn reconcile_serial_run_starts_with_clean_counters() {
         let mut app = App::new();
         start_run(&mut app);
-        app.handle(&AppEvent::BatchFinished { outcome: outcome_fixture() });
+        app.handle(&AppEvent::BatchFinished {
+            outcome: outcome_fixture(),
+        });
 
         start_run(&mut app); // новая серия — строки пересеяны
 
-        assert!(app.files().iter().all(|file| file.stems_done.is_none()), "счётчики не тянутся из прошлого прогона");
+        assert!(
+            app.files().iter().all(|file| file.stems_done.is_none()),
+            "счётчики не тянутся из прошлого прогона"
+        );
     }
 
     // --- i18n: переключатель языка ---------------------------------------------
@@ -2005,7 +2219,10 @@ mod tests {
     fn l_toggles_language_without_state_reset() {
         let mut app = App::new();
         start_run(&mut app);
-        app.handle(&AppEvent::FileStage { name: "a.wav".into(), stage: Stage::Download });
+        app.handle(&AppEvent::FileStage {
+            name: "a.wav".into(),
+            stage: Stage::Download,
+        });
 
         app.handle(&press(KeyCode::Char('l')));
 
@@ -2043,8 +2260,14 @@ mod tests {
         filter.handle(&press(KeyCode::Char('l')));
         assert_eq!(filter.lang(), Lang::Ru, "ввод фильтра модален");
         assert!(filter.log_filter_input().is_some());
-        let letter = filter.log_filter_input().map(|field| field.as_str().to_string());
-        assert_eq!(letter.as_deref(), Some("l"), "клавиша дошла до поля фильтра");
+        let letter = filter
+            .log_filter_input()
+            .map(|field| field.as_str().to_string());
+        assert_eq!(
+            letter.as_deref(),
+            Some("l"),
+            "клавиша дошла до поля фильтра"
+        );
     }
 
     #[test]
@@ -2091,8 +2314,14 @@ mod tests {
         filter.handle(&press(KeyCode::Char('f')));
         filter.handle(&press(KeyCode::Char('t')));
         assert!(filter.log_filter_input().is_some());
-        let letter = filter.log_filter_input().map(|field| field.as_str().to_string());
-        assert_eq!(letter.as_deref(), Some("t"), "клавиша дошла до поля фильтра");
+        let letter = filter
+            .log_filter_input()
+            .map(|field| field.as_str().to_string());
+        assert_eq!(
+            letter.as_deref(),
+            Some("t"),
+            "клавиша дошла до поля фильтра"
+        );
         assert!(!filter.take_theme_dirty());
     }
 
@@ -2133,8 +2362,14 @@ mod tests {
         assert_eq!(FieldError::LocalDir.message(ru), "укажите рабочую папку");
         assert_eq!(FieldError::Host.message(ru), "укажите хост");
         assert_eq!(FieldError::Share.message(ru), "укажите шару");
-        assert_eq!(FieldError::RemoteDir.message(en), "specify the source directory");
-        assert_eq!(FieldError::LocalDir.message(en), "specify the working directory");
+        assert_eq!(
+            FieldError::RemoteDir.message(en),
+            "specify the source directory"
+        );
+        assert_eq!(
+            FieldError::LocalDir.message(en),
+            "specify the working directory"
+        );
         assert_eq!(FieldError::Host.message(en), "specify the host");
         assert_eq!(FieldError::Share.message(en), "specify the share");
     }
@@ -2145,11 +2380,17 @@ mod tests {
     fn enter_binds_error_to_field_and_edit_clears_binding() {
         let mut app = App::new();
         app.handle(&press(KeyCode::Enter));
-        app.open_config(TuiSettings { local_mode: true, ..TuiSettings::default() });
+        app.open_config(TuiSettings {
+            local_mode: true,
+            ..TuiSettings::default()
+        });
 
         app.handle(&press(KeyCode::Enter));
 
-        assert!(app.take_start_request().is_none(), "ошибка — валидация не запрошена");
+        assert!(
+            app.take_start_request().is_none(),
+            "ошибка — валидация не запрошена"
+        );
         let validation = app.config().expect("попап открыт").validation.clone();
         assert_eq!(validation.failed_field(), Some(FieldError::RemoteDir));
         assert_eq!(
@@ -2172,11 +2413,16 @@ mod tests {
         let mut app = App::new();
         start_run(&mut app);
 
-        app.handle(&AppEvent::FileFailed { name: "b.wav".into(), error: "disk full".into() });
+        app.handle(&AppEvent::FileFailed {
+            name: "b.wav".into(),
+            error: "disk full".into(),
+        });
 
         assert_eq!(
             app.files()[1].outcome,
-            Some(FileOutcome::Failed { error: "disk full".to_string() })
+            Some(FileOutcome::Failed {
+                error: "disk full".to_string()
+            })
         );
     }
 
@@ -2185,9 +2431,16 @@ mod tests {
         let mut app = App::new();
         start_run(&mut app);
 
-        app.handle(&AppEvent::FileDuplicate { name: "b.wav".into() });
+        app.handle(&AppEvent::FileDuplicate {
+            name: "b.wav".into(),
+        });
 
-        assert_eq!(app.files()[1].outcome, Some(FileOutcome::Duplicate { kept: String::new() }));
+        assert_eq!(
+            app.files()[1].outcome,
+            Some(FileOutcome::Duplicate {
+                kept: String::new()
+            })
+        );
     }
 
     // --- огибающая -------------------------------------------------------------
@@ -2196,7 +2449,10 @@ mod tests {
     fn envelope_stored_for_running_file() {
         let mut app = App::new();
         start_run(&mut app);
-        let envelope = Arc::new(StereoEnvelope { left: vec![0.5], right: vec![0.25] });
+        let envelope = Arc::new(StereoEnvelope {
+            left: vec![0.5],
+            right: vec![0.25],
+        });
         let expected = envelope.clone();
 
         app.handle(&AppEvent::Envelope {
@@ -2211,12 +2467,25 @@ mod tests {
     fn envelope_discarded_for_terminal_file() {
         let mut app = App::new();
         start_run(&mut app);
-        app.handle(&AppEvent::FileFailed { name: "a.wav".into(), error: "boom".into() });
-        let envelope = Arc::new(StereoEnvelope { left: vec![0.5], right: vec![0.5] });
+        app.handle(&AppEvent::FileFailed {
+            name: "a.wav".into(),
+            error: "boom".into(),
+        });
+        let envelope = Arc::new(StereoEnvelope {
+            left: vec![0.5],
+            right: vec![0.5],
+        });
 
-        app.handle(&AppEvent::Envelope { path: PathBuf::from("/work/a.wav"), envelope });
+        app.handle(&AppEvent::Envelope {
+            path: PathBuf::from("/work/a.wav"),
+            envelope,
+        });
 
-        assert_eq!(app.files()[0].envelope, None, "FAIL отменяет приём огибающей");
+        assert_eq!(
+            app.files()[0].envelope,
+            None,
+            "FAIL отменяет приём огибающей"
+        );
     }
 
     #[test]
@@ -2224,8 +2493,14 @@ mod tests {
         let mut app = App::new();
         start_run(&mut app);
 
-        let envelope = Arc::new(StereoEnvelope { left: vec![0.5], right: vec![0.5] });
-        app.handle(&AppEvent::Envelope { path: PathBuf::from("/work/ghost.wav"), envelope });
+        let envelope = Arc::new(StereoEnvelope {
+            left: vec![0.5],
+            right: vec![0.5],
+        });
+        app.handle(&AppEvent::Envelope {
+            path: PathBuf::from("/work/ghost.wav"),
+            envelope,
+        });
 
         assert!(app.files().iter().all(|f| f.envelope.is_none()));
     }
@@ -2237,7 +2512,9 @@ mod tests {
         let mut app = App::new();
         start_run(&mut app);
 
-        app.handle(&AppEvent::Device { name: "NVIDIA GeForce RTX 4090".into() });
+        app.handle(&AppEvent::Device {
+            name: "NVIDIA GeForce RTX 4090".into(),
+        });
 
         assert_eq!(app.gpu_device_name(), Some("NVIDIA GeForce RTX 4090"));
     }
@@ -2247,11 +2524,17 @@ mod tests {
         let mut app = App::new();
         start_run(&mut app);
         app.handle(&AppEvent::Device { name: "RTX".into() });
-        app.handle(&AppEvent::BatchFinished { outcome: outcome_fixture() });
+        app.handle(&AppEvent::BatchFinished {
+            outcome: outcome_fixture(),
+        });
 
         start_run(&mut app);
 
-        assert_eq!(app.gpu_device_name(), None, "новый прогон — старое имя не тянется");
+        assert_eq!(
+            app.gpu_device_name(),
+            None,
+            "новый прогон — старое имя не тянется"
+        );
     }
 
     #[test]
@@ -2259,10 +2542,17 @@ mod tests {
         let mut app = App::new();
 
         app.handle(&AppEvent::RunStarted {
-            plan: PlanSummary { pending: ["a.wav".to_string()].into_iter().collect(), ..Default::default() },
+            plan: PlanSummary {
+                pending: ["a.wav".to_string()].into_iter().collect(),
+                ..Default::default()
+            },
         });
 
-        assert_eq!(app.gpu_device_name(), None, "до события device шапка без «Считает:»");
+        assert_eq!(
+            app.gpu_device_name(),
+            None,
+            "до события device шапка без «Считает:»"
+        );
     }
 
     // --- итог батча и ошибка прогона -------------------------------------------
@@ -2271,13 +2561,22 @@ mod tests {
     fn batch_finished_reconciles_statuses_and_finishes() {
         let mut app = App::new();
         start_run(&mut app);
-        app.handle(&AppEvent::FileDuplicate { name: "b.wav".into() });
+        app.handle(&AppEvent::FileDuplicate {
+            name: "b.wav".into(),
+        });
 
-        app.handle(&AppEvent::BatchFinished { outcome: outcome_fixture() });
+        app.handle(&AppEvent::BatchFinished {
+            outcome: outcome_fixture(),
+        });
 
         assert_eq!(app.state(), State::Finished);
         assert_eq!(app.files()[0].outcome, Some(FileOutcome::Ok));
-        assert_eq!(app.files()[1].outcome, Some(FileOutcome::Failed { error: "engine boom".into() }));
+        assert_eq!(
+            app.files()[1].outcome,
+            Some(FileOutcome::Failed {
+                error: "engine boom".into()
+            })
+        );
         assert_eq!(app.outcome().map(|o| o.ok), Some(1));
         assert_eq!(app.outcome().map(|o| o.failed), Some(1));
     }
@@ -2287,11 +2586,21 @@ mod tests {
         let mut app = App::new();
         start_run(&mut app);
         let mut outcome = outcome_fixture();
-        outcome.results[1] = file_result("b.wav", FileStatus::Duplicate { kept: "a.wav".to_string() });
+        outcome.results[1] = file_result(
+            "b.wav",
+            FileStatus::Duplicate {
+                kept: "a.wav".to_string(),
+            },
+        );
 
         app.handle(&AppEvent::BatchFinished { outcome });
 
-        assert_eq!(app.files()[1].outcome, Some(FileOutcome::Duplicate { kept: "a.wav".to_string() }));
+        assert_eq!(
+            app.files()[1].outcome,
+            Some(FileOutcome::Duplicate {
+                kept: "a.wav".to_string()
+            })
+        );
     }
 
     #[test]
@@ -2299,7 +2608,9 @@ mod tests {
         let mut app = App::new();
         start_run(&mut app);
 
-        app.handle(&AppEvent::RunFailed { error: "share unreachable".into() });
+        app.handle(&AppEvent::RunFailed {
+            error: "share unreachable".into(),
+        });
 
         assert_eq!(app.state(), State::Finished);
         assert_eq!(app.run_error(), Some("share unreachable"));
@@ -2328,7 +2639,10 @@ mod tests {
 
         app.handle(&press(KeyCode::Enter));
 
-        assert!(app.cancel_requested(), "раннер доигрывает файл и останавливается");
+        assert!(
+            app.cancel_requested(),
+            "раннер доигрывает файл и останавливается"
+        );
         assert!(app.cancelling(), "баннер «Прерывание…» виден");
         assert!(!app.should_quit(), "цикл живёт до BatchFinished");
         assert!(!app.confirm_open());
@@ -2346,7 +2660,9 @@ mod tests {
         app.handle(&AppEvent::Tick);
         assert_eq!(app.tick_count(), 1);
 
-        app.handle(&AppEvent::BatchFinished { outcome: outcome_fixture() });
+        app.handle(&AppEvent::BatchFinished {
+            outcome: outcome_fixture(),
+        });
 
         assert_eq!(app.state(), State::Finished);
         assert!(app.should_quit(), "после штатного завершения — выход");
@@ -2387,7 +2703,9 @@ mod tests {
         app.handle(&press(KeyCode::Enter));
         assert!(app.cancelling());
 
-        app.handle(&AppEvent::RunFailed { error: "engine killed by user".to_string() });
+        app.handle(&AppEvent::RunFailed {
+            error: "engine killed by user".to_string(),
+        });
 
         assert_eq!(app.state(), State::Finished);
         assert!(app.should_quit());
@@ -2412,12 +2730,22 @@ mod tests {
         let mut app = App::new();
         start_run(&mut app);
         // b.wav качался (download 0%) — дедуп признал его дублем до separate.
-        app.handle(&AppEvent::FileStage { name: "b.wav".to_string(), stage: Stage::Download });
+        app.handle(&AppEvent::FileStage {
+            name: "b.wav".to_string(),
+            stage: Stage::Download,
+        });
 
-        app.handle(&AppEvent::DuplicatesKnown { names: vec!["b.wav".to_string()] });
+        app.handle(&AppEvent::DuplicatesKnown {
+            names: vec!["b.wav".to_string()],
+        });
 
         let b = app.files().iter().find(|f| f.name == "b.wav").unwrap();
-        assert_eq!(b.outcome, Some(FileOutcome::Duplicate { kept: String::new() }));
+        assert_eq!(
+            b.outcome,
+            Some(FileOutcome::Duplicate {
+                kept: String::new()
+            })
+        );
         assert_eq!(b.pct, None, "без мёртвого «download 0%»");
         assert_eq!(b.stage_started, None);
     }
@@ -2429,7 +2757,11 @@ mod tests {
 
         app.handle(&press(KeyCode::Char('s')));
         assert_eq!(app.state(), State::Running, "страж: состояние не меняется");
-        assert!(app.log().visible().iter().any(|e| e.message.contains("прогон уже идёт")));
+        assert!(app
+            .log()
+            .visible()
+            .iter()
+            .any(|e| e.message.contains("прогон уже идёт")));
 
         app.handle(&press(KeyCode::Enter));
         assert_eq!(app.state(), State::Running);
@@ -2438,7 +2770,9 @@ mod tests {
     #[test]
     fn paste_outside_popup_prefills_remote_dir() {
         let mut app = App::new();
-        app.handle(&AppEvent::Paste { text: "/nas/music/inbox\n".to_string() });
+        app.handle(&AppEvent::Paste {
+            text: "/nas/music/inbox\n".to_string(),
+        });
 
         assert_eq!(app.state(), State::Config, "paste пути открывает попап");
         let dir = app.take_paste_prefill().expect("путь в преффилле");
@@ -2448,11 +2782,15 @@ mod tests {
     #[test]
     fn paste_multiline_or_empty_outside_popup_is_ignored() {
         let mut app = App::new();
-        app.handle(&AppEvent::Paste { text: "одна\nвторая\n".to_string() });
+        app.handle(&AppEvent::Paste {
+            text: "одна\nвторая\n".to_string(),
+        });
         assert_eq!(app.state(), State::Idle);
         assert_eq!(app.take_paste_prefill(), None);
 
-        app.handle(&AppEvent::Paste { text: "   \n".to_string() });
+        app.handle(&AppEvent::Paste {
+            text: "   \n".to_string(),
+        });
         assert_eq!(app.state(), State::Idle);
         assert_eq!(app.take_paste_prefill(), None);
     }
@@ -2462,18 +2800,26 @@ mod tests {
         let mut app = App::new();
         start_run(&mut app);
 
-        app.handle(&AppEvent::Paste { text: "/nas/music/inbox".to_string() });
+        app.handle(&AppEvent::Paste {
+            text: "/nas/music/inbox".to_string(),
+        });
 
         assert_eq!(app.state(), State::Running);
         assert_eq!(app.take_paste_prefill(), None);
-        assert!(app.log().visible().iter().any(|e| e.message.contains("paste отклонён")));
+        assert!(app
+            .log()
+            .visible()
+            .iter()
+            .any(|e| e.message.contains("paste отклонён")));
     }
 
     #[test]
     fn x_key_clears_file_list_in_idle_and_finished() {
         let mut app = App::new();
         start_run(&mut app);
-        app.handle(&AppEvent::BatchFinished { outcome: outcome_fixture() });
+        app.handle(&AppEvent::BatchFinished {
+            outcome: outcome_fixture(),
+        });
         assert!(!app.files().is_empty());
 
         app.handle(&press(KeyCode::Char('x')));
@@ -2481,7 +2827,9 @@ mod tests {
 
         // Finished → Enter → Idle: список переживает смену экрана.
         start_run(&mut app);
-        app.handle(&AppEvent::BatchFinished { outcome: outcome_fixture() });
+        app.handle(&AppEvent::BatchFinished {
+            outcome: outcome_fixture(),
+        });
         app.handle(&press(KeyCode::Enter));
         assert_eq!(app.state(), State::Idle);
         assert!(!app.files().is_empty());
@@ -2497,7 +2845,11 @@ mod tests {
         assert_eq!(app.model_pct(), Some(42.0));
 
         app.handle(&AppEvent::ModelProgress { pct: 100.0 });
-        assert_eq!(app.model_pct(), None, "загрузка завершена — индикатор погас");
+        assert_eq!(
+            app.model_pct(),
+            None,
+            "загрузка завершена — индикатор погас"
+        );
     }
 
     #[test]
@@ -2505,11 +2857,16 @@ mod tests {
         let mut app = App::new();
         start_run(&mut app);
 
-        app.handle(&AppEvent::FileStage { name: "a.wav".to_string(), stage: Stage::Download });
+        app.handle(&AppEvent::FileStage {
+            name: "a.wav".to_string(),
+            stage: Stage::Download,
+        });
         let a = app.files().iter().find(|f| f.name == "a.wav").unwrap();
         assert!(a.stage_started.is_some(), "таймер стадии стартовал");
 
-        app.handle(&AppEvent::FileDone { name: "a.wav".to_string() });
+        app.handle(&AppEvent::FileDone {
+            name: "a.wav".to_string(),
+        });
         let a = app.files().iter().find(|f| f.name == "a.wav").unwrap();
         assert_eq!(a.stage_started, None, "терминальный исход гасит таймер");
     }
@@ -2589,8 +2946,14 @@ mod tests {
     /// Мок-снимок устройств для тестов событий (CPU+GPU+CUDA+модель).
     fn device_snapshot_fixture() -> DeviceSnapshot {
         DeviceSnapshot {
-            cpu: CpuInfo { model: Some("Test CPU".into()), cores: 8 },
-            gpu: Some(DeviceGpu { name: "RTX 4090".into(), vram_mib: Some(24564) }),
+            cpu: CpuInfo {
+                model: Some("Test CPU".into()),
+                cores: 8,
+            },
+            gpu: Some(DeviceGpu {
+                name: "RTX 4090".into(),
+                vram_mib: Some(24564),
+            }),
             cuda_driver: true,
             cuda_libs_system: true,
             cuda_libs_system_mismatch: false,
@@ -2646,7 +3009,9 @@ mod tests {
         // Скан есть, GPU нет — клавиша недоступна (панель не предлагает).
         let mut snap = device_snapshot_fixture();
         snap.gpu = None;
-        app.handle(&AppEvent::DevicesScanned { snapshot: Box::new(snap) });
+        app.handle(&AppEvent::DevicesScanned {
+            snapshot: Box::new(snap),
+        });
         app.handle(&press(KeyCode::Char('i')));
         assert_eq!(*app.install_phase(), InstallPhase::Idle);
         assert!(!app.take_install_plan_request());
@@ -2658,17 +3023,34 @@ mod tests {
         app.handle(&press(KeyCode::Char('5')));
         let mut snap = device_snapshot_fixture();
         snap.cuda_install = CudaInstall::Installed(vec![
-            crate::tui::devices::InstalledLib { name: "cuda_cudart".into(), version: "12.9".into() },
-            crate::tui::devices::InstalledLib { name: "cublas".into(), version: "12.9".into() },
-            crate::tui::devices::InstalledLib { name: "curand".into(), version: "10.3".into() },
-            crate::tui::devices::InstalledLib { name: "cudnn".into(), version: "9.10".into() },
+            crate::tui::devices::InstalledLib {
+                name: "cuda_cudart".into(),
+                version: "12.9".into(),
+            },
+            crate::tui::devices::InstalledLib {
+                name: "cublas".into(),
+                version: "12.9".into(),
+            },
+            crate::tui::devices::InstalledLib {
+                name: "curand".into(),
+                version: "10.3".into(),
+            },
+            crate::tui::devices::InstalledLib {
+                name: "cudnn".into(),
+                version: "9.10".into(),
+            },
         ]);
-        app.handle(&AppEvent::DevicesScanned { snapshot: Box::new(snap) });
+        app.handle(&AppEvent::DevicesScanned {
+            snapshot: Box::new(snap),
+        });
         app.handle(&press(KeyCode::Char('i')));
 
         assert_eq!(*app.install_phase(), InstallPhase::Idle);
         assert!(!app.take_install_plan_request());
-        assert_eq!(app.install_notice_text(), Some("CUDA-библиотеки уже установлены"));
+        assert_eq!(
+            app.install_notice_text(),
+            Some("CUDA-библиотеки уже установлены")
+        );
     }
 
     #[test]
@@ -2685,7 +3067,10 @@ mod tests {
         assert!(!app.take_install_plan_request());
 
         open_confirm(&mut app);
-        assert_eq!(*app.install_phase(), InstallPhase::Confirm(install_plan_fixture()));
+        assert_eq!(
+            *app.install_phase(),
+            InstallPhase::Confirm(install_plan_fixture())
+        );
         assert!(app.install_confirm_plan().is_some());
     }
 
@@ -2715,7 +3100,9 @@ mod tests {
         app.handle(&press(KeyCode::Enter));
         assert_eq!(
             *app.install_phase(),
-            InstallPhase::Running { total: install_plan_fixture().total_bytes() }
+            InstallPhase::Running {
+                total: install_plan_fixture().total_bytes()
+            }
         );
         assert_eq!(app.take_install_confirm(), Some(install_plan_fixture()));
         assert!(app.install_progress().is_some());
@@ -2740,7 +3127,10 @@ mod tests {
         assert!(!app.should_quit());
         app.handle(&press(KeyCode::Char('l')));
         assert_eq!(app.lang(), Lang::Ru);
-        assert_eq!(*app.install_phase(), InstallPhase::Confirm(install_plan_fixture()));
+        assert_eq!(
+            *app.install_phase(),
+            InstallPhase::Confirm(install_plan_fixture())
+        );
     }
 
     #[test]
@@ -2768,6 +3158,59 @@ mod tests {
         app.handle(&press(KeyCode::Char('q')));
         assert!(!app.should_quit());
         assert_eq!(*app.install_phase(), InstallPhase::Planning);
+    }
+
+    #[test]
+    fn system_install_opens_on_devices_tab() {
+        let mut app = App::new();
+        app.handle(&press(KeyCode::Char('5')));
+        assert!(!app.system_install_open());
+
+        app.handle(&press(KeyCode::Char('o')));
+        assert!(app.system_install_open());
+        // Семейство детектится сразу (на тестовой машине — что угодно,
+        // но не паникуем: это read-only попап).
+        let _ = app.system_install_family();
+    }
+
+    #[test]
+    fn system_install_popup_is_modal_and_swallows_keys() {
+        let mut app = App::new();
+        app.handle(&press(KeyCode::Char('5')));
+        app.handle(&press(KeyCode::Char('o')));
+
+        // 'q' НЕ выходит, 'l' НЕ переключает язык, Tab НЕ меняет таб,
+        // 'i' НЕ открывает установку — клавиатура принадлежит попапу.
+        app.handle(&press(KeyCode::Char('q')));
+        assert!(!app.should_quit());
+        app.handle(&press(KeyCode::Char('l')));
+        assert_eq!(app.lang(), Lang::Ru);
+        app.handle(&press(KeyCode::Tab));
+        assert_eq!(app.active_tab(), Tab::Devices);
+        app.handle(&press(KeyCode::Char('i')));
+        assert_eq!(*app.install_phase(), InstallPhase::Idle);
+        assert!(app.system_install_open());
+    }
+
+    #[test]
+    fn system_install_esc_closes_then_next_esc_quits() {
+        let mut app = App::new();
+        app.handle(&press(KeyCode::Char('5')));
+        app.handle(&press(KeyCode::Char('o')));
+        assert!(app.system_install_open());
+
+        // Esc закрывает попап; следующий Esc (Idle) — уже выход из TUI.
+        app.handle(&press(KeyCode::Esc));
+        assert!(!app.system_install_open());
+        app.handle(&press(KeyCode::Esc));
+        assert!(app.should_quit());
+    }
+
+    #[test]
+    fn system_install_key_only_on_devices_tab() {
+        let mut app = App::new(); // стартовый таб — Files
+        app.handle(&press(KeyCode::Char('o')));
+        assert!(!app.system_install_open());
     }
 
     #[test]
@@ -2859,7 +3302,10 @@ mod tests {
             total: 2,
         });
         app.handle(&AppEvent::InstallDone {
-            outcome: Ok(InstallSummary { components: 2, total_bytes: 891_400_000 }),
+            outcome: Ok(InstallSummary {
+                components: 2,
+                total_bytes: 891_400_000,
+            }),
         });
 
         assert_eq!(*app.install_phase(), InstallPhase::Idle);
@@ -2913,12 +3359,26 @@ mod tests {
         inject_devices(&mut app);
         let mut snap = device_snapshot_fixture();
         snap.cuda_install = CudaInstall::Installed(vec![
-            crate::tui::devices::InstalledLib { name: "cuda_cudart".into(), version: "1".into() },
-            crate::tui::devices::InstalledLib { name: "cublas".into(), version: "1".into() },
-            crate::tui::devices::InstalledLib { name: "curand".into(), version: "1".into() },
-            crate::tui::devices::InstalledLib { name: "cudnn".into(), version: "1".into() },
+            crate::tui::devices::InstalledLib {
+                name: "cuda_cudart".into(),
+                version: "1".into(),
+            },
+            crate::tui::devices::InstalledLib {
+                name: "cublas".into(),
+                version: "1".into(),
+            },
+            crate::tui::devices::InstalledLib {
+                name: "curand".into(),
+                version: "1".into(),
+            },
+            crate::tui::devices::InstalledLib {
+                name: "cudnn".into(),
+                version: "1".into(),
+            },
         ]);
-        app.handle(&AppEvent::DevicesScanned { snapshot: Box::new(snap) });
+        app.handle(&AppEvent::DevicesScanned {
+            snapshot: Box::new(snap),
+        });
         app.handle(&press(KeyCode::Char('i')));
         assert!(app.install_notice_text().is_some());
 
@@ -3003,7 +3463,10 @@ mod tests {
         // Регресс: `r`-retry не сломан глобальной веткой Devices (таб Files).
         let mut app = App::new();
         start_run(&mut app);
-        app.handle(&AppEvent::FileFailed { name: "a.wav".into(), error: "boom".into() });
+        app.handle(&AppEvent::FileFailed {
+            name: "a.wav".into(),
+            error: "boom".into(),
+        });
         app.handle(&press(KeyCode::Char('r')));
         assert_eq!(app.take_retry_requests(), vec!["a.wav".to_string()]);
     }
@@ -3042,7 +3505,11 @@ mod tests {
 
         assert_eq!(app.active_tab(), Tab::Files);
         app.handle(&press(KeyCode::Char('?')));
-        assert_eq!(app.active_tab(), Tab::Help, "возврат на Files, а не на старый Help");
+        assert_eq!(
+            app.active_tab(),
+            Tab::Help,
+            "возврат на Files, а не на старый Help"
+        );
     }
 
     #[test]
@@ -3145,20 +3612,29 @@ mod tests {
     fn r_on_failed_selected_file_queues_retry() {
         let mut app = App::new();
         start_run(&mut app);
-        app.handle(&AppEvent::FileFailed { name: "a.wav".into(), error: "boom".into() });
+        app.handle(&AppEvent::FileFailed {
+            name: "a.wav".into(),
+            error: "boom".into(),
+        });
         // выбран 0-й файл (a.wav, Failed).
 
         app.handle(&press(KeyCode::Char('r')));
 
         assert_eq!(app.take_retry_requests(), vec!["a.wav".to_string()]);
-        assert_eq!(app.take_retry_requests(), Vec::<String>::new(), "очередь drain'ится");
+        assert_eq!(
+            app.take_retry_requests(),
+            Vec::<String>::new(),
+            "очередь drain'ится"
+        );
     }
 
     #[test]
     fn r_on_ok_or_skipped_file_does_nothing() {
         let mut app = App::new();
         start_run(&mut app);
-        app.handle(&AppEvent::FileDone { name: "a.wav".into() });
+        app.handle(&AppEvent::FileDone {
+            name: "a.wav".into(),
+        });
 
         app.handle(&press(KeyCode::Char('r')));
 

@@ -30,6 +30,7 @@ pub mod pathmode;
 pub mod persist;
 pub mod popup;
 pub mod runner;
+pub mod sysinstall;
 pub mod theme;
 pub mod widgets;
 
@@ -64,8 +65,8 @@ use crate::tui::event::{
 use crate::tui::gpu::GpuEvent;
 use crate::tui::i18n::{tr, Lang, StrTable};
 use crate::tui::persist::TuiSettings;
-use crate::tui::theme::Theme;
 use crate::tui::runner::{RunnerHandle, RunnerOptions};
+use crate::tui::theme::Theme;
 use crate::tui::widgets::{
     CurrentFileView, FileBadge, FileRowView, FooterView, HeaderView, InstallPanelView,
     InstallPhaseUi, ScreenView, WaveformView,
@@ -259,7 +260,9 @@ fn event_log_messages(event: &AppEvent, table: &StrTable) -> Vec<String> {
     match event {
         AppEvent::RunStarted { plan } => vec![(table.run_started)(plan.pending.len())],
         AppEvent::RunFailed { error } => vec![(table.run_failed)(error)],
-        AppEvent::ValidationFinished { error: Some(error), .. } => {
+        AppEvent::ValidationFinished {
+            error: Some(error), ..
+        } => {
             vec![format!("{} валидация: {error}", table.error_log_prefix)]
         }
         AppEvent::FileStage { name, stage } => {
@@ -282,10 +285,17 @@ fn event_log_messages(event: &AppEvent, table: &StrTable) -> Vec<String> {
         AppEvent::InstallDone { outcome: Ok(_) } => {
             vec![table.install_done_notice.to_string()]
         }
-        AppEvent::InstallDone { outcome: Err(InstallFailure::Failed(error)) } => {
-            vec![format!("{} установка CUDA: {error}", table.error_log_prefix)]
+        AppEvent::InstallDone {
+            outcome: Err(InstallFailure::Failed(error)),
+        } => {
+            vec![format!(
+                "{} установка CUDA: {error}",
+                table.error_log_prefix
+            )]
         }
-        AppEvent::InstallDone { outcome: Err(InstallFailure::Cancelled) } => Vec::new(),
+        AppEvent::InstallDone {
+            outcome: Err(InstallFailure::Cancelled),
+        } => Vec::new(),
         _ => Vec::new(),
     }
 }
@@ -293,7 +303,12 @@ fn event_log_messages(event: &AppEvent, table: &StrTable) -> Vec<String> {
 /// Итог батча + решения дедупа с причинами (текст причин — widgets::keeper_reason_label).
 fn batch_log_messages(outcome: &BatchOutcome, table: &StrTable) -> Vec<String> {
     let elapsed = widgets::format_mmss(outcome.elapsed.as_secs_f64());
-    let mut messages = vec![(table.batch_summary_log)(outcome.ok, outcome.failed, outcome.dedup.pairs.len(), &elapsed)];
+    let mut messages = vec![(table.batch_summary_log)(
+        outcome.ok,
+        outcome.failed,
+        outcome.dedup.pairs.len(),
+        &elapsed,
+    )];
     // Пустой прогон не должен выглядеть как тихий успех: явная подсказка.
     if outcome.total == 0 {
         messages.push(table.empty_plan_hint.to_string());
@@ -322,7 +337,9 @@ fn sync_run_controls(app: &mut App, run: Option<&ActiveRun>) {
     if app.take_force_kill() {
         active.handle.force_kill();
     }
-    active.handle.set_pause(app.paused().then_some(PAUSE_WHEN_PAUSED));
+    active
+        .handle
+        .set_pause(app.paused().then_some(PAUSE_WHEN_PAUSED));
     for name in app.take_retry_requests() {
         active.handle.request_retry(name);
     }
@@ -348,7 +365,9 @@ fn start_run(
     let tx_stderr = tx_events.clone();
     let engine: Arc<dyn EngineOps + Send + Sync> = Arc::new(
         NativeEngine::new(&default_onnx_model()).on_stderr(Box::new(move |line: &str| {
-            let _ = tx_stderr.send(AppEvent::EngineLog { line: line.to_string() });
+            let _ = tx_stderr.send(AppEvent::EngineLog {
+                line: line.to_string(),
+            });
         })),
     );
     let deps = runner::RunnerDeps { smb, engine };
@@ -402,7 +421,11 @@ fn spawn_validation(spec: RunSpec, lang: Lang, tx: UnboundedSender<AppEvent>) {
             Ok(wav_count) => (None, wav_count),
             Err(message) => (Some(message), 0),
         };
-        let _ = tx.send(AppEvent::ValidationFinished { spec, error, wav_count });
+        let _ = tx.send(AppEvent::ValidationFinished {
+            spec,
+            error,
+            wav_count,
+        });
     });
 }
 
@@ -416,7 +439,9 @@ fn spawn_devices_scan(tx: UnboundedSender<AppEvent>) {
             .inspect_err(|err| eprintln!("devices scan task crashed: {err}"))
             .ok();
         if let Some(snapshot) = snapshot {
-            let _ = tx.send(AppEvent::DevicesScanned { snapshot: Box::new(snapshot) });
+            let _ = tx.send(AppEvent::DevicesScanned {
+                snapshot: Box::new(snapshot),
+            });
         }
     });
 }
@@ -452,8 +477,11 @@ fn spawn_install(
             });
             return;
         };
-        let names: Vec<String> =
-            plan.components().iter().map(|comp| comp.name.clone()).collect();
+        let names: Vec<String> = plan
+            .components()
+            .iter()
+            .map(|comp| comp.name.clone())
+            .collect();
         let tx_progress = tx.clone();
         let worker_cancelled = Arc::clone(&cancelled);
         let result = tokio::task::spawn_blocking(move || {
@@ -471,9 +499,7 @@ fn spawn_install(
             )
         })
         .await
-        .unwrap_or_else(|err| {
-            Err(AppError::Install(format!("задача установки упала: {err}")))
-        });
+        .unwrap_or_else(|err| Err(AppError::Install(format!("задача установки упала: {err}"))));
         let outcome = match result {
             Ok(manifest) => Ok(InstallSummary {
                 components: manifest.components.len(),
@@ -574,6 +600,8 @@ pub fn handle_mouse(app: &mut App, mouse: MouseEvent, area: Rect) {
         // Активная установка модальна целиком (не только попап Confirm):
         // клики не переключают табы/строки во время Planning/Running.
         || app.install_active()
+        // Попап системной установки тоже модален: зоны перекрыты им.
+        || app.system_install_open()
     {
         return;
     }
@@ -622,6 +650,10 @@ pub fn draw(frame: &mut Frame, app: &App, theme: &Theme) {
     if let Some(plan) = app.install_confirm_plan() {
         widgets::render_install_confirm(frame, area, plan, theme, table);
     }
+    // Read-only попап системной установки (`o` на Devices) — поверх экрана.
+    if app.system_install_open() {
+        widgets::render_system_install(frame, area, app.system_install_family(), theme, table);
+    }
     // Confirm выхода — поверх всего (и попапа невозможен: Running ≠ Config).
     if app.confirm_open() {
         widgets::render_confirm(frame, area, theme, table);
@@ -638,7 +670,12 @@ fn screen_view(app: &App, theme: &Theme) -> ScreenView {
     let table = tr(app.lang());
     let (dedup_pairs, dedup_unparseable) = app
         .outcome()
-        .map(|outcome| (outcome.dedup.pairs.clone(), outcome.dedup.unparseable.clone()))
+        .map(|outcome| {
+            (
+                outcome.dedup.pairs.clone(),
+                outcome.dedup.unparseable.clone(),
+            )
+        })
         .unwrap_or_default();
     let log_filter_input = app
         .log_filter_input()
@@ -675,7 +712,11 @@ fn screen_view(app: &App, theme: &Theme) -> ScreenView {
     ScreenView {
         header: header_view(app),
         tab: app.active_tab(),
-        files: app.files().iter().map(|view| file_row_view(view, tick, table)).collect(),
+        files: app
+            .files()
+            .iter()
+            .map(|view| file_row_view(view, tick, table))
+            .collect(),
         selected: (!app.files().is_empty()).then_some(app.selected_index()),
         // Details-панель — отдельный этап (таб Files, полный режим).
         details: None,
@@ -714,7 +755,9 @@ fn current_file_view(app: &App, table: &StrTable) -> Option<CurrentFileView> {
         pct: view.pct,
         estimated: view.estimated,
         phase: app.tick_count(),
-        stage_elapsed: view.stage_started.map_or(0.0, |started| started.elapsed().as_secs_f64()),
+        stage_elapsed: view
+            .stage_started
+            .map_or(0.0, |started| started.elapsed().as_secs_f64()),
         // Огибающая из App по ссылке (Arc-клон, без копирования каналов).
         waveform: WaveformView {
             pct: view.pct.unwrap_or(0.0),
@@ -752,14 +795,15 @@ fn header_view(app: &App) -> HeaderView {
 /// строки без «мёртвой» стадии), таймер стадии, индeterminate-бар.
 fn file_row_view(view: &FileView, tick: u64, table: &StrTable) -> FileRowView {
     let terminal = view.outcome.is_some();
-    let stage = view
-        .outcome
-        .as_ref()
-        .map_or_else(|| stage_label(view.stage, table), |outcome| stage_label_of_outcome(outcome, table));
+    let stage = view.outcome.as_ref().map_or_else(
+        || stage_label(view.stage, table),
+        |outcome| stage_label_of_outcome(outcome, table),
+    );
     let stage_elapsed = if terminal {
         None
     } else {
-        view.stage_started.map(|started| started.elapsed().as_secs_f64())
+        view.stage_started
+            .map(|started| started.elapsed().as_secs_f64())
     };
     // Стадии без процента (download/upload/rename) — анимированный бар.
     let moving = matches!(view.stage, Stage::Download | Stage::Upload | Stage::Rename);
@@ -852,10 +896,15 @@ fn footer_summary(app: &App, table: &StrTable) -> String {
     match app.outcome() {
         Some(outcome) => {
             // Завершённый прогон: авторитетная длительность, ETA не нужен.
-            summary.push_str(&format!(" · {}", widgets::format_mmss(outcome.elapsed.as_secs_f64())));
+            summary.push_str(&format!(
+                " · {}",
+                widgets::format_mmss(outcome.elapsed.as_secs_f64())
+            ));
         }
         None => {
-            let elapsed = app.run_started_at().map_or(0.0, |started| started.elapsed().as_secs_f64());
+            let elapsed = app
+                .run_started_at()
+                .map_or(0.0, |started| started.elapsed().as_secs_f64());
             let eta = widgets::eta_secs(elapsed, done, total)
                 .map_or_else(|| "--".to_string(), widgets::format_mmss);
             summary.push_str(&format!(" · {} · ETA {eta}", widgets::format_mmss(elapsed)));
@@ -868,7 +917,12 @@ fn footer_summary(app: &App, table: &StrTable) -> String {
 fn draw_too_small(frame: &mut Frame, area: Rect, theme: &Theme, table: &StrTable) {
     let message = vec![
         Line::from(table.too_small_title),
-        Line::from((table.too_small_size)(MIN_WIDTH, MIN_HEIGHT, area.width, area.height)),
+        Line::from((table.too_small_size)(
+            MIN_WIDTH,
+            MIN_HEIGHT,
+            area.width,
+            area.height,
+        )),
     ];
     let paragraph = Paragraph::new(message)
         .style(Style::new().fg(theme.highlight))
@@ -879,9 +933,9 @@ fn draw_too_small(frame: &mut Frame, area: Rect, theme: &Theme, table: &StrTable
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser as _;
     use crate::tui::app::{Focus, ValidationStatus};
     use crate::tui::event::{BatchOutcome, PlanSummary};
+    use clap::Parser as _;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
@@ -889,7 +943,9 @@ mod tests {
     fn render(width: u16, height: u16, app: &App) -> String {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|frame| draw(frame, app, &theme::TERMINAL_DEFAULT)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, app, &theme::TERMINAL_DEFAULT))
+            .unwrap();
         terminal
             .backend()
             .buffer()
@@ -924,7 +980,12 @@ mod tests {
     /// Запущенный прогон (Running, план из plan_fixture).
     fn running_app() -> App {
         let mut app = App::new();
-        feed(&mut app, AppEvent::RunStarted { plan: plan_fixture() });
+        feed(
+            &mut app,
+            AppEvent::RunStarted {
+                plan: plan_fixture(),
+            },
+        );
         app
     }
 
@@ -973,7 +1034,11 @@ mod tests {
 
         handle_mouse(&mut app, click_up(30, 3), SCREEN);
 
-        assert_eq!(app.active_tab(), widgets::Tab::Dedup, "клики живут в Cancelling");
+        assert_eq!(
+            app.active_tab(),
+            widgets::Tab::Dedup,
+            "клики живут в Cancelling"
+        );
     }
 
     #[test]
@@ -990,7 +1055,10 @@ mod tests {
     #[test]
     fn running_screen_shows_current_file_indicator() {
         let mut app = running_app();
-        app.handle(&AppEvent::FileStage { name: "a.wav".into(), stage: Stage::Download });
+        app.handle(&AppEvent::FileStage {
+            name: "a.wav".into(),
+            stage: Stage::Download,
+        });
         app.handle(&AppEvent::Tick);
 
         let text = render(100, 30, &app);
@@ -998,7 +1066,10 @@ mod tests {
         assert!(text.contains("▶"), "спиннер текущего файла");
         assert!(text.contains("a.wav"));
         assert!(text.contains("загрузка · "), "тикающий таймер стадии");
-        assert!(text.contains("··"), "download без процента — индeterminate-бар");
+        assert!(
+            text.contains("··"),
+            "download без процента — индeterminate-бар"
+        );
     }
 
     #[test]
@@ -1014,8 +1085,18 @@ mod tests {
     #[test]
     fn footer_eta_computed_from_completed_files() {
         let mut app = App::new();
-        feed(&mut app, AppEvent::RunStarted { plan: plan_with_three_files() });
-        feed(&mut app, AppEvent::FileDone { name: "a.wav".into() });
+        feed(
+            &mut app,
+            AppEvent::RunStarted {
+                plan: plan_with_three_files(),
+            },
+        );
+        feed(
+            &mut app,
+            AppEvent::FileDone {
+                name: "a.wav".into(),
+            },
+        );
         // run_started_at только что — elapsed ≈ 0, но ETA уже не «--».
         let text = render(100, 30, &app);
         assert!(text.contains("файлы 1/3"));
@@ -1026,28 +1107,65 @@ mod tests {
     fn engine_log_lines_land_in_log_tab_and_leave_state_alone() {
         let mut app = App::new();
 
-        apply_event(&mut app, &AppEvent::EngineLog { line: "[engine] tmp/a.wav: load 3.0%".into() });
+        apply_event(
+            &mut app,
+            &AppEvent::EngineLog {
+                line: "[engine] tmp/a.wav: load 3.0%".into(),
+            },
+        );
 
-        assert!(app.log().visible().iter().any(|entry| entry.message.contains("[engine] tmp/a.wav: load 3.0%")));
-        assert_eq!(app.state(), State::Idle, "строки движка не меняют состояние");
+        assert!(app
+            .log()
+            .visible()
+            .iter()
+            .any(|entry| entry.message.contains("[engine] tmp/a.wav: load 3.0%")));
+        assert_eq!(
+            app.state(),
+            State::Idle,
+            "строки движка не меняют состояние"
+        );
     }
 
     #[test]
     fn run_started_replaces_rows_of_previous_series() {
         let mut app = App::new();
-        feed(&mut app, AppEvent::RunStarted { plan: plan_with_three_files() });
-        feed(&mut app, AppEvent::BatchFinished { outcome: outcome_with_dedup() });
+        feed(
+            &mut app,
+            AppEvent::RunStarted {
+                plan: plan_with_three_files(),
+            },
+        );
+        feed(
+            &mut app,
+            AppEvent::BatchFinished {
+                outcome: outcome_with_dedup(),
+            },
+        );
 
-        feed(&mut app, AppEvent::RunStarted { plan: plan_fixture() });
+        feed(
+            &mut app,
+            AppEvent::RunStarted {
+                plan: plan_fixture(),
+            },
+        );
 
         let names: Vec<&str> = app.files().iter().map(|file| file.name.as_str()).collect();
-        assert_eq!(names, ["a.wav"], "новая серия заменяет строки, а не дописывает");
+        assert_eq!(
+            names,
+            ["a.wav"],
+            "новая серия заменяет строки, а не дописывает"
+        );
     }
 
     #[test]
     fn duplicate_rows_are_seeded_from_prefix_dups_without_dead_stage() {
         let mut app = App::new();
-        feed(&mut app, AppEvent::RunStarted { plan: plan_with_three_files() });
+        feed(
+            &mut app,
+            AppEvent::RunStarted {
+                plan: plan_with_three_files(),
+            },
+        );
 
         // seeded из skipped_duplicate: см. app::run_started_seeds_files —
         // здесь проверяем рендер: DUP-строка без стадии download.
@@ -1065,7 +1183,10 @@ mod tests {
         assert!(text.contains("[s]тарт"));
         // Стабильный лэйаут: статус-зона занята затенённой рамкой и в Idle.
         assert!(text.contains("Текущий файл"), "рамка статус-зоны: {text}");
-        assert!(text.contains("ожидание прогона"), "подсказка простоя: {text}");
+        assert!(
+            text.contains("ожидание прогона"),
+            "подсказка простоя: {text}"
+        );
     }
 
     #[test]
@@ -1097,7 +1218,9 @@ mod tests {
     #[test]
     fn running_state_renders_table_with_run_badge() {
         let mut app = App::new();
-        app.handle(&AppEvent::RunStarted { plan: plan_fixture() });
+        app.handle(&AppEvent::RunStarted {
+            plan: plan_fixture(),
+        });
         let text = render(100, 30, &app);
         assert!(text.contains("ФАЙЛЫ"));
         assert!(text.contains("ПРЦ"));
@@ -1109,18 +1232,36 @@ mod tests {
         let mut app = running_app();
 
         let text = render(100, 30, &app);
-        assert!(text.contains("—"), "счётчик неизвестен — «—», не «0/6»: {text}");
+        assert!(
+            text.contains("—"),
+            "счётчик неизвестен — «—», не «0/6»: {text}"
+        );
         assert!(!text.contains("0/6"));
 
-        feed(&mut app, AppEvent::FileStems { name: "a.wav".into(), count: 6 });
+        feed(
+            &mut app,
+            AppEvent::FileStems {
+                name: "a.wav".into(),
+                count: 6,
+            },
+        );
         let text = render(100, 30, &app);
-        assert!(text.contains("6/6"), "живой счётчик по событию движка: {text}");
+        assert!(
+            text.contains("6/6"),
+            "живой счётчик по событию движка: {text}"
+        );
     }
 
     #[test]
     fn key_screens_render_in_both_locales() {
         let mut app = running_app();
-        feed(&mut app, AppEvent::FileStage { name: "a.wav".into(), stage: Stage::Download });
+        feed(
+            &mut app,
+            AppEvent::FileStage {
+                name: "a.wav".into(),
+                stage: Stage::Download,
+            },
+        );
 
         // ru (дефолт): шапка-приложение, табы, таблица, футер.
         let text = render(100, 30, &app);
@@ -1170,7 +1311,10 @@ mod tests {
         ru.handle(&key(crossterm::event::KeyCode::Char('q')));
         let text = render(100, 30, &ru);
         assert!(text.contains("Подтверждение"), "заголовок ru: {text}");
-        assert!(text.contains("Прервать прогон и выйти?"), "вопрос ru: {text}");
+        assert!(
+            text.contains("Прервать прогон и выйти?"),
+            "вопрос ru: {text}"
+        );
         assert!(text.contains("границе файлов"), "мягкая отмена ru: {text}");
 
         // en: переключение до открытия модала.
@@ -1179,7 +1323,10 @@ mod tests {
         en.handle(&key(crossterm::event::KeyCode::Char('q')));
         let text = render(100, 30, &en);
         assert!(text.contains("Confirm"), "заголовок en: {text}");
-        assert!(text.contains("Interrupt the run and quit?"), "вопрос en: {text}");
+        assert!(
+            text.contains("Interrupt the run and quit?"),
+            "вопрос en: {text}"
+        );
         assert!(text.contains("file boundaries"), "мягкая отмена en: {text}");
         assert!(!text.contains("Подтверждение"), "ru-строки ушли: {text}");
     }
@@ -1188,19 +1335,48 @@ mod tests {
     fn log_messages_render_in_both_locales() {
         let mut app = App::new();
         app.set_lang(Lang::En);
-        feed(&mut app, AppEvent::RunStarted { plan: plan_fixture() });
-        feed(&mut app, AppEvent::FileDone { name: "a.wav".into() });
-        feed(&mut app, AppEvent::FileDuplicate { name: "z.wav".into() });
-        feed(&mut app, AppEvent::BatchFinished { outcome: outcome_with_dedup() });
+        feed(
+            &mut app,
+            AppEvent::RunStarted {
+                plan: plan_fixture(),
+            },
+        );
+        feed(
+            &mut app,
+            AppEvent::FileDone {
+                name: "a.wav".into(),
+            },
+        );
+        feed(
+            &mut app,
+            AppEvent::FileDuplicate {
+                name: "z.wav".into(),
+            },
+        );
+        feed(
+            &mut app,
+            AppEvent::BatchFinished {
+                outcome: outcome_with_dedup(),
+            },
+        );
 
         app.handle(&key(crossterm::event::KeyCode::Char('3')));
         let text = render(100, 30, &app);
         assert!(text.contains("run started: 1 files"), "журнал en: {text}");
         assert!(text.contains("a.wav: done"), "журнал en: {text}");
-        assert!(text.contains("z.wav: duplicate (skipped)"), "журнал en: {text}");
+        assert!(
+            text.contains("z.wav: duplicate (skipped)"),
+            "журнал en: {text}"
+        );
         assert!(text.contains("run finished"), "сводка en: {text}");
-        assert!(text.contains("louder by 11.1 dB"), "причина дедупа en: {text}");
-        assert!(text.contains("unparseable as WAV: broken.wav"), "примечание en: {text}");
+        assert!(
+            text.contains("louder by 11.1 dB"),
+            "причина дедупа en: {text}"
+        );
+        assert!(
+            text.contains("unparseable as WAV: broken.wav"),
+            "примечание en: {text}"
+        );
     }
 
     #[test]
@@ -1209,12 +1385,14 @@ mod tests {
         let text = render(100, 30, &app);
         assert!(text.contains("GPU: n/a"));
 
-        app.handle(&AppEvent::Gpu(GpuEvent::Info(Some(crate::tui::gpu::GpuInfo {
-            name: "RTX".into(),
-            util_percent: Some(10),
-            mem_used_mib: 1024,
-            mem_total_mib: 8192,
-        }))));
+        app.handle(&AppEvent::Gpu(GpuEvent::Info(Some(
+            crate::tui::gpu::GpuInfo {
+                name: "RTX".into(),
+                util_percent: Some(10),
+                mem_used_mib: 1024,
+                mem_total_mib: 8192,
+            },
+        ))));
         let text = render(100, 30, &app);
         assert!(text.contains("1.0/8.0GiB"));
         assert!(!text.contains("n/a"));
@@ -1226,19 +1404,31 @@ mod tests {
     fn device_event_shows_computing_in_header() {
         let mut app = running_app();
         let text = render(100, 30, &app);
-        assert!(!text.contains("Считает:"), "до события device слота нет: {text}");
+        assert!(
+            !text.contains("Считает:"),
+            "до события device слота нет: {text}"
+        );
         assert!(text.contains("GPU: n/a"), "прежний рендер шапки: {text}");
 
-        feed(&mut app, AppEvent::Device { name: "RTX 4090".into() });
+        feed(
+            &mut app,
+            AppEvent::Device {
+                name: "RTX 4090".into(),
+            },
+        );
         let text = render(100, 30, &app);
-        assert!(text.contains("Считает: RTX 4090"), "событие device обновляет шапку: {text}");
+        assert!(
+            text.contains("Считает: RTX 4090"),
+            "событие device обновляет шапку: {text}"
+        );
     }
 
     // --- аргументы TUI (мини-clap) --------------------------------------------
 
     #[test]
     fn tui_args_parse_without_any_flags() {
-        let _args = TuiArgs::try_parse_from(["hexastem_tui"]).expect("запуск без аргументов валиден");
+        let _args =
+            TuiArgs::try_parse_from(["hexastem_tui"]).expect("запуск без аргументов валиден");
     }
 
     // --- валидация спеки (реальный диск, без сети) ----------------------------
@@ -1260,7 +1450,10 @@ mod tests {
         let wav_count = validate_spec(&spec, Lang::Ru).expect("локальная валидация проходит");
 
         assert_eq!(wav_count, 0, "пустая директория — ноль .wav");
-        assert!(spec.local_dir.exists(), "локальная директория создана при проверке");
+        assert!(
+            spec.local_dir.exists(),
+            "локальная директория создана при проверке"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1283,13 +1476,17 @@ mod tests {
 
         let wav_count = validate_spec(&spec, Lang::Ru).expect("листинг проходит");
 
-        assert_eq!(wav_count, 2, "регистр расширения не важен, не-wav не считается");
+        assert_eq!(
+            wav_count, 2,
+            "регистр расширения не важен, не-wav не считается"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn validate_reports_missing_remote_directory() {
-        let base = std::env::temp_dir().join(format!("hexastem_mod_missing_{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("hexastem_mod_missing_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let spec = RunSpec {
@@ -1318,7 +1515,8 @@ mod tests {
             local_mode: false,
         };
 
-        let error = validate_spec(&spec, Lang::Ru).expect_err("пустой хост — ошибка до запуска smbclient");
+        let error =
+            validate_spec(&spec, Lang::Ru).expect_err("пустой хост — ошибка до запуска smbclient");
 
         assert!(error.contains("хост"));
     }
@@ -1331,9 +1529,15 @@ mod tests {
     fn smb_paste_then_validate_then_confirm_starts_run() {
         let mut app = App::new();
         app.handle(&enter());
-        app.open_config(TuiSettings { local_mode: true, dedup: true, ..TuiSettings::default() });
+        app.open_config(TuiSettings {
+            local_mode: true,
+            dedup: true,
+            ..TuiSettings::default()
+        });
 
-        app.handle(&AppEvent::Paste { text: "smb://nas/media/records".into() });
+        app.handle(&AppEvent::Paste {
+            text: "smb://nas/media/records".into(),
+        });
         let cfg = app.config().expect("попап открыт");
         assert_eq!(cfg.host.as_str(), "nas");
         assert_eq!(cfg.share.as_str(), "media");
@@ -1343,15 +1547,28 @@ mod tests {
         assert!(cfg.hint.is_some(), "статус-строка распознанного пути");
 
         app.handle(&key(crossterm::event::KeyCode::Tab)); // RemoteDir → LocalDir
-        app.handle(&AppEvent::Paste { text: "/tmp/work".into() });
+        app.handle(&AppEvent::Paste {
+            text: "/tmp/work".into(),
+        });
 
         // Enter №1 — запрос валидации; факт приходит из spawn_validation.
         app.handle(&enter());
         let spec = app.take_start_request().expect("валидация запрошена");
-        app.handle(&AppEvent::ValidationFinished { spec: spec.clone(), error: None, wav_count: 3 });
+        app.handle(&AppEvent::ValidationFinished {
+            spec: spec.clone(),
+            error: None,
+            wav_count: 3,
+        });
 
-        assert_eq!(app.state(), State::Config, "валидация показывает факт, но не стартует");
-        assert_eq!(app.config().unwrap().validation, ValidationStatus::Ok { wav_count: 3 });
+        assert_eq!(
+            app.state(),
+            State::Config,
+            "валидация показывает факт, но не стартует"
+        );
+        assert_eq!(
+            app.config().unwrap().validation,
+            ValidationStatus::Ok { wav_count: 3 }
+        );
 
         // Enter №2 — подтверждение старта проверенной спеки.
         app.handle(&enter());
@@ -1365,19 +1582,37 @@ mod tests {
     fn editing_after_validation_ok_requires_revalidation() {
         let mut app = App::new();
         app.handle(&enter());
-        app.open_config(TuiSettings { local_mode: true, ..TuiSettings::default() });
-        app.handle(&AppEvent::Paste { text: "smb://nas/media/rec".into() });
+        app.open_config(TuiSettings {
+            local_mode: true,
+            ..TuiSettings::default()
+        });
+        app.handle(&AppEvent::Paste {
+            text: "smb://nas/media/rec".into(),
+        });
         app.handle(&key(crossterm::event::KeyCode::Tab));
-        app.handle(&AppEvent::Paste { text: "/tmp/work".into() });
+        app.handle(&AppEvent::Paste {
+            text: "/tmp/work".into(),
+        });
         app.handle(&enter());
         let spec = app.take_start_request().expect("валидация запрошена");
-        app.handle(&AppEvent::ValidationFinished { spec, error: None, wav_count: 2 });
+        app.handle(&AppEvent::ValidationFinished {
+            spec,
+            error: None,
+            wav_count: 2,
+        });
 
         app.handle(&key(crossterm::event::KeyCode::Backspace));
 
-        assert_eq!(app.config().unwrap().validation, ValidationStatus::Idle, "факт устарел");
+        assert_eq!(
+            app.config().unwrap().validation,
+            ValidationStatus::Idle,
+            "факт устарел"
+        );
         app.handle(&enter());
-        assert!(app.take_start_request().is_some(), "перепроверка после правки");
+        assert!(
+            app.take_start_request().is_some(),
+            "перепроверка после правки"
+        );
         assert!(app.take_confirmed_start().is_none());
     }
 
@@ -1385,8 +1620,11 @@ mod tests {
     #[test]
     fn global_paste_prefill_applies_smb_hint() {
         let mut app = App::new();
-        let gvfs = "/run/user/1000/gvfs/smb-share:server=192.0.2.10,share=public/from_share/ZOOM0003";
-        app.handle(&AppEvent::Paste { text: gvfs.to_string() });
+        let gvfs =
+            "/run/user/1000/gvfs/smb-share:server=192.0.2.10,share=public/from_share/ZOOM0003";
+        app.handle(&AppEvent::Paste {
+            text: gvfs.to_string(),
+        });
         assert_eq!(app.state(), State::Config, "paste пути открывает попап");
         let dir = app.take_paste_prefill().expect("путь в преффилле");
 
@@ -1406,7 +1644,12 @@ mod tests {
     #[test]
     fn empty_plan_and_outcome_warn_about_directory() {
         let mut app = App::new();
-        feed(&mut app, AppEvent::RunStarted { plan: PlanSummary::default() });
+        feed(
+            &mut app,
+            AppEvent::RunStarted {
+                plan: PlanSummary::default(),
+            },
+        );
         feed(
             &mut app,
             AppEvent::BatchFinished {
@@ -1422,11 +1665,17 @@ mod tests {
         );
 
         let text = render(100, 30, &app);
-        assert!(text.contains("0 .wav в директории — проверь remote-dir"), "footer итога: {text}");
+        assert!(
+            text.contains("0 .wav в директории — проверь remote-dir"),
+            "footer итога: {text}"
+        );
 
         app.handle(&key(crossterm::event::KeyCode::Char('3')));
         let text = render(100, 30, &app);
-        assert!(text.contains("0 .wav в директории — проверь remote-dir"), "таб Log: {text}");
+        assert!(
+            text.contains("0 .wav в директории — проверь remote-dir"),
+            "таб Log: {text}"
+        );
     }
 
     // --- жизненный цикл прогона (реальный раннер на LocalFs) --------------------
@@ -1442,7 +1691,9 @@ mod tests {
             _output_dir: &std::path::Path,
             _on_event: &mut dyn FnMut(crate::pipeline::EngineEvent),
         ) -> Result<(), crate::error::AppError> {
-            Err(crate::error::AppError::Pipeline("движок не должен зваться".into()))
+            Err(crate::error::AppError::Pipeline(
+                "движок не должен зваться".into(),
+            ))
         }
     }
 
@@ -1495,7 +1746,9 @@ mod tests {
     #[test]
     fn finish_run_without_active_run_is_zero() {
         // Синхронная часть: без прогона код 0 (обёртка в tokio для await).
-        let code = tokio::runtime::Runtime::new().unwrap().block_on(finish_run(None));
+        let code = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(finish_run(None));
         assert_eq!(code, 0);
     }
 
@@ -1511,14 +1764,19 @@ mod tests {
 
         assert!(text.contains("Подтверждение"), "модал поверх экрана");
         assert!(text.contains("Прервать прогон и выйти?"));
-        assert!(text.contains("границе файлов"), "предупреждение о границе отмены");
+        assert!(
+            text.contains("границе файлов"),
+            "предупреждение о границе отмены"
+        );
         assert!(text.contains("Esc"), "путь отказа виден текстом");
     }
 
     #[test]
     fn dedup_tab_renders_pairs_from_last_outcome() {
         let mut app = running_app();
-        app.handle(&AppEvent::BatchFinished { outcome: outcome_with_dedup() });
+        app.handle(&AppEvent::BatchFinished {
+            outcome: outcome_with_dedup(),
+        });
         app.handle(&key(crossterm::event::KeyCode::Char('2')));
 
         let text = render(100, 30, &app);
@@ -1530,7 +1788,10 @@ mod tests {
         assert!(text.contains("+11.1"), "gain");
         assert!(text.contains("28.2/23.0"), "crest");
         assert!(text.contains("громче на 11.1 дБ"), "причина KeeperReason");
-        assert!(text.contains("не разобраны как WAV: broken.wav"), "примечание");
+        assert!(
+            text.contains("не разобраны как WAV: broken.wav"),
+            "примечание"
+        );
     }
 
     #[test]
@@ -1548,7 +1809,10 @@ mod tests {
         let mut app = running_app();
         feed(
             &mut app,
-            AppEvent::FileFailed { name: "a.wav".into(), error: "engine boom".into() },
+            AppEvent::FileFailed {
+                name: "a.wav".into(),
+                error: "engine boom".into(),
+            },
         );
         app.handle(&key(crossterm::event::KeyCode::Char('3')));
 
@@ -1562,7 +1826,12 @@ mod tests {
     #[test]
     fn log_tab_batch_summary_includes_dedup_reasons() {
         let mut app = running_app();
-        feed(&mut app, AppEvent::BatchFinished { outcome: outcome_with_dedup() });
+        feed(
+            &mut app,
+            AppEvent::BatchFinished {
+                outcome: outcome_with_dedup(),
+            },
+        );
         app.handle(&key(crossterm::event::KeyCode::Char('3')));
 
         let text = render(100, 30, &app);
@@ -1609,15 +1878,24 @@ mod tests {
         assert!(text.contains("PgUp/PgDn"), "прокрутка журнала");
         assert!(text.contains("зарезервировано"), "m/o помечены");
         // Рамка таблицы Files видна в левом поле попапа — фон жив под оверлеем.
-        assert!(text.contains("ФАЙЛЫ"), "фон (таблица Files) жив под оверлеем");
+        assert!(
+            text.contains("ФАЙЛЫ"),
+            "фон (таблица Files) жив под оверлеем"
+        );
     }
 
     /// Мок-снимок устройств: GPU 24 ГБ + драйвер + системные библиотеки
     /// → рекомендация CUDA+fp32 без предложения установки.
     fn devices_fixture() -> devices::DeviceSnapshot {
         devices::DeviceSnapshot {
-            cpu: devices::CpuInfo { model: Some("Mock CPU".into()), cores: 8 },
-            gpu: Some(devices::DeviceGpu { name: "Mock GPU".into(), vram_mib: Some(24564) }),
+            cpu: devices::CpuInfo {
+                model: Some("Mock CPU".into()),
+                cores: 8,
+            },
+            gpu: Some(devices::DeviceGpu {
+                name: "Mock GPU".into(),
+                vram_mib: Some(24564),
+            }),
             cuda_driver: true,
             cuda_libs_system: true,
             cuda_libs_system_mismatch: false,
@@ -1641,9 +1919,12 @@ mod tests {
         let text = render(100, 30, &app);
         assert!(text.contains("Сканирование устройств…"));
 
-        feed(&mut app, crate::tui::event::AppEvent::DevicesScanned {
-            snapshot: Box::new(devices_fixture()),
-        });
+        feed(
+            &mut app,
+            crate::tui::event::AppEvent::DevicesScanned {
+                snapshot: Box::new(devices_fixture()),
+            },
+        );
         let text = render(100, 30, &app);
         assert!(text.contains("CPU: Mock CPU"));
         assert!(text.contains("GPU: Mock GPU"));
@@ -1655,17 +1936,49 @@ mod tests {
     #[test]
     fn event_log_messages_map_pipeline_events() {
         let mut app = App::new();
-        log_event(&mut app, &AppEvent::RunStarted { plan: plan_fixture() });
         log_event(
             &mut app,
-            &AppEvent::FileStage { name: "a.wav".into(), stage: Stage::Separate },
+            &AppEvent::RunStarted {
+                plan: plan_fixture(),
+            },
         );
-        log_event(&mut app, &AppEvent::FileDone { name: "a.wav".into() });
-        log_event(&mut app, &AppEvent::FileDuplicate { name: "z.wav".into() });
-        log_event(&mut app, &AppEvent::BatchFinished { outcome: outcome_with_dedup() });
+        log_event(
+            &mut app,
+            &AppEvent::FileStage {
+                name: "a.wav".into(),
+                stage: Stage::Separate,
+            },
+        );
+        log_event(
+            &mut app,
+            &AppEvent::FileDone {
+                name: "a.wav".into(),
+            },
+        );
+        log_event(
+            &mut app,
+            &AppEvent::FileDuplicate {
+                name: "z.wav".into(),
+            },
+        );
+        log_event(
+            &mut app,
+            &AppEvent::BatchFinished {
+                outcome: outcome_with_dedup(),
+            },
+        );
 
-        let messages: Vec<String> = app.log().visible().iter().map(|e| e.message.clone()).collect();
-        assert_eq!(messages.len(), 4 + 3, "старт + стадия + done + dup + сводка + пара + unparseable");
+        let messages: Vec<String> = app
+            .log()
+            .visible()
+            .iter()
+            .map(|e| e.message.clone())
+            .collect();
+        assert_eq!(
+            messages.len(),
+            4 + 3,
+            "старт + стадия + done + dup + сводка + пара + unparseable"
+        );
         assert!(messages[0].contains("прогон начат: 1 файлов"));
         assert!(messages[1].contains("a.wav: разделение"));
         assert!(messages[2].contains("a.wav: готово"));
@@ -1677,7 +1990,13 @@ mod tests {
     fn event_log_skips_gpu_progress_and_resize() {
         let mut app = App::new();
         log_event(&mut app, &AppEvent::ModelProgress { pct: 42.0 });
-        log_event(&mut app, &AppEvent::Resize { width: 100, height: 30 });
+        log_event(
+            &mut app,
+            &AppEvent::Resize {
+                width: 100,
+                height: 30,
+            },
+        );
         log_event(&mut app, &AppEvent::Tick);
 
         assert!(app.log().is_empty(), "шум не журналируем");
@@ -1729,24 +2048,41 @@ mod tests {
     #[test]
     fn mouse_click_on_file_row_selects_it() {
         let mut app = App::new();
-        feed(&mut app, AppEvent::RunStarted { plan: plan_with_three_files() });
+        feed(
+            &mut app,
+            AppEvent::RunStarted {
+                plan: plan_with_three_files(),
+            },
+        );
 
         // Контент с y=16 (крупная статус-зона 12 рядов на 30-строчном экране);
         // строка таблицы 0 — с y=18 (рамка+заголовок), клик по y=19 — вторая.
         handle_mouse(&mut app, click_up(10, 19), SCREEN);
 
         assert_eq!(app.selected_index(), 1, "клик по второй строке таблицы");
-        assert_eq!(app.selected_file().map(|file| file.name.as_str()), Some("b.wav"));
+        assert_eq!(
+            app.selected_file().map(|file| file.name.as_str()),
+            Some("b.wav")
+        );
     }
 
     #[test]
     fn mouse_click_beyond_last_row_clamps_to_last_file() {
         let mut app = App::new();
-        feed(&mut app, AppEvent::RunStarted { plan: plan_with_three_files() });
+        feed(
+            &mut app,
+            AppEvent::RunStarted {
+                plan: plan_with_three_files(),
+            },
+        );
 
         handle_mouse(&mut app, click_up(10, 25), SCREEN); // пустая зона таблицы
 
-        assert_eq!(app.selected_index(), 2, "курсор не выходит за последнюю строку");
+        assert_eq!(
+            app.selected_index(),
+            2,
+            "курсор не выходит за последнюю строку"
+        );
     }
 
     #[test]
@@ -1755,7 +2091,11 @@ mod tests {
 
         handle_mouse(&mut app, click_down(30, 3), SCREEN);
 
-        assert_eq!(app.active_tab(), widgets::Tab::Files, "действие — только на Up");
+        assert_eq!(
+            app.active_tab(),
+            widgets::Tab::Files,
+            "действие — только на Up"
+        );
     }
 
     #[test]
@@ -1795,14 +2135,20 @@ mod tests {
         // Активная установка (не только попап Confirm) модальна: клик по
         // табам не переключает таб во время Planning/Running.
         let mut app = running_app();
-        app.handle(&AppEvent::DevicesScanned { snapshot: Box::new(devices_fixture()) });
+        app.handle(&AppEvent::DevicesScanned {
+            snapshot: Box::new(devices_fixture()),
+        });
         app.handle(&key(crossterm::event::KeyCode::Char('5'))); // таб Devices
         app.handle(&key(crossterm::event::KeyCode::Char('i')));
         assert!(matches!(app.install_phase(), InstallPhase::Planning));
 
         // Клик по табу Dedup (зона 25..49) не переключает таб при установке.
         handle_mouse(&mut app, click_up(30, 3), SCREEN);
-        assert_eq!(app.active_tab(), widgets::Tab::Devices, "установка модальна");
+        assert_eq!(
+            app.active_tab(),
+            widgets::Tab::Devices,
+            "установка модальна"
+        );
 
         app.handle(&AppEvent::InstallPlanned {
             outcome: Ok(Box::new(crate::install::InstallPlan::from_components(
@@ -1810,7 +2156,11 @@ mod tests {
             ))),
         });
         handle_mouse(&mut app, click_up(30, 3), SCREEN);
-        assert_eq!(app.active_tab(), widgets::Tab::Devices, "попап Confirm модален");
+        assert_eq!(
+            app.active_tab(),
+            widgets::Tab::Devices,
+            "попап Confirm модален"
+        );
 
         app.handle(&key(crossterm::event::KeyCode::Enter));
         assert!(matches!(app.install_phase(), InstallPhase::Running { .. }));
@@ -1822,7 +2172,11 @@ mod tests {
     fn mouse_click_on_too_small_screen_is_ignored() {
         let mut app = running_app();
 
-        handle_mouse(&mut app, click_up(30, 3), ratatui::layout::Rect::new(0, 0, 40, 12));
+        handle_mouse(
+            &mut app,
+            click_up(30, 3),
+            ratatui::layout::Rect::new(0, 0, 40, 12),
+        );
 
         assert_eq!(app.active_tab(), widgets::Tab::Files);
     }
