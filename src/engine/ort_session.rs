@@ -291,9 +291,7 @@ fn preload_manifest_libs(
             // nvblas — интерпосер, провайдеру не нужен. Лечение СУЩЕСТВУЮЩИХ
             // установок: у них bare-файлы уже на диске и в манифесте (новый
             // установщик их больше не кладёт).
-            if crate::install::is_bare_soname_name(name)
-                || crate::install::is_nvblas_name(name)
-            {
+            if crate::install::is_bare_soname_name(name) || crate::install::is_nvblas_name(name) {
                 bare_skipped = true;
                 continue;
             }
@@ -656,7 +654,8 @@ mod tests {
         assert_eq!(preload_cuda_libs(&dir, &sink).unwrap(), 0);
         let got = lines.lock().expect("sink mutex");
         assert!(
-            got.iter().any(|l| l.contains("CUDA preload") && l.contains("файла нет")),
+            got.iter()
+                .any(|l| l.contains("CUDA preload") && l.contains("файла нет")),
             "пропуск отсутствующего файла — в sink, реально: {got:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -683,7 +682,11 @@ mod tests {
         assert_eq!(loader.attempts(), 1, "заглушка даже не пыталась открыться");
         let got = lines.lock().expect("sink mutex");
         let skips: Vec<&String> = got.iter().filter(|l| l.contains("пропущен")).collect();
-        assert_eq!(skips.len(), 1, "ровно одна строка-пропуск, реально: {got:?}");
+        assert_eq!(
+            skips.len(),
+            1,
+            "ровно одна строка-пропуск, реально: {got:?}"
+        );
         assert!(
             skips[0].contains("libcuda.so пропущен") && skips[0].contains("драйвер системы"),
             "текст пропуска: {}",
@@ -701,7 +704,11 @@ mod tests {
         // в sink — ровно одна суммарная строка-пропуск.
         let (dir, f) = fake_install(
             "bare",
-            &["libcublas.so", "libcublas.so.12.6.4.1", "libnvblas.so.12.6.4.1"],
+            &[
+                "libcublas.so",
+                "libcublas.so.12.6.4.1",
+                "libnvblas.so.12.6.4.1",
+            ],
         );
         let loader = FakeLoader::new();
         let lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -720,7 +727,11 @@ mod tests {
         assert_eq!(loader.attempts(), 1, "попыток открыть bare/nvblas — ноль");
         let got = lines.lock().expect("sink mutex");
         let skips: Vec<&String> = got.iter().filter(|l| l.contains("пропущены")).collect();
-        assert_eq!(skips.len(), 1, "ровно одна суммарная строка, реально: {got:?}");
+        assert_eq!(
+            skips.len(),
+            1,
+            "ровно одна суммарная строка, реально: {got:?}"
+        );
         assert!(
             skips[0].contains("bare/nvblas-копии пропущены"),
             "текст пропуска: {}",
@@ -816,7 +827,10 @@ mod tests {
             let path = dir.join(rel);
             std::fs::write(&path, b"fake elf").unwrap();
             full.push(path);
-            files.push(crate::install::ManifestFile { path: rel.to_string(), size: 0 });
+            files.push(crate::install::ManifestFile {
+                path: rel.to_string(),
+                size: 0,
+            });
         }
         crate::install::Manifest {
             install: crate::install::ManifestMeta {
@@ -845,10 +859,15 @@ mod tests {
         // падал бы (боевой кейс cuDNN adv→ops+graph); multi-pass за три
         // прохода загружает всё.
         let (dir, f) = fake_install("chain", &["b.so", "a2.so", "a1.so"]);
-        let loader = FakeLoader::new().needs(&f[0], &[&f[1]]).needs(&f[1], &[&f[2]]);
+        let loader = FakeLoader::new()
+            .needs(&f[0], &[&f[1]])
+            .needs(&f[1], &[&f[2]]);
         let loaded = preload_manifest_libs(&dir, &loader, &quiet_sink()).unwrap();
         assert_eq!(loaded, 3, "вся цепочка загружена");
-        assert!(f.iter().all(|p| loader.is_loaded(p)), "каждый файл «в процессе»");
+        assert!(
+            f.iter().all(|p| loader.is_loaded(p)),
+            "каждый файл «в процессе»"
+        );
         // Попытки: 3 (проход 1) + 2 (проход 2) + 1 (проход 3) — каждый проход
         // продвигает минимум один файл, на четвёртом список пуст.
         assert_eq!(loader.attempts(), 6);
@@ -868,7 +887,10 @@ mod tests {
         let loaded = preload_manifest_libs(&dir, &loader, &quiet_sink()).unwrap();
         assert_eq!(loaded, 3);
         assert!(!loader.is_loaded(&f[0]), "битый файл не загружен");
-        assert!(f[1..].iter().all(|p| loader.is_loaded(p)), "остальные загружены");
+        assert!(
+            f[1..].iter().all(|p| loader.is_loaded(p)),
+            "остальные загружены"
+        );
         // Попытки: 4 + 3 + 2 + 1 = 10; на пятом проходе только битый файл —
         // прогресса нет, стоп (максимум 6 и не нужен).
         assert_eq!(loader.attempts(), 10);
@@ -881,10 +903,20 @@ mod tests {
         // результат одинаков: загружено всё.
         let (dir1, f1) = fake_install("order_ab", &["a1.so", "a2.so", "b.so"]);
         let (dir2, f2) = fake_install("order_ba", &["b.so", "a2.so", "a1.so"]);
-        let loader1 = FakeLoader::new().needs(&f1[2], &[&f1[1]]).needs(&f1[1], &[&f1[0]]);
-        let loader2 = FakeLoader::new().needs(&f2[0], &[&f2[1]]).needs(&f2[1], &[&f2[2]]);
-        assert_eq!(preload_manifest_libs(&dir1, &loader1, &quiet_sink()).unwrap(), 3);
-        assert_eq!(preload_manifest_libs(&dir2, &loader2, &quiet_sink()).unwrap(), 3);
+        let loader1 = FakeLoader::new()
+            .needs(&f1[2], &[&f1[1]])
+            .needs(&f1[1], &[&f1[0]]);
+        let loader2 = FakeLoader::new()
+            .needs(&f2[0], &[&f2[1]])
+            .needs(&f2[1], &[&f2[2]]);
+        assert_eq!(
+            preload_manifest_libs(&dir1, &loader1, &quiet_sink()).unwrap(),
+            3
+        );
+        assert_eq!(
+            preload_manifest_libs(&dir2, &loader2, &quiet_sink()).unwrap(),
+            3
+        );
         let _ = std::fs::remove_dir_all(&dir1);
         let _ = std::fs::remove_dir_all(&dir2);
     }

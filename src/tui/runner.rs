@@ -46,8 +46,8 @@ use tokio::task::JoinHandle;
 use crate::envelope::wav_stereo_envelope;
 use crate::error::AppError;
 use crate::pipeline::{
-    plan as plan_batch, summarize_with_dedup, BatchPlan, BatchResult, DUPLICATE_PREFIX, EngineEvent,
-    EngineOps, Pipeline, SmbOps,
+    plan as plan_batch, summarize_with_dedup, BatchPlan, BatchResult, EngineEvent, EngineOps,
+    Pipeline, SmbOps, DUPLICATE_PREFIX,
 };
 use crate::smb::SmbEntry;
 use crate::tui::event::{AppEvent, BatchOutcome, PlanSummary, Stage};
@@ -138,19 +138,27 @@ impl RunnerHandle {
 
     /// Пауза между файлами (None — выключить); применяется со следующей границы.
     pub fn set_pause(&self, pause: Option<Duration>) {
-        self.ctrl.pause_ms.store(pause_millis(pause), Ordering::Relaxed);
+        self.ctrl
+            .pause_ms
+            .store(pause_millis(pause), Ordering::Relaxed);
     }
 
     /// Запросить повтор упавшего файла; исполнится после текущего батча
     /// (мини-пайплайн из одного pending). Отмена снимает очередь.
     pub fn request_retry(&self, name: impl Into<String>) {
-        self.ctrl.retries.lock().expect("retries lock").push(name.into());
+        self.ctrl
+            .retries
+            .lock()
+            .expect("retries lock")
+            .push(name.into());
     }
 
     /// Итог серии: объединённый [`BatchResult`] (exit-code по нему, см.
     /// [`exit_code`]). Err — прогон не состоялся (скан/сеть/отмена до старта).
     pub async fn finish(self) -> Result<BatchResult, AppError> {
-        self.task.await.map_err(|err| AppError::Pipeline(format!("runner task crashed: {err}")))?
+        self.task
+            .await
+            .map_err(|err| AppError::Pipeline(format!("runner task crashed: {err}")))?
     }
 }
 
@@ -159,7 +167,11 @@ impl RunnerHandle {
 /// Серия: полный прогон (скан → план → execute), затем — до shutdown/cancel —
 /// retry'и упавших файлов по одному. События — в `events`, итог — через
 /// [`RunnerHandle::finish`].
-pub fn spawn(deps: RunnerDeps, opts: RunnerOptions, events: UnboundedSender<AppEvent>) -> RunnerHandle {
+pub fn spawn(
+    deps: RunnerDeps,
+    opts: RunnerOptions,
+    events: UnboundedSender<AppEvent>,
+) -> RunnerHandle {
     let ctrl = Arc::new(Ctrl {
         cancel: AtomicBool::new(false),
         shutdown: AtomicBool::new(false),
@@ -187,7 +199,9 @@ async fn runner_loop(
     let (plan, mut merged) = match run_once(&deps, &opts, &events, &ctrl, &runtime, None).await {
         Ok(pair) => pair,
         Err(err) => {
-            let _ = events.send(AppEvent::RunFailed { error: err.to_string() });
+            let _ = events.send(AppEvent::RunFailed {
+                error: err.to_string(),
+            });
             return Err(err);
         }
     };
@@ -201,8 +215,13 @@ async fn runner_loop(
         let Some(entry) = plan.pending.iter().find(|entry| entry.name == name) else {
             continue; // не-pending/неизвестное имя — не отказ, игнорируем
         };
-        let retry_plan = BatchPlan { pending: vec![entry.clone()], ..BatchPlan::default() };
-        if let Ok((_, result)) = run_once(&deps, &opts, &events, &ctrl, &runtime, Some(retry_plan)).await {
+        let retry_plan = BatchPlan {
+            pending: vec![entry.clone()],
+            ..BatchPlan::default()
+        };
+        if let Ok((_, result)) =
+            run_once(&deps, &opts, &events, &ctrl, &runtime, Some(retry_plan)).await
+        {
             merge_run(&mut merged, result);
         }
     }
@@ -222,7 +241,8 @@ async fn run_once(
     let is_initial = initial_plan.is_none();
     let downloaded: SharedDownloads = Arc::new(Mutex::new(BTreeMap::new()));
     let (smb, engine) = (deps.smb.clone(), deps.engine.clone());
-    let (opts, events, ctrl, runtime) = (opts.clone(), events.clone(), ctrl.clone(), runtime.clone());
+    let (opts, events, ctrl, runtime) =
+        (opts.clone(), events.clone(), ctrl.clone(), runtime.clone());
     let task = tokio::task::spawn_blocking(move || {
         let smb_tee = TeeSmb {
             inner: &*smb,
@@ -245,15 +265,23 @@ async fn run_once(
             // Retry-прогон таблицу не пересевает: строки уже в UI.
             let _ = events.send(AppEvent::RunStarted {
                 plan: PlanSummary {
-                    pending: plan.pending.iter().map(|entry| entry.name.clone()).collect(),
+                    pending: plan
+                        .pending
+                        .iter()
+                        .map(|entry| entry.name.clone())
+                        .collect(),
                     skipped_converted: plan.skipped_converted.clone(),
                     skipped_duplicate: plan.skipped_duplicate.clone(),
                     skipped_done: plan.skipped_done.clone(),
                 },
             });
         }
-        let engine_tee =
-            TeeEngine { inner: &*engine, events: events.clone(), ctrl: ctrl.clone(), downloaded: downloaded.clone() };
+        let engine_tee = TeeEngine {
+            inner: &*engine,
+            events: events.clone(),
+            ctrl: ctrl.clone(),
+            downloaded: downloaded.clone(),
+        };
         // Download-прогресс: размеры pending-файлов с шары (SmbEntry.size) —
         // поллер сверяет их с ростом локальных файлов (см. download_poller_loop).
         let remote_sizes: RemoteSizes = plan
@@ -280,10 +308,13 @@ async fn run_once(
         let result = pipeline.execute(&plan);
         poller.abort(); // поллер живёт только пока идёт батч
         let result = result?;
-        let _ = events.send(AppEvent::BatchFinished { outcome: BatchOutcome::from(&result) });
+        let _ = events.send(AppEvent::BatchFinished {
+            outcome: BatchOutcome::from(&result),
+        });
         Ok((plan, result))
     });
-    task.await.map_err(|err| AppError::Pipeline(format!("runner blocking task failed: {err}")))?
+    task.await
+        .map_err(|err| AppError::Pipeline(format!("runner blocking task failed: {err}")))?
 }
 
 /// Интервал поллера download-прогресса.
@@ -328,7 +359,9 @@ async fn download_poller_loop(
             if done {
                 continue; // скачан и передан пайплайну — прогресс не нужен
             }
-            let Some(pct) = download_pct(&local, *remote) else { continue };
+            let Some(pct) = download_pct(&local, *remote) else {
+                continue;
+            };
             let whole = pct as i64;
             if last_sent.get(name).is_some_and(|sent| whole - *sent < 1) {
                 continue; // шлём только изменения ≥1%
@@ -349,7 +382,10 @@ async fn download_poller_loop(
 fn merge_run(merged: &mut BatchResult, retry: BatchResult) {
     let mut results = std::mem::take(&mut merged.results);
     for retry_result in retry.results {
-        match results.iter_mut().find(|result| result.name == retry_result.name) {
+        match results
+            .iter_mut()
+            .find(|result| result.name == retry_result.name)
+        {
             Some(slot) => *slot = retry_result,
             None => results.push(retry_result),
         }
@@ -359,7 +395,9 @@ fn merge_run(merged: &mut BatchResult, retry: BatchResult) {
 
 /// Миллисекунды паузы для атомарки (None — 0).
 fn pause_millis(pause: Option<Duration>) -> u64 {
-    pause.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)).unwrap_or(0)
+    pause
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
 }
 
 /// Кооперативная пауза на границе файлов: спит порциями, cancel снимает
@@ -376,7 +414,10 @@ fn wait_pause(ctrl: &Ctrl) {
 
 /// Последний компонент пути как строка (иначе — вход как есть).
 fn file_name_of(path: &str) -> &str {
-    Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path)
+    Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(path)
 }
 
 // --- tee-декораторы: pайплайн видит SmbOps/EngineOps, TUI — события ---------
@@ -401,7 +442,11 @@ impl TeeSmb<'_> {
     }
 
     fn cancel_err(&self, operation: &'static str, path: &Path) -> AppError {
-        AppError::Smb { operation, path: path.to_path_buf(), message: CANCELLED.to_string() }
+        AppError::Smb {
+            operation,
+            path: path.to_path_buf(),
+            message: CANCELLED.to_string(),
+        }
     }
 
     fn file_of(&self, path: &Path) -> String {
@@ -418,7 +463,9 @@ impl TeeSmb<'_> {
         let downloaded = self.downloaded.lock().expect("downloads lock");
         downloaded
             .values()
-            .find(|name| Path::new(name).file_stem().and_then(|n| n.to_str()) == Some(base.as_str()))
+            .find(|name| {
+                Path::new(name).file_stem().and_then(|n| n.to_str()) == Some(base.as_str())
+            })
             .cloned()
             .unwrap_or(base)
     }
@@ -435,13 +482,22 @@ impl TeeSmb<'_> {
     ) -> Result<(), AppError> {
         if self.ctrl.cancelled() {
             let err = self.cancel_err(operation, error_path);
-            self.report(AppEvent::FileFailed { name: owner, error: err.to_string() });
+            self.report(AppEvent::FileFailed {
+                name: owner,
+                error: err.to_string(),
+            });
             return Err(err);
         }
-        self.report(AppEvent::FileStage { name: owner.clone(), stage });
+        self.report(AppEvent::FileStage {
+            name: owner.clone(),
+            stage,
+        });
         let result = op();
         if let Err(err) = &result {
-            self.report(AppEvent::FileFailed { name: owner, error: err.to_string() });
+            self.report(AppEvent::FileFailed {
+                name: owner,
+                error: err.to_string(),
+            });
         }
         result
     }
@@ -455,14 +511,22 @@ impl TeeSmb<'_> {
         {
             return;
         }
-        let (path, columns, events, ctrl) =
-            (local.to_path_buf(), self.envelope_columns, self.events.clone(), self.ctrl.clone());
-        self.runtime.spawn_blocking(move || match wav_stereo_envelope(&path, columns) {
-            Ok(envelope) if !ctrl.cancelled() => {
-                let _ = events.send(AppEvent::Envelope { path, envelope: Arc::new(envelope) });
-            }
-            _ => {}
-        });
+        let (path, columns, events, ctrl) = (
+            local.to_path_buf(),
+            self.envelope_columns,
+            self.events.clone(),
+            self.ctrl.clone(),
+        );
+        self.runtime
+            .spawn_blocking(move || match wav_stereo_envelope(&path, columns) {
+                Ok(envelope) if !ctrl.cancelled() => {
+                    let _ = events.send(AppEvent::Envelope {
+                        path,
+                        envelope: Arc::new(envelope),
+                    });
+                }
+                _ => {}
+            });
     }
 }
 
@@ -480,10 +544,16 @@ impl SmbOps for TeeSmb<'_> {
         let name = self.file_of(remote);
         if self.ctrl.cancelled() {
             let err = self.cancel_err("get", remote);
-            self.report(AppEvent::FileFailed { name, error: err.to_string() });
+            self.report(AppEvent::FileFailed {
+                name,
+                error: err.to_string(),
+            });
             return Err(err);
         }
-        self.report(AppEvent::FileStage { name: name.clone(), stage: Stage::Download });
+        self.report(AppEvent::FileStage {
+            name: name.clone(),
+            stage: Stage::Download,
+        });
         let result = self.inner.get(remote, local);
         match &result {
             Ok(()) => {
@@ -493,7 +563,10 @@ impl SmbOps for TeeSmb<'_> {
                     .insert(local.to_string_lossy().into_owned(), name);
                 self.spawn_envelope(local);
             }
-            Err(err) => self.report(AppEvent::FileFailed { name, error: err.to_string() }),
+            Err(err) => self.report(AppEvent::FileFailed {
+                name,
+                error: err.to_string(),
+            }),
         }
         result
     }
@@ -501,12 +574,16 @@ impl SmbOps for TeeSmb<'_> {
     fn put(&self, local: &Path, remote: &Path) -> Result<(), AppError> {
         // Владелец стема — директория `<basename>/` в удалённом пути.
         let owner = self.resolve_owner(remote.parent().unwrap_or(remote));
-        self.forward_op("put", remote, owner, Stage::Upload, || self.inner.put(local, remote))
+        self.forward_op("put", remote, owner, Stage::Upload, || {
+            self.inner.put(local, remote)
+        })
     }
 
     fn create_dir(&self, dir: &Path) -> Result<(), AppError> {
         let owner = self.resolve_owner(dir);
-        self.forward_op("mkdir", dir, owner, Stage::Upload, || self.inner.create_dir(dir))
+        self.forward_op("mkdir", dir, owner, Stage::Upload, || {
+            self.inner.create_dir(dir)
+        })
     }
 
     fn rename(&self, from: &Path, to: &Path) -> Result<(), AppError> {
@@ -519,15 +596,24 @@ impl SmbOps for TeeSmb<'_> {
             .is_some_and(|name| name.starts_with(DUPLICATE_PREFIX));
         if self.ctrl.cancelled() {
             let err = self.cancel_err("rename", from);
-            self.report(AppEvent::FileFailed { name, error: err.to_string() });
+            self.report(AppEvent::FileFailed {
+                name,
+                error: err.to_string(),
+            });
             return Err(err);
         }
-        self.report(AppEvent::FileStage { name: name.clone(), stage: Stage::Rename });
+        self.report(AppEvent::FileStage {
+            name: name.clone(),
+            stage: Stage::Rename,
+        });
         let result = self.inner.rename(from, to);
         match &result {
             Ok(()) if !is_duplicate => self.report(AppEvent::FileDone { name }),
             Ok(()) => {}
-            Err(err) => self.report(AppEvent::FileFailed { name, error: err.to_string() }),
+            Err(err) => self.report(AppEvent::FileFailed {
+                name,
+                error: err.to_string(),
+            }),
         }
         result
     }
@@ -550,14 +636,18 @@ impl TeeEngine<'_> {
     /// Файлы, скачанные, но не попавшие в worklist движка — дубли,
     /// снятые стадией дедупликации (единственная причина расхождения).
     fn report_duplicates(&self, worklist: &[PathBuf]) {
-        let in_engine: HashSet<String> =
-            worklist.iter().map(|path| path.to_string_lossy().into_owned()).collect();
+        let in_engine: HashSet<String> = worklist
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
         let mut dup_names = Vec::new();
         {
             let downloaded = self.downloaded.lock().expect("downloads lock");
             for (local, name) in downloaded.iter() {
                 if !in_engine.contains(local) {
-                    let _ = self.events.send(AppEvent::FileDuplicate { name: name.clone() });
+                    let _ = self
+                        .events
+                        .send(AppEvent::FileDuplicate { name: name.clone() });
                     dup_names.push(name.clone());
                 }
             }
@@ -565,7 +655,9 @@ impl TeeEngine<'_> {
         // Пачкой, после пер-файловых событий: UI помечает строки дублями
         // сразу — до старта separate (без «мёртвой» стадии download).
         if !dup_names.is_empty() {
-            let _ = self.events.send(AppEvent::DuplicatesKnown { names: dup_names });
+            let _ = self
+                .events
+                .send(AppEvent::DuplicatesKnown { names: dup_names });
         }
     }
 }
@@ -599,9 +691,17 @@ impl EngineOps for TeeEngine<'_> {
         let mut tee = |event: EngineEvent| {
             // Граница файла определяется до передачи события пайплайну
             // (доработка файла — upload/rename — тоже входит в «файл»).
-            let boundary = matches!(event, EngineEvent::FileDone { .. } | EngineEvent::FileError { .. });
+            let boundary = matches!(
+                event,
+                EngineEvent::FileDone { .. } | EngineEvent::FileError { .. }
+            );
             match &event {
-                EngineEvent::Progress { file, stage, pct, estimated } => {
+                EngineEvent::Progress {
+                    file,
+                    stage,
+                    pct,
+                    estimated,
+                } => {
                     let name = file_name_of(file).to_string();
                     let event = if stage == "separate" {
                         AppEvent::FileProgress {
@@ -671,7 +771,8 @@ mod tests {
 
     /// Уникальная локальная рабочая директория теста.
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("hexastem_runner_{}_{tag}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("hexastem_runner_{}_{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
         dir
@@ -697,7 +798,10 @@ mod tests {
 
     impl Rig {
         fn deps(&self) -> RunnerDeps {
-            RunnerDeps { smb: self.smb.clone(), engine: self.engine.clone() }
+            RunnerDeps {
+                smb: self.smb.clone(),
+                engine: self.engine.clone(),
+            }
         }
     }
 
@@ -713,7 +817,10 @@ mod tests {
             events.push(progress_event(local, name, 40.0 + i as f64 * 10.0));
             events.push(done_event(local, name, EXT));
         }
-        events.push(EngineEvent::BatchDone { ok: names.len() as u32, failed: 0 });
+        events.push(EngineEvent::BatchDone {
+            ok: names.len() as u32,
+            failed: 0,
+        });
         events
     }
 
@@ -726,7 +833,10 @@ mod tests {
                 .await
                 .expect("runner hung")
                 .expect("events channel closed");
-            if matches!(event, AppEvent::BatchFinished { .. } | AppEvent::RunFailed { .. }) {
+            if matches!(
+                event,
+                AppEvent::BatchFinished { .. } | AppEvent::RunFailed { .. }
+            ) {
                 seen += 1;
             }
             events.push(event);
@@ -743,7 +853,9 @@ mod tests {
         handle.shutdown();
         let result = handle.finish().await;
         // Фоновые задачи огибающих могут дописать события после итога.
-        while let Ok(Some(event)) = tokio::time::timeout(Duration::from_millis(150), rx.recv()).await {
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(150), rx.recv()).await
+        {
             events.push(event);
         }
         (events, result)
@@ -768,7 +880,12 @@ mod tests {
     }
 
     fn result_status<'a>(result: &'a BatchResult, name: &str) -> &'a FileStatus {
-        &result.results.iter().find(|r| r.name == name).expect("file in result").status
+        &result
+            .results
+            .iter()
+            .find(|r| r.name == name)
+            .expect("file in result")
+            .status
     }
 
     // --- download-прогресс (поллер фактического размера) ----------------------
@@ -777,11 +894,23 @@ mod tests {
     fn download_pct_measures_local_against_remote_size() {
         let dir = temp_dir("dl_pct");
         let local = dir.join("a.wav");
-        assert_eq!(download_pct(&local, 100), None, "файла ещё нет → нет процента");
+        assert_eq!(
+            download_pct(&local, 100),
+            None,
+            "файла ещё нет → нет процента"
+        );
         std::fs::write(&local, vec![0u8; 50]).unwrap();
         assert_eq!(download_pct(&local, 100), Some(50.0));
-        assert_eq!(download_pct(&local, 25), Some(100.0), "перелив клампится в 100");
-        assert_eq!(download_pct(&local, 0), None, "нулевой удалённый размер → нет процента");
+        assert_eq!(
+            download_pct(&local, 25),
+            Some(100.0),
+            "перелив клампится в 100"
+        );
+        assert_eq!(
+            download_pct(&local, 0),
+            None,
+            "нулевой удалённый размер → нет процента"
+        );
     }
 
     #[tokio::test]
@@ -806,15 +935,28 @@ mod tests {
 
         let mut pcts = Vec::new();
         while let Ok(event) = rx.try_recv() {
-            if let AppEvent::FileProgress { name, stage: Stage::Download, pct, estimated } = event {
+            if let AppEvent::FileProgress {
+                name,
+                stage: Stage::Download,
+                pct,
+                estimated,
+            } = event
+            {
                 assert_eq!(name, "a.wav");
                 assert!(!estimated, "download-прогресс — фактический");
                 pcts.push(pct);
             }
         }
-        assert_eq!(pcts.first(), Some(&40.0), "первый тик: 40/100, события: {pcts:?}");
+        assert_eq!(
+            pcts.first(),
+            Some(&40.0),
+            "первый тик: 40/100, события: {pcts:?}"
+        );
         assert!(pcts.contains(&90.0), "рост файла виден: {pcts:?}");
-        assert!(pcts.windows(2).all(|w| w[0] < w[1]), "монотонно и без спама: {pcts:?}");
+        assert!(
+            pcts.windows(2).all(|w| w[0] < w[1]),
+            "монотонно и без спама: {pcts:?}"
+        );
     }
 
     #[tokio::test]
@@ -823,10 +965,10 @@ mod tests {
         let done_local = dir.join("done.wav");
         std::fs::write(&done_local, b"x").unwrap();
         let downloaded: SharedDownloads = Arc::new(Mutex::new(BTreeMap::new()));
-        downloaded
-            .lock()
-            .expect("downloads lock")
-            .insert(done_local.to_string_lossy().into_owned(), "done.wav".to_string());
+        downloaded.lock().expect("downloads lock").insert(
+            done_local.to_string_lossy().into_owned(),
+            "done.wav".to_string(),
+        );
         let sizes: RemoteSizes = [
             ("missing.wav".to_string(), 100),
             ("done.wav".to_string(), 100),
@@ -843,7 +985,10 @@ mod tests {
         ));
         tokio::time::sleep(Duration::from_millis(70)).await;
         poller.abort();
-        assert!(rx.try_recv().is_err(), "отсутствующий и скачанный файлы молчат");
+        assert!(
+            rx.try_recv().is_err(),
+            "отсутствующий и скачанный файлы молчат"
+        );
     }
 
     // --- полный мок-прогон ---------------------------------------------------
@@ -871,13 +1016,22 @@ mod tests {
         assert!(has_stage(&events, "a.wav", Stage::Download));
         assert!(has_stage(&events, "a.wav", Stage::Upload));
         assert!(has_stage(&events, "a.wav", Stage::Rename));
-        assert!(has_progress(&events, "a.wav", 40.0), "pct separate из EngineEvent");
+        assert!(
+            has_progress(&events, "a.wav", 40.0),
+            "pct separate из EngineEvent"
+        );
         assert!(has_progress(&events, "b.wav", 50.0));
-        assert!(events.iter().any(|e| matches!(e, AppEvent::FileDone { name } if name == "b.wav")));
-        assert!(matches!(&events[events.len() - 1], AppEvent::BatchFinished { outcome } if outcome.ok == 2));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, AppEvent::FileDone { name } if name == "b.wav")));
+        assert!(
+            matches!(&events[events.len() - 1], AppEvent::BatchFinished { outcome } if outcome.ok == 2)
+        );
         // rename исходников после Ok — инвариант пайплайна.
         let calls = rig.smb.calls();
-        assert!(calls.iter().any(|c| c.contains("rename /nas/a.wav -> /nas/CONVERTED_a.wav")));
+        assert!(calls
+            .iter()
+            .any(|c| c.contains("rename /nas/a.wav -> /nas/CONVERTED_a.wav")));
 
         // События доходят до App: автомат в Finished со сводкой.
         let mut app = App::new();
@@ -912,7 +1066,11 @@ mod tests {
         for event in &events {
             app.handle(event);
         }
-        assert_eq!(app.files()[0].stems_done, Some(6), "колонка STEMS честна в Finished");
+        assert_eq!(
+            app.files()[0].stems_done,
+            Some(6),
+            "колонка STEMS честна в Finished"
+        );
     }
 
     /// Событие `device` проходит сквозь tee в канал UI (шапка TUI).
@@ -920,7 +1078,12 @@ mod tests {
     async fn device_event_is_forwarded_to_ui_channel() {
         let dir = temp_dir("device");
         let mut engine = engine_events(&dir, &["a.wav"]);
-        engine.insert(1, EngineEvent::Device { name: "NVIDIA GeForce RTX 4090".into() });
+        engine.insert(
+            1,
+            EngineEvent::Device {
+                name: "NVIDIA GeForce RTX 4090".into(),
+            },
+        );
         let rig = Rig {
             smb: Arc::new(MockSmb::new().with_dir("/nas", &["a.wav"])),
             engine: Arc::new(MockEngine::new(engine)),
@@ -949,7 +1112,11 @@ mod tests {
     async fn download_failure_fails_file_and_batch_continues() {
         let dir = temp_dir("dlfail");
         let rig = Rig {
-            smb: Arc::new(MockSmb::new().with_dir("/nas", &["a.wav", "b.wav"]).failing_get("/nas/b.wav")),
+            smb: Arc::new(
+                MockSmb::new()
+                    .with_dir("/nas", &["a.wav", "b.wav"])
+                    .failing_get("/nas/b.wav"),
+            ),
             engine: Arc::new(MockEngine::new(engine_events(&dir, &["a.wav"]))),
             opts: opts(&dir, 0),
         };
@@ -961,7 +1128,11 @@ mod tests {
         assert_eq!(exit_code(&result), 1);
         assert_eq!(*result_status(&result, "b.wav"), FileStatus::Failed);
         assert!(has_failed(&events, "b.wav", "forced failure"));
-        assert_eq!(rig.engine.called_batches(), vec![vec![dir.join("a.wav")]], "движку ушёл только успешный");
+        assert_eq!(
+            rig.engine.called_batches(),
+            vec![vec![dir.join("a.wav")]],
+            "движку ушёл только успешный"
+        );
     }
 
     #[tokio::test]
@@ -987,12 +1158,17 @@ mod tests {
         assert_eq!(exit_code(&result), 0, "дубли не влияют на exit-code");
         assert_eq!(
             *result_status(&result, "copy.wav"),
-            FileStatus::Duplicate { kept: "keeper.wav".to_string() }
+            FileStatus::Duplicate {
+                kept: "keeper.wav".to_string()
+            }
         );
         assert!(events
             .iter()
             .any(|event| matches!(event, AppEvent::FileDuplicate { name } if name == "copy.wav")));
-        assert!(!has_stage(&events, "copy.wav", Stage::Separate), "дубль движку не уходил");
+        assert!(
+            !has_stage(&events, "copy.wav", Stage::Separate),
+            "дубль движку не уходил"
+        );
         assert!(rig
             .smb
             .calls()
@@ -1019,7 +1195,9 @@ mod tests {
 
         let dup_pos = events
             .iter()
-            .position(|event| matches!(event, AppEvent::FileDuplicate { name } if name == "copy.wav"))
+            .position(
+                |event| matches!(event, AppEvent::FileDuplicate { name } if name == "copy.wav"),
+            )
             .expect("пер-файловое событие дубля");
         let known_pos = events
             .iter()
@@ -1043,7 +1221,8 @@ mod tests {
         let rig = Rig {
             smb: Arc::new(MockSmb::new().with_dir("/nas", &["a.wav"])),
             engine: Arc::new(
-                MockEngine::new(engine_events(&dir, &["a.wav"])).with_delay_before(Duration::from_secs(30)),
+                MockEngine::new(engine_events(&dir, &["a.wav"]))
+                    .with_delay_before(Duration::from_secs(30)),
             ),
             opts: opts(&dir, 0),
         };
@@ -1056,7 +1235,10 @@ mod tests {
         while !rig.engine.started() && std::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(rig.engine.started(), "движок не стартовал — тест некорректен");
+        assert!(
+            rig.engine.started(),
+            "движок не стартовал — тест некорректен"
+        );
 
         let started = std::time::Instant::now();
         // Как sync_run_controls: cancel_requested → cancel(), take_force_kill → force_kill().
@@ -1066,15 +1248,24 @@ mod tests {
             .await
             .expect("finish завис после форс-kill");
 
-        assert!(rig.engine.kill_flag().load(std::sync::atomic::Ordering::Relaxed), "kill-флаг не взведён");
+        assert!(
+            rig.engine
+                .kill_flag()
+                .load(std::sync::atomic::Ordering::Relaxed),
+            "kill-флаг не взведён"
+        );
         assert!(
             started.elapsed() < Duration::from_secs(3),
             "форс-kill обязан завершить ожидание быстро"
         );
-        let result = result.expect("раннер завершился с итогом батча (ошибка движка = failed-файл)");
+        let result =
+            result.expect("раннер завершился с итогом батча (ошибка движка = failed-файл)");
         assert_eq!(result.failed, 1);
         let error = result.results[0].error.clone().unwrap_or_default();
-        assert!(error.contains("engine killed"), "неожиданная ошибка: {error}");
+        assert!(
+            error.contains("engine killed"),
+            "неожиданная ошибка: {error}"
+        );
     }
 
     #[tokio::test]
@@ -1082,7 +1273,9 @@ mod tests {
         let dir = temp_dir("engerr");
         let rig = Rig {
             smb: Arc::new(MockSmb::new().with_dir("/nas", &["a.wav"])),
-            engine: Arc::new(MockEngine::new(vec![error_event(&dir, "a.wav", "CUDA OOM")])),
+            engine: Arc::new(MockEngine::new(vec![error_event(
+                &dir, "a.wav", "CUDA OOM",
+            )])),
             opts: opts(&dir, 0),
         };
 
@@ -1138,7 +1331,9 @@ mod tests {
         handle.shutdown();
         let result = handle.finish().await;
 
-        assert!(matches!(&events[events.len() - 1], AppEvent::RunFailed { error } if error.contains("cancelled")));
+        assert!(
+            matches!(&events[events.len() - 1], AppEvent::RunFailed { error } if error.contains("cancelled"))
+        );
         assert!(result.is_err(), "прогона не было — итога нет");
     }
 
@@ -1160,9 +1355,11 @@ mod tests {
         // Ждём старта download первого файла и отменяем в его окне (150 мс).
         let mut events = Vec::new();
         loop {
-            let event = tokio::time::timeout(RUN_TIMEOUT, rx.recv()).await.expect("hung").expect("closed");
-            let started_first =
-                matches!(&event, AppEvent::FileStage { name, stage: Stage::Download } if name == "a.wav");
+            let event = tokio::time::timeout(RUN_TIMEOUT, rx.recv())
+                .await
+                .expect("hung")
+                .expect("closed");
+            let started_first = matches!(&event, AppEvent::FileStage { name, stage: Stage::Download } if name == "a.wav");
             events.push(event);
             if started_first {
                 break;
@@ -1171,16 +1368,29 @@ mod tests {
         handle.cancel();
         events.extend(collect(&mut rx, 1).await);
         handle.shutdown();
-        let result = handle.finish().await.expect("батч завершается с частичным отказом");
+        let result = handle
+            .finish()
+            .await
+            .expect("батч завершается с частичным отказом");
 
         // Семантика отмены «стоп новых стадий»: b не начал download, a скачан,
         // но батч движка стартует после отмены — оба файла Failed, исходники
         // на NAS нетронуты, resume подхватит.
         assert_eq!((result.ok, result.failed), (0, 2));
-        assert!(has_failed(&events, "b.wav", "cancelled"), "оставшийся download отменён");
-        assert!(has_failed(&events, "a.wav", "cancelled"), "батч движка не стартует после отмены");
+        assert!(
+            has_failed(&events, "b.wav", "cancelled"),
+            "оставшийся download отменён"
+        );
+        assert!(
+            has_failed(&events, "a.wav", "cancelled"),
+            "батч движка не стартует после отмены"
+        );
         assert_eq!(*result_status(&result, "a.wav"), FileStatus::Failed);
-        assert!(!rig.smb.calls().iter().any(|call| call.starts_with("rename")));
+        assert!(!rig
+            .smb
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("rename")));
     }
 
     #[tokio::test]
@@ -1189,7 +1399,8 @@ mod tests {
         let rig = Rig {
             smb: Arc::new(MockSmb::new().with_dir("/nas", &["a.wav"])),
             engine: Arc::new(
-                MockEngine::new(engine_events(&dir, &["a.wav"])).with_delay_before(Duration::from_millis(400)),
+                MockEngine::new(engine_events(&dir, &["a.wav"]))
+                    .with_delay_before(Duration::from_millis(400)),
             ),
             opts: opts(&dir, 0),
         };
@@ -1201,14 +1412,22 @@ mod tests {
         let mut events = collect(&mut rx, 1).await;
         handle.shutdown();
         let result = handle.finish().await.expect("батч завершён");
-        while let Ok(Some(event)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
+        {
             events.push(event);
         }
 
         assert_eq!((result.ok, result.failed), (0, 1));
-        assert!(has_failed(&events, "a.wav", "cancelled"), "заливка отменена на границе стадии");
         assert!(
-            !rig.smb.calls().iter().any(|call| call.starts_with("rename")),
+            has_failed(&events, "a.wav", "cancelled"),
+            "заливка отменена на границе стадии"
+        );
+        assert!(
+            !rig.smb
+                .calls()
+                .iter()
+                .any(|call| call.starts_with("rename")),
             "инвариант: исходник не переименован, resume подхватит"
         );
         assert!(!has_stage(&events, "a.wav", Stage::Rename));
@@ -1222,7 +1441,8 @@ mod tests {
         let rig = Rig {
             smb: Arc::new(MockSmb::new().with_dir("/nas", &["a.wav", "b.wav"])),
             engine: Arc::new(
-                MockEngine::new(engine_events(&dir, &["a.wav", "b.wav"])).failing_file_once("b.wav"),
+                MockEngine::new(engine_events(&dir, &["a.wav", "b.wav"]))
+                    .failing_file_once("b.wav"),
             ),
             opts: opts(&dir, 0),
         };
@@ -1233,7 +1453,10 @@ mod tests {
         let mut events = Vec::new();
         let mut batches = 0;
         while batches < 2 {
-            let event = tokio::time::timeout(RUN_TIMEOUT, rx.recv()).await.expect("hung").expect("closed");
+            let event = tokio::time::timeout(RUN_TIMEOUT, rx.recv())
+                .await
+                .expect("hung")
+                .expect("closed");
             if matches!(&event, AppEvent::BatchFinished { .. }) {
                 batches += 1;
                 if batches == 1 {
@@ -1244,14 +1467,19 @@ mod tests {
         }
         handle.shutdown();
         let result = handle.finish().await.expect("итог серии");
-        while let Ok(Some(event)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
+        {
             events.push(event);
         }
 
         assert_eq!((result.ok, result.failed), (2, 0), "retry замещает отказ");
         assert_eq!(exit_code(&result), 0);
         assert_eq!(
-            events.iter().filter(|event| matches!(event, AppEvent::RunStarted { .. })).count(),
+            events
+                .iter()
+                .filter(|event| matches!(event, AppEvent::RunStarted { .. }))
+                .count(),
             1,
             "retry не пересевает таблицу"
         );
@@ -1283,7 +1511,10 @@ mod tests {
 
         assert_eq!(result.ok, 1);
         assert_eq!(
-            events.iter().filter(|event| matches!(event, AppEvent::BatchFinished { .. })).count(),
+            events
+                .iter()
+                .filter(|event| matches!(event, AppEvent::BatchFinished { .. }))
+                .count(),
             1,
             "повторного прогона нет"
         );
@@ -1308,7 +1539,10 @@ mod tests {
 
         assert_eq!(result.failed, 1, "cancel снимает очередь retry");
         assert_eq!(
-            events.iter().filter(|event| matches!(event, AppEvent::BatchFinished { .. })).count(),
+            events
+                .iter()
+                .filter(|event| matches!(event, AppEvent::BatchFinished { .. }))
+                .count(),
             1
         );
     }
@@ -1335,15 +1569,24 @@ mod tests {
         let (events, result) = run_full(&rig).await;
 
         result.expect("batch ok");
-        let envelopes: Vec<&AppEvent> =
-            events.iter().filter(|event| matches!(event, AppEvent::Envelope { .. })).collect();
-        assert_eq!(envelopes.len(), 1, "огибающая считается ровно 1 раз на файл");
+        let envelopes: Vec<&AppEvent> = events
+            .iter()
+            .filter(|event| matches!(event, AppEvent::Envelope { .. }))
+            .collect();
+        assert_eq!(
+            envelopes.len(),
+            1,
+            "огибающая считается ровно 1 раз на файл"
+        );
         let Some(AppEvent::Envelope { path, envelope }) = envelopes.first() else {
             panic!("checked above");
         };
         assert!(path.to_string_lossy().ends_with("a.wav"));
         assert_eq!(envelope.left.len(), 8, "число колонок == columns");
-        assert_eq!(envelope.left, envelope.right, "моно-файл — оба канала одинаковы");
+        assert_eq!(
+            envelope.left, envelope.right,
+            "моно-файл — оба канала одинаковы"
+        );
         assert!(
             envelope.left.iter().all(|p| *p > 0.55 && *p <= 0.65),
             "пик колонки ≈ амплитуде: {:?}",

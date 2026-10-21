@@ -85,10 +85,20 @@ struct RunOutcome {
 
 /// Полный цикл на инжектируемых бэкендах — точка сборки и тестируемости:
 /// план (скан/скипы) → исполнение → markdown → консоль → публикация отчёта.
-fn assemble(config: &Config, smb: &dyn SmbOps, engine: &dyn EngineOps) -> Result<RunOutcome, AppError> {
+fn assemble(
+    config: &Config,
+    smb: &dyn SmbOps,
+    engine: &dyn EngineOps,
+) -> Result<RunOutcome, AppError> {
     let batch_plan = build_plan(config, smb)?;
-    let pipeline = Pipeline::new(smb, engine, config.remote_dir.clone(), config.local_dir.clone(), &config.output_format)
-        .with_dedup(!config.no_dedup);
+    let pipeline = Pipeline::new(
+        smb,
+        engine,
+        config.remote_dir.clone(),
+        config.local_dir.clone(),
+        &config.output_format,
+    )
+    .with_dedup(!config.no_dedup);
     let batch = pipeline.execute(&batch_plan)?;
     let skipped = Skipped {
         converted: batch_plan.skipped_converted.len(),
@@ -98,8 +108,18 @@ fn assemble(config: &Config, smb: &dyn SmbOps, engine: &dyn EngineOps) -> Result
     let now = SystemTime::now();
     let markdown = report::generate_markdown(&batch, &skipped, config, now);
     println!("{}", report::console_summary(&batch, &skipped));
-    let report_remote = report::publish(smb, &config.local_dir, &config.remote_dir, &report::report_name(now), &markdown)?;
-    Ok(RunOutcome { batch, skipped, report_remote })
+    let report_remote = report::publish(
+        smb,
+        &config.local_dir,
+        &config.remote_dir,
+        &report::report_name(now),
+        &markdown,
+    )?;
+    Ok(RunOutcome {
+        batch,
+        skipped,
+        report_remote,
+    })
 }
 
 /// Скан директории хранилища и план батча (скип `CONVERTED_*` и resume).
@@ -142,7 +162,10 @@ mod tests {
 
     impl InMemorySmb {
         fn new() -> Self {
-            Self { files: Mutex::new(HashMap::new()), dirs: Mutex::new(HashSet::new()) }
+            Self {
+                files: Mutex::new(HashMap::new()),
+                dirs: Mutex::new(HashSet::new()),
+            }
         }
 
         /// Сидирует файлы-заглушки в директории «шары».
@@ -187,30 +210,49 @@ mod tests {
                     is_dir: false,
                     size: bytes.len() as u64,
                 })
-                .chain(dirs.iter().filter(|d| d.parent() == Some(dir)).map(|d| SmbEntry {
-                    name: d.file_name().unwrap().to_string_lossy().into_owned(),
-                    is_dir: true,
-                    size: 0,
-                }))
+                .chain(
+                    dirs.iter()
+                        .filter(|d| d.parent() == Some(dir))
+                        .map(|d| SmbEntry {
+                            name: d.file_name().unwrap().to_string_lossy().into_owned(),
+                            is_dir: true,
+                            size: 0,
+                        }),
+                )
                 .collect();
             entries.sort_by(|a, b| a.name.cmp(&b.name));
             Ok(entries)
         }
 
         fn get(&self, remote: &Path, local: &Path) -> Result<(), AppError> {
-            let bytes = self.files.lock().unwrap().get(remote).cloned().ok_or_else(|| AppError::Smb {
-                operation: "get",
-                path: remote.to_path_buf(),
-                message: "not found in mock".to_string(),
-            })?;
+            let bytes = self
+                .files
+                .lock()
+                .unwrap()
+                .get(remote)
+                .cloned()
+                .ok_or_else(|| AppError::Smb {
+                    operation: "get",
+                    path: remote.to_path_buf(),
+                    message: "not found in mock".to_string(),
+                })?;
             if let Some(parent) = local.parent() {
-                fs::create_dir_all(parent).map_err(|source| AppError::Io { path: parent.to_path_buf(), source })?;
+                fs::create_dir_all(parent).map_err(|source| AppError::Io {
+                    path: parent.to_path_buf(),
+                    source,
+                })?;
             }
-            fs::write(local, bytes).map_err(|source| AppError::Io { path: local.to_path_buf(), source })
+            fs::write(local, bytes).map_err(|source| AppError::Io {
+                path: local.to_path_buf(),
+                source,
+            })
         }
 
         fn put(&self, local: &Path, remote: &Path) -> Result<(), AppError> {
-            let bytes = fs::read(local).map_err(|source| AppError::Io { path: local.to_path_buf(), source })?;
+            let bytes = fs::read(local).map_err(|source| AppError::Io {
+                path: local.to_path_buf(),
+                source,
+            })?;
             let mut files = self.files.lock().unwrap();
             let mut dirs = self.dirs.lock().unwrap();
             register_parents(&mut dirs, remote);
@@ -249,7 +291,8 @@ mod tests {
         }
 
         fn remote_exists(&self, path: &Path) -> Result<bool, AppError> {
-            Ok(self.files.lock().unwrap().contains_key(path) || self.dirs.lock().unwrap().contains(path))
+            Ok(self.files.lock().unwrap().contains_key(path)
+                || self.dirs.lock().unwrap().contains(path))
         }
     }
 
@@ -263,11 +306,17 @@ mod tests {
 
     impl StubEngine {
         fn ok() -> Self {
-            Self { fail_stem: None, called: Mutex::new(Vec::new()) }
+            Self {
+                fail_stem: None,
+                called: Mutex::new(Vec::new()),
+            }
         }
 
         fn failing_on(stem: &str) -> Self {
-            Self { fail_stem: Some(stem.to_string()), called: Mutex::new(Vec::new()) }
+            Self {
+                fail_stem: Some(stem.to_string()),
+                called: Mutex::new(Vec::new()),
+            }
         }
     }
 
@@ -281,7 +330,11 @@ mod tests {
             self.called.lock().unwrap().extend_from_slice(files);
             let (mut ok, mut failed) = (0u32, 0u32);
             for file in files {
-                let stem = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                let stem = file
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
                 if self.fail_stem.as_deref() == Some(stem.as_str()) {
                     failed += 1;
                     on_event(EngineEvent::FileError {
@@ -311,7 +364,13 @@ mod tests {
     fn stub_stem_paths(output_dir: &Path, base: &str) -> Vec<String> {
         EXPECTED_STEMS
             .iter()
-            .map(|stem| output_dir.join(base).join(format!("{stem}.flac")).to_string_lossy().into_owned())
+            .map(|stem| {
+                output_dir
+                    .join(base)
+                    .join(format!("{stem}.flac"))
+                    .to_string_lossy()
+                    .into_owned()
+            })
             .collect()
     }
 
@@ -353,7 +412,10 @@ mod tests {
 
         let outcome = assemble(&config, &smb, &StubEngine::ok()).expect("assemble must succeed");
 
-        assert_eq!((outcome.batch.total, outcome.batch.ok, outcome.batch.failed), (2, 2, 0));
+        assert_eq!(
+            (outcome.batch.total, outcome.batch.ok, outcome.batch.failed),
+            (2, 2, 0)
+        );
         assert_eq!(report::exit_code(&outcome.batch), 0);
         // CONVERTED_* проставлены, исходники ушли с «шары».
         assert!(smb.has_file(&remote.join("CONVERTED_a.wav")));
@@ -363,7 +425,10 @@ mod tests {
         // По 6 стемов на «удалённой» стороне в `<basename>/`.
         for base in ["a", "b"] {
             for stem in EXPECTED_STEMS {
-                assert!(smb.has_file(&remote.join(base).join(format!("{stem}.flac"))), "{base}/{stem}");
+                assert!(
+                    smb.has_file(&remote.join(base).join(format!("{stem}.flac"))),
+                    "{base}/{stem}"
+                );
             }
         }
         // Локальный cleanup: остался только отчёт.
@@ -372,7 +437,10 @@ mod tests {
         let local_report = local.join(outcome.report_remote.file_name().unwrap());
         let markdown = fs::read_to_string(&local_report).unwrap();
         assert!(markdown.contains("| Успешно | 2 |"), "{markdown}");
-        assert!(markdown.contains("`a.wav`") && markdown.contains("`b.wav`"), "{markdown}");
+        assert!(
+            markdown.contains("`a.wav`") && markdown.contains("`b.wav`"),
+            "{markdown}"
+        );
     }
 
     #[test]
@@ -387,9 +455,18 @@ mod tests {
         let engine = StubEngine::failing_on("a");
         let outcome = assemble(&config, &smb, &engine).unwrap();
 
-        assert!(engine.called.lock().unwrap().is_empty(), "processed files must not reach the engine");
-        assert_eq!((outcome.batch.total, outcome.batch.ok, outcome.batch.failed), (0, 0, 0));
-        assert_eq!(outcome.skipped.converted, 1, "renamed source is skipped as CONVERTED_*");
+        assert!(
+            engine.called.lock().unwrap().is_empty(),
+            "processed files must not reach the engine"
+        );
+        assert_eq!(
+            (outcome.batch.total, outcome.batch.ok, outcome.batch.failed),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            outcome.skipped.converted, 1,
+            "renamed source is skipped as CONVERTED_*"
+        );
         assert_eq!(outcome.skipped.resume, 0);
         assert_eq!(report::exit_code(&outcome.batch), 0);
     }
@@ -401,15 +478,24 @@ mod tests {
         let smb = InMemorySmb::new();
         smb.seed(&remote, &["a.wav"]);
         for stem in EXPECTED_STEMS {
-            smb.force_put(&remote.join("a").join(format!("{stem}.flac")), b"flac-bytes");
+            smb.force_put(
+                &remote.join("a").join(format!("{stem}.flac")),
+                b"flac-bytes",
+            );
         }
 
         let engine = StubEngine::failing_on("a");
         let outcome = assemble(&test_config(&local, &remote), &smb, &engine).unwrap();
 
-        assert!(engine.called.lock().unwrap().is_empty(), "complete stem set on the share = done");
+        assert!(
+            engine.called.lock().unwrap().is_empty(),
+            "complete stem set on the share = done"
+        );
         assert_eq!(outcome.skipped.resume, 1);
-        assert!(smb.has_file(&remote.join("a.wav")), "source stays untouched");
+        assert!(
+            smb.has_file(&remote.join("a.wav")),
+            "source stays untouched"
+        );
     }
 
     #[test]
@@ -421,7 +507,11 @@ mod tests {
 
         let outcome = assemble(&config, &smb, &StubEngine::failing_on("bad")).unwrap();
 
-        assert_eq!((outcome.batch.ok, outcome.batch.failed), (1, 1), "isolation: bad failed, good ok");
+        assert_eq!(
+            (outcome.batch.ok, outcome.batch.failed),
+            (1, 1),
+            "isolation: bad failed, good ok"
+        );
         assert_eq!(report::exit_code(&outcome.batch), 1);
         // Rename для failed НЕ вызван: исходник на месте, CONVERTED_ и стемов нет.
         assert!(smb.has_file(&remote.join("bad.wav")));
@@ -432,7 +522,8 @@ mod tests {
         // good прошёл весь цикл.
         assert!(smb.has_file(&remote.join("CONVERTED_good.wav")));
         // Отказ попал в отчёт.
-        let markdown = fs::read_to_string(local.join(outcome.report_remote.file_name().unwrap())).unwrap();
+        let markdown =
+            fs::read_to_string(local.join(outcome.report_remote.file_name().unwrap())).unwrap();
         assert!(markdown.contains("stub: corrupted wav"), "{markdown}");
     }
 
@@ -452,7 +543,10 @@ mod tests {
         for stem in EXPECTED_STEMS {
             assert!(remote.join("track").join(format!("{stem}.flac")).exists());
         }
-        assert!(first.report_remote.exists(), "report published into the local folder");
+        assert!(
+            first.report_remote.exists(),
+            "report published into the local folder"
+        );
 
         // Повторный прогон: всё скипнуто, движок не звался, код 0.
         let engine = StubEngine::failing_on("track");

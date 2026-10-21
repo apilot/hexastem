@@ -37,7 +37,10 @@ impl SmbEntry {
     /// .wav-файл (регистр расширения не важен; имя без точки — не .wav).
     pub fn is_wav(&self) -> bool {
         !self.is_dir
-            && self.name.rfind('.').is_some_and(|dot| self.name[dot + 1..].eq_ignore_ascii_case("wav"))
+            && self
+                .name
+                .rfind('.')
+                .is_some_and(|dot| self.name[dot + 1..].eq_ignore_ascii_case("wav"))
     }
 }
 
@@ -63,7 +66,11 @@ pub struct SmbClient {
 
 impl SmbClient {
     /// Продакшн-клиент: `/usr/bin/smbclient`, креды из файла и/или `SMB_*` env.
-    pub fn new(host: impl Into<String>, share: impl Into<String>, creds_file: Option<PathBuf>) -> Self {
+    pub fn new(
+        host: impl Into<String>,
+        share: impl Into<String>,
+        creds_file: Option<PathBuf>,
+    ) -> Self {
         Self {
             program: SMBCLIENT_BIN.to_string(),
             host: host.into(),
@@ -83,7 +90,11 @@ impl SmbClient {
 
     /// Только .wav-файлы директории (регистр расширения не важен).
     pub fn list_wav(&self, dir: &Path) -> Result<Vec<SmbEntry>, AppError> {
-        Ok(self.list(dir)?.into_iter().filter(SmbEntry::is_wav).collect())
+        Ok(self
+            .list(dir)?
+            .into_iter()
+            .filter(SmbEntry::is_wav)
+            .collect())
     }
 
     /// Скачивает удалённый файл в локальный путь; родительская локальная
@@ -120,8 +131,10 @@ impl SmbClient {
         if self.remote_exists(remote)? {
             return Ok(());
         }
-        let parent =
-            remote.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new(""));
+        let parent = remote
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new(""));
         let temp = parent.join(as_temp_name(remote)?);
         match self.run("mkdir", remote, &mkdir_command(&temp)?) {
             // Хвост упавшего прогона (temp существует) — не ошибка, rename ниже.
@@ -166,12 +179,20 @@ impl SmbClient {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        Ok(self.list(parent)?.iter().any(|entry| entry.name.eq_ignore_ascii_case(&name)))
+        Ok(self
+            .list(parent)?
+            .iter()
+            .any(|entry| entry.name.eq_ignore_ascii_case(&name)))
     }
 
     /// Запускает одну команду smbclient; ненулевой код выхода → `AppError::Smb`
     /// с декодом `NT_STATUS_*` или хвостом вывода.
-    fn run(&self, operation: &'static str, path: &Path, smb_command: &str) -> Result<String, AppError> {
+    fn run(
+        &self,
+        operation: &'static str,
+        path: &Path,
+        smb_command: &str,
+    ) -> Result<String, AppError> {
         let mut cmd = Command::new(&self.program);
         cmd.arg(service_arg(&self.host, &self.share));
         // -N запрещает интерактивный запрос пароля (иначе процесс зависнет);
@@ -231,7 +252,11 @@ fn real_execute(cmd: &mut Command) -> std::io::Result<Output> {
 fn auth_env_overrides() -> Vec<(String, String)> {
     [("SMB_USER", "USER"), ("SMB_PASS", "PASSWD")]
         .into_iter()
-        .filter_map(|(src, dst)| std::env::var(src).ok().map(|value| (dst.to_string(), value)))
+        .filter_map(|(src, dst)| {
+            std::env::var(src)
+                .ok()
+                .map(|value| (dst.to_string(), value))
+        })
         .collect()
 }
 
@@ -246,12 +271,20 @@ fn list_command(dir: &Path) -> Result<String, AppError> {
 
 /// Команда скачивания: `get <remote> <local>`.
 fn get_command(remote: &Path, local: &Path) -> Result<String, AppError> {
-    Ok(format!("get {} {}", quote(&path_str("get", remote)?), quote(&path_str("get", local)?)))
+    Ok(format!(
+        "get {} {}",
+        quote(&path_str("get", remote)?),
+        quote(&path_str("get", local)?)
+    ))
 }
 
 /// Команда заливки: `put <local> <remote>`.
 fn put_command(local: &Path, remote: &Path) -> Result<String, AppError> {
-    Ok(format!("put {} {}", quote(&path_str("put", local)?), quote(&path_str("put", remote)?)))
+    Ok(format!(
+        "put {} {}",
+        quote(&path_str("put", local)?),
+        quote(&path_str("put", remote)?)
+    ))
 }
 
 /// Команда создания директории: `mkdir <dir>`.
@@ -277,7 +310,11 @@ fn as_temp_name(remote: &Path) -> Result<String, AppError> {
 
 /// Команда переименования: `rename <from> <to>`.
 fn rename_command(from: &Path, to: &Path) -> Result<String, AppError> {
-    Ok(format!("rename {} {}", quote(&path_str("rename", from)?), quote(&path_str("rename", to)?)))
+    Ok(format!(
+        "rename {} {}",
+        quote(&path_str("rename", from)?),
+        quote(&path_str("rename", to)?)
+    ))
 }
 
 /// Оборачивает аргумент команды smbclient в двойные кавычки (пробелы в именах);
@@ -289,20 +326,25 @@ fn quote(value: &str) -> String {
 /// Путь как UTF-8 строка для подстановки в команду; иначе ошибка (молча
 /// потерять байты имени через lossy-конвертацию недопустимо).
 fn path_str(operation: &'static str, path: &Path) -> Result<String, AppError> {
-    path.to_str().map(str::to_string).ok_or_else(|| AppError::Smb {
-        operation,
-        path: path.to_path_buf(),
-        message: "path is not valid UTF-8".to_string(),
-    })
+    path.to_str()
+        .map(str::to_string)
+        .ok_or_else(|| AppError::Smb {
+            operation,
+            path: path.to_path_buf(),
+            message: "path is not valid UTF-8".to_string(),
+        })
 }
 
 /// Имя файла пути (последний компонент) как UTF-8 строка.
 fn file_name_str(path: &Path) -> Result<String, AppError> {
-    path.file_name().and_then(|name| name.to_str()).map(str::to_string).ok_or_else(|| AppError::Smb {
-        operation: "exists",
-        path: path.to_path_buf(),
-        message: "path has no valid UTF-8 file name".to_string(),
-    })
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_string)
+        .ok_or_else(|| AppError::Smb {
+            operation: "exists",
+            path: path.to_path_buf(),
+            message: "path has no valid UTF-8 file name".to_string(),
+        })
 }
 
 /// Разбор листинга `ls`: `<имя> <атрибуты> <размер> <дата из 5 токенов>`.
@@ -320,14 +362,21 @@ fn parse_ls_line(line: &str) -> Option<SmbEntry> {
     }
     let size = tokens[tokens.len() - 6].parse::<u64>().ok()?;
     let attrs = tokens[tokens.len() - 7];
-    if !attrs.chars().all(|c| matches!(c, 'D' | 'A' | 'H' | 'N' | 'R' | 'S')) {
+    if !attrs
+        .chars()
+        .all(|c| matches!(c, 'D' | 'A' | 'H' | 'N' | 'R' | 'S'))
+    {
         return None;
     }
     let name = tokens[..tokens.len() - 7].join(" ");
     if name == "." || name == ".." {
         return None;
     }
-    Some(SmbEntry { name, is_dir: attrs.contains('D'), size })
+    Some(SmbEntry {
+        name,
+        is_dir: attrs.contains('D'),
+        size,
+    })
 }
 
 /// Первый код `NT_STATUS_*` в выводе smbclient (ошибки уходят и в stdout).
@@ -354,9 +403,9 @@ fn describe_nt_status(code: &str) -> &'static str {
         | "NT_STATUS_OBJECT_NAME_INVALID" => "object not found",
         "NT_STATUS_ACCESS_DENIED" => "access denied (check credentials and permissions)",
         "NT_STATUS_LOGON_FAILURE" => "logon failure (bad credentials)",
-        "NT_STATUS_CONNECTION_REFUSED" | "NT_STATUS_BAD_NETWORK_NAME" | "NT_STATUS_HOST_UNREACHABLE" => {
-            "connection failed (check host and share)"
-        }
+        "NT_STATUS_CONNECTION_REFUSED"
+        | "NT_STATUS_BAD_NETWORK_NAME"
+        | "NT_STATUS_HOST_UNREACHABLE" => "connection failed (check host and share)",
         "NT_STATUS_OBJECT_NAME_COLLISION" => "target name already exists",
         "NT_STATUS_SHARING_VIOLATION" => "file is locked by another client",
         _ => "smb operation failed",
@@ -379,7 +428,11 @@ fn nt_status_error(operation: &'static str, path: &Path, output: &Output) -> App
             None => format!("killed by signal: {}", tail(&text, OUTPUT_TAIL_CHARS)),
         },
     };
-    AppError::Smb { operation, path: path.to_path_buf(), message }
+    AppError::Smb {
+        operation,
+        path: path.to_path_buf(),
+        message,
+    }
 }
 
 /// Последние `max` символов текста (границы символов не ломаются).
@@ -448,9 +501,20 @@ NT_STATUS_ACCESS_DENIED listing \\*
 
     /// Фиксирует вызов команды, не запуская ничего.
     fn captured(cmd: &Command) -> Captured {
-        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        let smb_command = args.iter().position(|a| a == "-c").and_then(|i| args.get(i + 1)).cloned();
-        Captured { program: cmd.get_program().to_string_lossy().into_owned(), args, smb_command }
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let smb_command = args
+            .iter()
+            .position(|a| a == "-c")
+            .and_then(|i| args.get(i + 1))
+            .cloned();
+        Captured {
+            program: cmd.get_program().to_string_lossy().into_owned(),
+            args,
+            smb_command,
+        }
     }
 
     /// Output с заданным кодом выхода (unix wait-status) и stdout.
@@ -497,7 +561,12 @@ NT_STATUS_ACCESS_DENIED listing \\*
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(
             names,
-            ["kirtan morning session.wav", "Hare Krishna - full mix.WAV", "notes.txt", "nested recordings"]
+            [
+                "kirtan morning session.wav",
+                "Hare Krishna - full mix.WAV",
+                "notes.txt",
+                "nested recordings"
+            ]
         );
         assert_eq!(entries[0].size, 52_428_800);
         assert_eq!(entries[1].size, 1_234_567);
@@ -520,8 +589,14 @@ NT_STATUS_ACCESS_DENIED listing \\*
 
     #[test]
     fn find_nt_status_extracts_code() {
-        assert_eq!(find_nt_status("oops NT_STATUS_ACCESS_DENIED listing \\*"), Some("NT_STATUS_ACCESS_DENIED"));
-        assert_eq!(find_nt_status("code NT_STATUS_OBJECT_NAME_NOT_FOUND."), Some("NT_STATUS_OBJECT_NAME_NOT_FOUND"));
+        assert_eq!(
+            find_nt_status("oops NT_STATUS_ACCESS_DENIED listing \\*"),
+            Some("NT_STATUS_ACCESS_DENIED")
+        );
+        assert_eq!(
+            find_nt_status("code NT_STATUS_OBJECT_NAME_NOT_FOUND."),
+            Some("NT_STATUS_OBJECT_NAME_NOT_FOUND")
+        );
         assert_eq!(find_nt_status("plain failure"), None);
     }
 
@@ -536,15 +611,24 @@ NT_STATUS_ACCESS_DENIED listing \\*
         ];
         for (code, expected) in cases {
             let message = format!("{code}: {}", describe_nt_status(code));
-            assert!(message.contains(expected), "`{message}` must mention `{expected}`");
+            assert!(
+                message.contains(expected),
+                "`{message}` must mention `{expected}`"
+            );
         }
     }
 
     #[test]
     fn non_zero_exit_maps_to_app_error_with_nt_status() {
-        let err = nt_status_error("list", Path::new("d"), &output_exit(1, "NT_STATUS_ACCESS_DENIED for '\\*'\n"));
+        let err = nt_status_error(
+            "list",
+            Path::new("d"),
+            &output_exit(1, "NT_STATUS_ACCESS_DENIED for '\\*'\n"),
+        );
         match err {
-            AppError::Smb { operation, message, .. } => {
+            AppError::Smb {
+                operation, message, ..
+            } => {
                 assert_eq!(operation, "list");
                 assert!(message.contains("NT_STATUS_ACCESS_DENIED"), "{message}");
                 assert!(message.contains("access denied"), "{message}");
@@ -555,7 +639,11 @@ NT_STATUS_ACCESS_DENIED listing \\*
 
     #[test]
     fn non_zero_exit_without_nt_status_includes_tail() {
-        let err = nt_status_error("get", Path::new("f"), &output_exit(2, "session setup failed\n"));
+        let err = nt_status_error(
+            "get",
+            Path::new("f"),
+            &output_exit(2, "session setup failed\n"),
+        );
         assert!(err.to_string().contains("exit code 2"), "{err}");
         assert!(err.to_string().contains("session setup failed"), "{err}");
     }
@@ -572,7 +660,10 @@ NT_STATUS_ACCESS_DENIED listing \\*
     fn list_command_uses_cd_and_ls() {
         assert_eq!(list_command(Path::new(".")).unwrap(), "ls");
         assert_eq!(list_command(Path::new("")).unwrap(), "ls");
-        assert_eq!(list_command(Path::new("recordings 2024")).unwrap(), "cd \"recordings 2024\"; ls");
+        assert_eq!(
+            list_command(Path::new("recordings 2024")).unwrap(),
+            "cd \"recordings 2024\"; ls"
+        );
     }
 
     #[test]
@@ -580,10 +671,15 @@ NT_STATUS_ACCESS_DENIED listing \\*
         let get = get_command(Path::new("a b.wav"), Path::new("/tmp/w/one.wav")).unwrap();
         assert_eq!(get, "get \"a b.wav\" \"/tmp/w/one.wav\"");
 
-        let put = put_command(Path::new("/tmp/w/one.flac"), Path::new("song/stems/one.flac")).unwrap();
+        let put = put_command(
+            Path::new("/tmp/w/one.flac"),
+            Path::new("song/stems/one.flac"),
+        )
+        .unwrap();
         assert_eq!(put, "put \"/tmp/w/one.flac\" \"song/stems/one.flac\"");
 
-        let rename = rename_command(Path::new("song.wav"), Path::new("CONVERTED_song.wav")).unwrap();
+        let rename =
+            rename_command(Path::new("song.wav"), Path::new("CONVERTED_song.wav")).unwrap();
         assert_eq!(rename, "rename \"song.wav\" \"CONVERTED_song.wav\"");
     }
 
@@ -608,7 +704,10 @@ NT_STATUS_ACCESS_DENIED listing \\*
         let (plain, plain_log) = fake_client(|_| ok_listing(EMPTY_DIR));
         plain.list(Path::new(".")).unwrap();
         assert!(
-            plain_log.lock().expect("lock")[0].args.iter().any(|a| a == "-N"),
+            plain_log.lock().expect("lock")[0]
+                .args
+                .iter()
+                .any(|a| a == "-N"),
             "no password source → -N must guard against interactive hang"
         );
 
@@ -617,13 +716,19 @@ NT_STATUS_ACCESS_DENIED listing \\*
         let mut with_creds = with_creds;
         with_creds.creds_file = Some(PathBuf::from("/run/secrets/smb"));
         with_creds.list(Path::new(".")).unwrap();
-        assert!(!creds_log.lock().expect("lock")[0].args.iter().any(|a| a == "-N"));
+        assert!(!creds_log.lock().expect("lock")[0]
+            .args
+            .iter()
+            .any(|a| a == "-N"));
 
         let (with_env, env_log) = fake_client(|_| ok_listing(EMPTY_DIR));
         let mut with_env = with_env;
         with_env.env_overrides = vec![("PASSWD".to_string(), String::new())];
         with_env.list(Path::new(".")).unwrap();
-        assert!(!env_log.lock().expect("lock")[0].args.iter().any(|a| a == "-N"));
+        assert!(!env_log.lock().expect("lock")[0]
+            .args
+            .iter()
+            .any(|a| a == "-N"));
     }
 
     #[test]
@@ -636,9 +741,15 @@ NT_STATUS_ACCESS_DENIED listing \\*
 
         let captured = &log.lock().expect("lock")[0];
         assert_eq!(captured.program, "/usr/bin/smbclient");
-        assert!(captured.args.iter().any(|a| a == "--authentication-file=/run/secrets/smb"));
+        assert!(captured
+            .args
+            .iter()
+            .any(|a| a == "--authentication-file=/run/secrets/smb"));
         // Никаких кредов в argv: логин/пароль есть только в файле.
-        assert!(!captured.args.iter().any(|a| a.contains("password") || a.contains("username")));
+        assert!(!captured
+            .args
+            .iter()
+            .any(|a| a.contains("password") || a.contains("username")));
     }
 
     // --- поведение операций на фикстурах (сеть не нужна) --------------------
@@ -650,7 +761,10 @@ NT_STATUS_ACCESS_DENIED listing \\*
         let entries = client.list(Path::new("recordings")).unwrap();
 
         assert_eq!(entries.len(), 4);
-        assert_eq!(log.lock().expect("lock")[0].smb_command.as_deref(), Some("cd \"recordings\"; ls"));
+        assert_eq!(
+            log.lock().expect("lock")[0].smb_command.as_deref(),
+            Some("cd \"recordings\"; ls")
+        );
     }
 
     #[test]
@@ -660,15 +774,24 @@ NT_STATUS_ACCESS_DENIED listing \\*
         let wavs = client.list_wav(Path::new(".")).unwrap();
 
         let names: Vec<&str> = wavs.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, ["kirtan morning session.wav", "Hare Krishna - full mix.WAV"]);
+        assert_eq!(
+            names,
+            ["kirtan morning session.wav", "Hare Krishna - full mix.WAV"]
+        );
     }
 
     #[test]
     fn nt_status_failure_bubbles_as_app_error() {
-        let (client, _) =
-            fake_client(|_| Ok(output_exit(1, "NT_STATUS_OBJECT_NAME_NOT_FOUND opening remote file\n")));
+        let (client, _) = fake_client(|_| {
+            Ok(output_exit(
+                1,
+                "NT_STATUS_OBJECT_NAME_NOT_FOUND opening remote file\n",
+            ))
+        });
 
-        let err = client.get(Path::new("nope.wav"), Path::new("/tmp/w/nope.wav")).expect_err("must fail");
+        let err = client
+            .get(Path::new("nope.wav"), Path::new("/tmp/w/nope.wav"))
+            .expect_err("must fail");
 
         assert!(err.to_string().contains("object not found"), "{err}");
     }
@@ -694,18 +817,27 @@ NT_STATUS_ACCESS_DENIED listing \\*
         assert!(err.to_string().contains("already exists"), "{err}");
         let ran = log.lock().expect("lock");
         assert_eq!(ran.len(), 1, "only the existence listing may run");
-        assert_eq!(ran[0].smb_command.as_deref(), Some("ls"), "target at share root → root listing");
+        assert_eq!(
+            ran[0].smb_command.as_deref(),
+            Some("ls"),
+            "target at share root → root listing"
+        );
     }
 
     #[test]
     fn rename_runs_when_target_absent() {
         let (client, log) = fake_client(|_| ok_listing(LISTING));
 
-        client.rename(Path::new("a.wav"), Path::new("CONVERTED_a.wav")).unwrap();
+        client
+            .rename(Path::new("a.wav"), Path::new("CONVERTED_a.wav"))
+            .unwrap();
 
         let ran = log.lock().expect("lock");
         assert_eq!(ran.len(), 2);
-        assert_eq!(ran[1].smb_command.as_deref(), Some("rename \"a.wav\" \"CONVERTED_a.wav\""));
+        assert_eq!(
+            ran[1].smb_command.as_deref(),
+            Some("rename \"a.wav\" \"CONVERTED_a.wav\"")
+        );
     }
 
     #[test]
@@ -744,11 +876,17 @@ NT_STATUS_ACCESS_DENIED listing \\*
             _ => ok_listing(EMPTY_DIR), // exists-листинг: финал отсутствует
         });
 
-        client.create_dir(Path::new("stems/kirtan morning")).unwrap();
+        client
+            .create_dir(Path::new("stems/kirtan morning"))
+            .unwrap();
 
         let ran = log.lock().expect("lock");
         assert_eq!(ran.len(), 3, "exists-листинг, mkdir temp, rename → финал");
-        assert_eq!(ran[0].smb_command.as_deref(), Some("cd \"stems\"; ls"), "листинг родителя");
+        assert_eq!(
+            ran[0].smb_command.as_deref(),
+            Some("cd \"stems\"; ls"),
+            "листинг родителя"
+        );
         let temp = as_temp_of(ran[1].smb_command.as_deref().expect("mkdir"));
         assert_eq!(
             ran[1].smb_command.as_deref(),
@@ -770,7 +908,11 @@ NT_STATUS_ACCESS_DENIED listing \\*
 
         assert_eq!(a, slash, "хвостовой слэш не меняет temp-имя");
         assert_ne!(a, other, "разные пути → разные temp-имена");
-        assert_eq!(as_temp_name(Path::new("stems/kirtan morning")).unwrap(), a, "детерминизм");
+        assert_eq!(
+            as_temp_name(Path::new("stems/kirtan morning")).unwrap(),
+            a,
+            "детерминизм"
+        );
         assert_eq!(a.len(), 11);
         assert!(a.starts_with("as_") && a[3..].bytes().all(|c| c.is_ascii_hexdigit()));
     }
@@ -779,7 +921,9 @@ NT_STATUS_ACCESS_DENIED listing \\*
     fn create_dir_final_already_exists_is_early_ok_without_mkdir() {
         let (client, log) = fake_client(|_| ok_listing(LISTING)); // есть "nested recordings"
 
-        client.create_dir(Path::new("nested recordings")).expect("идемпотентность");
+        client
+            .create_dir(Path::new("nested recordings"))
+            .expect("идемпотентность");
 
         let ran = log.lock().expect("lock");
         assert_eq!(ran.len(), 1, "только exists-листинг");
@@ -790,41 +934,66 @@ NT_STATUS_ACCESS_DENIED listing \\*
     fn create_dir_mkdir_collision_is_ok_and_rename_still_runs() {
         // Хвост упавшего прогона: temp-директория уже существует.
         let (client, log) = fake_client(|cap| match cap.smb_command.as_deref() {
-            Some(c) if c.starts_with("mkdir") => {
-                Ok(output_exit(1, "NT_STATUS_OBJECT_NAME_COLLISION making remote directory\n"))
-            }
+            Some(c) if c.starts_with("mkdir") => Ok(output_exit(
+                1,
+                "NT_STATUS_OBJECT_NAME_COLLISION making remote directory\n",
+            )),
             Some(c) if c.starts_with("rename") => ok_listing(""),
             _ => ok_listing(EMPTY_DIR),
         });
 
-        client.create_dir(Path::new("stems/a")).expect("COLLISION на temp — не ошибка");
+        client
+            .create_dir(Path::new("stems/a"))
+            .expect("COLLISION на temp — не ошибка");
 
         let ran = log.lock().expect("lock");
-        assert_eq!(ran.len(), 3, "rename выполняется и после COLLISION на mkdir");
-        assert!(ran[2].smb_command.as_deref().unwrap_or_default().starts_with("rename"));
+        assert_eq!(
+            ran.len(),
+            3,
+            "rename выполняется и после COLLISION на mkdir"
+        );
+        assert!(ran[2]
+            .smb_command
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("rename"));
     }
 
     #[test]
     fn create_dir_rename_target_exists_maps_to_ok() {
         // Финал появился между exists-проверкой и rename (повтор/гонка).
         let (client, log) = fake_client(|cap| match cap.smb_command.as_deref() {
-            Some(c) if c.starts_with("rename") => {
-                Ok(output_exit(1, "NT_STATUS_OBJECT_NAME_COLLISION renaming files\n"))
-            }
+            Some(c) if c.starts_with("rename") => Ok(output_exit(
+                1,
+                "NT_STATUS_OBJECT_NAME_COLLISION renaming files\n",
+            )),
             Some(c) if c.starts_with("mkdir") => ok_listing(""),
             _ => ok_listing(EMPTY_DIR),
         });
 
-        client.create_dir(Path::new("stems/a")).expect("финал уже существует → Ok");
+        client
+            .create_dir(Path::new("stems/a"))
+            .expect("финал уже существует → Ok");
 
-        assert_eq!(log.lock().expect("lock").len(), 3, "mkdir был, отказ rename погашен");
+        assert_eq!(
+            log.lock().expect("lock").len(),
+            3,
+            "mkdir был, отказ rename погашен"
+        );
     }
 
     #[test]
     fn create_dir_other_nt_status_maps_to_error_with_code() {
-        let (client, _) = fake_client(|_| Ok(output_exit(1, "NT_STATUS_ACCESS_DENIED making remote directory\n")));
+        let (client, _) = fake_client(|_| {
+            Ok(output_exit(
+                1,
+                "NT_STATUS_ACCESS_DENIED making remote directory\n",
+            ))
+        });
 
-        let err = client.create_dir(Path::new("stems/a")).expect_err("must fail");
+        let err = client
+            .create_dir(Path::new("stems/a"))
+            .expect_err("must fail");
 
         assert!(err.to_string().contains("NT_STATUS_ACCESS_DENIED"), "{err}");
     }

@@ -62,7 +62,10 @@ fn inverse_matches_pytorch_ref_audio() {
                 .collect();
             let mut out = vec![0.0f32; 176_400];
             stft.inverse(&real, &imag, &mut out).expect("inverse ok");
-            let d = max_abs_diff(&out, r.ref_audio.slice(s![0, stem, c, ..]).as_slice().unwrap());
+            let d = max_abs_diff(
+                &out,
+                r.ref_audio.slice(s![0, stem, c, ..]).as_slice().unwrap(),
+            );
             eprintln!("inverse stem {stem} ch{c}: max abs diff = {d:.3e}");
             assert!(d < TOL, "stem {stem} ch{c}: ref_audio max abs diff = {d}");
         }

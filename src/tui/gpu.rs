@@ -19,7 +19,7 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
-use tokio::time::{MissedTickBehavior, timeout};
+use tokio::time::{timeout, MissedTickBehavior};
 
 /// Период опроса nvidia-smi (решение владельца: 2 с).
 pub const GPU_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -93,10 +93,13 @@ async fn poll_loop(tx: UnboundedSender<GpuEvent>, period: Duration) {
 
 /// Один async-опрос: нет бинарника / exit≠0 / таймаут → `None`.
 async fn query_async() -> Option<GpuInfo> {
-    let output = timeout(QUERY_TIMEOUT, Command::new(NVIDIA_SMI).args(NVIDIA_SMI_ARGS).output())
-        .await
-        .ok()?
-        .ok()?;
+    let output = timeout(
+        QUERY_TIMEOUT,
+        Command::new(NVIDIA_SMI).args(NVIDIA_SMI_ARGS).output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
     decode_output(&output.status, &output.stdout)
 }
 
@@ -109,7 +112,10 @@ pub fn query_once() -> Option<GpuInfo> {
 /// Опрос указанной программы: инъекция точки входа позволяет тестировать
 /// graceful-ветки (нет бинарника / exit≠0) без манипуляций с PATH.
 fn query_program(program: &str) -> Option<GpuInfo> {
-    let output = std::process::Command::new(program).args(NVIDIA_SMI_ARGS).output().ok()?;
+    let output = std::process::Command::new(program)
+        .args(NVIDIA_SMI_ARGS)
+        .output()
+        .ok()?;
     decode_output(&output.status, &output.stdout)
 }
 
@@ -280,7 +286,10 @@ mod tests {
         // Дроп приёмника (quit) → отправка фейлится → цикл завершается сам.
         drop(rx);
         let stopped = tokio::time::timeout(Duration::from_secs(5), handle).await;
-        assert!(stopped.is_ok(), "поллер не завершился после дропа приёмника");
+        assert!(
+            stopped.is_ok(),
+            "поллер не завершился после дропа приёмника"
+        );
     }
 
     #[tokio::test]

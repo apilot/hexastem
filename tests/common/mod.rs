@@ -20,7 +20,10 @@ pub fn reference_missing() -> bool {
     if p.exists() {
         return false;
     }
-    eprintln!("SKIP: {} not found (скачай с HF elicwhite/bs-roformer-sw-6stem-onnx)", p.display());
+    eprintln!(
+        "SKIP: {} not found (скачай с HF elicwhite/bs-roformer-sw-6stem-onnx)",
+        p.display()
+    );
     true
 }
 
@@ -53,7 +56,9 @@ impl Reference {
             out_spec_real: npz.by_name::<OwnedRepr<f32>, Ix5>("out_spec_real")?,
             out_spec_imag: npz.by_name::<OwnedRepr<f32>, Ix5>("out_spec_imag")?,
             ref_audio: npz.by_name::<OwnedRepr<f32>, Ix4>("ref_audio")?,
-            samples: npz.by_name::<OwnedRepr<i64>, ndarray::Ix0>("samples")?.into_scalar(),
+            samples: npz
+                .by_name::<OwnedRepr<i64>, ndarray::Ix0>("samples")?
+                .into_scalar(),
         })
     }
 }

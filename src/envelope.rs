@@ -64,15 +64,23 @@ pub fn stereo_envelope_from_reader<R: Read + Seek>(
     let Some(info) = parse_wav(reader) else {
         return Err(EnvelopeError::NotPcm);
     };
-    let mut envelope =
-        StereoEnvelope { left: vec![0.0_f32; columns], right: vec![0.0_f32; columns] };
+    let mut envelope = StereoEnvelope {
+        left: vec![0.0_f32; columns],
+        right: vec![0.0_f32; columns],
+    };
     let channels = usize::from(info.channels);
     reader.seek(SeekFrom::Start(info.data_offset))?;
     let (mut raw, mut samples) = (Vec::new(), Vec::new());
     let (mut frame, mut left) = (0_u64, info.frames);
     while left > 0 {
         let frames = (READ_BLOCK_SECS * u64::from(info.sample_rate)).min(left);
-        read_samples(reader, frames * info.block_align(), info.bits, &mut raw, &mut samples)?;
+        read_samples(
+            reader,
+            frames * info.block_align(),
+            info.bits,
+            &mut raw,
+            &mut samples,
+        )?;
         left -= frames;
         // Канал 0 → L, канал 1 → R (многоканальные: front L/R); моно —
         // один канал в обе стороны. Колонка — равномерное распределение
@@ -105,7 +113,8 @@ mod tests {
 
     /// Уникальная локальная директория теста (параллельные не пересекаются).
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("hexastem_envelope_{}_{tag}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("hexastem_envelope_{}_{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
         dir
@@ -136,7 +145,11 @@ mod tests {
         let envelope = stereo_envelope_from_reader(&mut Cursor::new(bytes), 16).expect("valid wav");
 
         assert_eq!(envelope.left.len(), 16);
-        assert!(envelope.left.iter().chain(&envelope.right).all(|p| *p == 0.0));
+        assert!(envelope
+            .left
+            .iter()
+            .chain(&envelope.right)
+            .all(|p| *p == 0.0));
     }
 
     #[test]
@@ -206,20 +219,28 @@ mod tests {
     fn missing_file_is_io_error() {
         let path = temp_dir("missing").join("nope.wav");
 
-        assert!(matches!(wav_stereo_envelope(&path, 8), Err(EnvelopeError::Io(_))));
+        assert!(matches!(
+            wav_stereo_envelope(&path, 8),
+            Err(EnvelopeError::Io(_))
+        ));
     }
 
     /// Асимметричный стерео-файл: пики L и R различаются и попадают в свои
     /// каналы (суть стерео-огибающей — прежняя mono-max семантика ушла).
     #[test]
     fn asymmetric_stereo_separates_channel_peaks() {
-        let stereo: Vec<f32> = [0.2_f32, 0.8].iter().cycle().take(8_000 * 2).copied().collect();
+        let stereo: Vec<f32> = [0.2_f32, 0.8]
+            .iter()
+            .cycle()
+            .take(8_000 * 2)
+            .copied()
+            .collect();
         let bytes = wav_fix::encode_wav(8_000, 16, 2, &stereo);
 
         let envelope = stereo_envelope_from_reader(&mut Cursor::new(bytes), 4).expect("valid wav");
 
         for peak in &envelope.left {
-            assert_close(*peak, 0.2,);
+            assert_close(*peak, 0.2);
         }
         for peak in &envelope.right {
             assert_close(*peak, 0.8);
@@ -244,7 +265,11 @@ mod tests {
 
         let envelope = stereo_envelope_from_reader(&mut Cursor::new(bytes), 0).unwrap();
 
-        assert_eq!(envelope, StereoEnvelope::default(), "пустые каналы, без паники");
+        assert_eq!(
+            envelope,
+            StereoEnvelope::default(),
+            "пустые каналы, без паники"
+        );
     }
 
     #[test]
@@ -270,13 +295,19 @@ mod tests {
     #[test]
     fn uneven_frames_fill_every_column() {
         // 10 фреймов на 3 колонки: остаток распределяется, пустых колонок нет.
-        let samples: Vec<f32> = (0..10).map(|i| if i % 2 == 0 { 0.5 } else { -0.5 }).collect();
+        let samples: Vec<f32> = (0..10)
+            .map(|i| if i % 2 == 0 { 0.5 } else { -0.5 })
+            .collect();
         let bytes = wav_fix::encode_wav(8_000, 16, 1, &samples);
 
         let envelope = stereo_envelope_from_reader(&mut Cursor::new(bytes), 3).expect("valid wav");
 
         assert_eq!(envelope.left.len(), 3);
-        assert!(envelope.left.iter().all(|p| *p > 0.4), "все колонки заполнены: {:?}", envelope.left);
+        assert!(
+            envelope.left.iter().all(|p| *p > 0.4),
+            "все колонки заполнены: {:?}",
+            envelope.left
+        );
     }
 
     /// Большой файл считается в spawn_blocking и не блокирует async-рантайм:
@@ -305,7 +336,10 @@ mod tests {
         let mut ticks = 0_u32;
         while !task.is_finished() {
             let _ = tx.send(());
-            if tokio::time::timeout(Duration::from_millis(1), rx.recv()).await.is_ok() {
+            if tokio::time::timeout(Duration::from_millis(1), rx.recv())
+                .await
+                .is_ok()
+            {
                 ticks += 1;
             }
         }

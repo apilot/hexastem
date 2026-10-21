@@ -19,7 +19,12 @@ pub fn chunk_signal(samples: &[f32]) -> Vec<Vec<f32>> {
         return Vec::new();
     }
     // Эталон (pipeline.js:67): numSegments = max(1, ceil((N - OVERLAP) / STEP)).
-    let num_segments = 1.max(samples.len().saturating_sub(OVERLAP_SAMPLES).div_ceil(STEP_SAMPLES));
+    let num_segments = 1.max(
+        samples
+            .len()
+            .saturating_sub(OVERLAP_SAMPLES)
+            .div_ceil(STEP_SAMPLES),
+    );
     let mut chunks = Vec::with_capacity(num_segments);
     for seg in 0..num_segments {
         let start = seg * STEP_SAMPLES;
@@ -173,10 +178,7 @@ mod tests {
         let merged = merge_chunks(&chunks, n).expect("валидный merge");
         assert_eq!(merged.len(), n);
         for (i, (a, b)) in merged.iter().zip(&samples).enumerate() {
-            assert!(
-                (a - b).abs() < 1e-6,
-                "pos {i}: merged {a} vs source {b}"
-            );
+            assert!((a - b).abs() < 1e-6, "pos {i}: merged {a} vs source {b}");
         }
     }
 
@@ -184,12 +186,18 @@ mod tests {
     fn merge_rejects_wrong_chunk_length() {
         let bad = vec![vec![0.0f32; CHUNK_SAMPLES], vec![0.0f32; CHUNK_SAMPLES - 1]];
         let err = merge_chunks(&bad, CHUNK_SAMPLES).expect_err("длина чанка неверна");
-        assert!(matches!(err, AppError::Dsp(_)), "ожидалась Dsp-ошибка: {err:?}");
+        assert!(
+            matches!(err, AppError::Dsp(_)),
+            "ожидалась Dsp-ошибка: {err:?}"
+        );
     }
 
     #[test]
     fn merge_rejects_empty_chunks() {
         let err = merge_chunks(&[], 100).expect_err("пустой список чанков");
-        assert!(matches!(err, AppError::Dsp(_)), "ожидалась Dsp-ошибка: {err:?}");
+        assert!(
+            matches!(err, AppError::Dsp(_)),
+            "ожидалась Dsp-ошибка: {err:?}"
+        );
     }
 }

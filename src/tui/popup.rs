@@ -21,8 +21,8 @@
 
 use crossterm::event::KeyCode;
 
-use ratatui::layout::Rect;
 use ratatui::layout::Position;
+use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
@@ -99,7 +99,13 @@ pub fn render_popup(frame: &mut Frame, area: Rect, view: &PopupView, t: &Theme, 
         if y >= inner.y + inner.height {
             break;
         }
-        frame.render_widget(Paragraph::new(line.clone()), Rect { height: 1, ..strip_y(inner, y) });
+        frame.render_widget(
+            Paragraph::new(line.clone()),
+            Rect {
+                height: 1,
+                ..strip_y(inner, y)
+            },
+        );
     }
     if let Some(position) = cursor_position(inner, view) {
         frame.set_cursor_position(position);
@@ -107,7 +113,12 @@ pub fn render_popup(frame: &mut Frame, area: Rect, view: &PopupView, t: &Theme, 
 }
 
 fn strip_y(inner: Rect, y: u16) -> Rect {
-    Rect { x: inner.x, y, width: inner.width, height: 1 }
+    Rect {
+        x: inner.x,
+        y,
+        width: inner.width,
+        height: 1,
+    }
 }
 
 /// Строки попапа: поля, пустая строка (или статус SMB/GVFS-paste), статус
@@ -246,10 +257,13 @@ fn toggle_row(
 fn status_row(validation: &ValidationStatus, t: &Theme, tr: &StrTable) -> Line<'static> {
     match validation {
         ValidationStatus::Idle => Line::default(),
-        ValidationStatus::Checking => Line::from(Span::styled(tr.checking_dirs.to_string(), accent(t))),
-        ValidationStatus::Ok { wav_count } if *wav_count > 0 => {
-            Line::from(Span::styled((tr.validation_ok)(*wav_count), Style::new().fg(t.ok)))
+        ValidationStatus::Checking => {
+            Line::from(Span::styled(tr.checking_dirs.to_string(), accent(t)))
         }
+        ValidationStatus::Ok { wav_count } if *wav_count > 0 => Line::from(Span::styled(
+            (tr.validation_ok)(*wav_count),
+            Style::new().fg(t.ok),
+        )),
         ValidationStatus::Ok { .. } => {
             Line::from(Span::styled(tr.validation_ok_zero.to_string(), filled(t)))
         }
@@ -316,16 +330,27 @@ mod tests {
     /// Рендер попапа в TestBackend: текст буфера + терминал для проверок ячеек.
     fn render_popup_frame(width: u16, height: u16, view: &PopupView) -> Terminal<TestBackend> {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|frame| render_popup(frame, frame.area(), view, t(), tr())).unwrap();
+        terminal
+            .draw(|frame| render_popup(frame, frame.area(), view, t(), tr()))
+            .unwrap();
         terminal
     }
 
     fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
-        terminal.backend().buffer().content().iter().map(|cell| cell.symbol()).collect()
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
     }
 
     fn field(value: &str) -> TextFieldView {
-        TextFieldView { value: value.into(), cursor: value.chars().count() }
+        TextFieldView {
+            value: value.into(),
+            cursor: value.chars().count(),
+        }
     }
 
     /// Попап с заполненными полями (фокус — Remote dir).
@@ -390,7 +415,9 @@ mod tests {
     fn status_row_shows_checking_ok_and_error() {
         let mut checking = view();
         checking.validation = ValidationStatus::Checking;
-        assert!(buffer_text(&render_popup_frame(100, 30, &checking)).contains("проверка директорий…"));
+        assert!(
+            buffer_text(&render_popup_frame(100, 30, &checking)).contains("проверка директорий…")
+        );
 
         let mut failed = view();
         failed.validation = ValidationStatus::Failed {
@@ -448,9 +475,15 @@ mod tests {
         // Remote dir — 3-я строка контента: inner.y = 10 (попап с y=9) + 2.
         let remote_value_x = (16 + LABEL_WIDTH + 1) as u16;
         let remote_cell = terminal.backend().buffer()[(remote_value_x, 12)].clone();
-        assert!(remote_cell.modifier.contains(Modifier::REVERSED), "фокус подсвечен");
+        assert!(
+            remote_cell.modifier.contains(Modifier::REVERSED),
+            "фокус подсвечен"
+        );
         let host_cell = terminal.backend().buffer()[(remote_value_x, 10)].clone();
-        assert!(!host_cell.modifier.contains(Modifier::REVERSED), "не-фокус без реверса");
+        assert!(
+            !host_cell.modifier.contains(Modifier::REVERSED),
+            "не-фокус без реверса"
+        );
     }
 
     /// Обязательные поля помечены `*` по режиму (SMB — все четыре, локальный
@@ -458,18 +491,34 @@ mod tests {
     #[test]
     fn required_marks_follow_mode_and_legend_is_in_hints() {
         let text = buffer_text(&render_popup_frame(100, 30, &view()));
-        for label in ["Хост:*", "Шара:*", "Исходная папка:*", "Рабочая папка:*"] {
+        for label in ["Хост:*", "Шара:*", "Исходная папка:*", "Рабочая папка:*"]
+        {
             assert!(text.contains(label), "{label}: {text}");
         }
-        assert!(text.contains("* — обязательные поля"), "легенда в подсказках: {text}");
+        assert!(
+            text.contains("* — обязательные поля"),
+            "легенда в подсказках: {text}"
+        );
 
         let mut local = view();
         local.local_mode = true;
         let text = buffer_text(&render_popup_frame(100, 30, &local));
-        assert!(text.contains("Исходная папка:*"), "исходная обязательна: {text}");
-        assert!(text.contains("Рабочая папка:*"), "рабочая обязательна: {text}");
-        assert!(!text.contains("Хост:*"), "хост в локальном режиме не обязателен: {text}");
-        assert!(!text.contains("Шара:*"), "шара в локальном режиме не обязательна: {text}");
+        assert!(
+            text.contains("Исходная папка:*"),
+            "исходная обязательна: {text}"
+        );
+        assert!(
+            text.contains("Рабочая папка:*"),
+            "рабочая обязательна: {text}"
+        );
+        assert!(
+            !text.contains("Хост:*"),
+            "хост в локальном режиме не обязателен: {text}"
+        );
+        assert!(
+            !text.contains("Шара:*"),
+            "шара в локальном режиме не обязательна: {text}"
+        );
     }
 
     /// Поле, привязанное к ошибке, красное целиком (лейбл и значение —
@@ -510,14 +559,18 @@ mod tests {
         let mut toggles = view();
         toggles.focus = Focus::Dedup;
         let mut terminal = render_popup_frame(100, 30, &toggles);
-        assert_eq!(terminal.backend_mut().get_cursor_position().unwrap(), Position::ORIGIN);
+        assert_eq!(
+            terminal.backend_mut().get_cursor_position().unwrap(),
+            Position::ORIGIN
+        );
     }
 
     #[test]
     fn long_value_scrolls_so_cursor_stays_visible() {
         // Уникальные голова/хвост: повторяющаяся середина не годится для
         // проверки «начала за левым краем» (паттерн самоподобен).
-        let long = format!("голова-уникальная/{}", "/very/long/".repeat(10)) + "хвост-уникальный.wav";
+        let long =
+            format!("голова-уникальная/{}", "/very/long/".repeat(10)) + "хвост-уникальный.wav";
         let mut scrolled = view();
         scrolled.remote_dir = field(&long);
         let terminal = render_popup_frame(100, 30, &scrolled);
@@ -535,7 +588,10 @@ mod tests {
             files: Vec::new(),
             selected: None,
             details: None,
-            footer: FooterView { summary: String::new(), theme_name: String::new() },
+            footer: FooterView {
+                summary: String::new(),
+                theme_name: String::new(),
+            },
             ..Default::default()
         };
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
@@ -566,7 +622,13 @@ mod tests {
         assert_eq!(visible, "def", "окно показывает хвост до курсора");
         assert_eq!(cursor, 3, "курсор в последней колонке окна");
 
-        let (_, cursor) = visible_value(&TextFieldView { value: "abcdef".into(), cursor: 1 }, 4);
+        let (_, cursor) = visible_value(
+            &TextFieldView {
+                value: "abcdef".into(),
+                cursor: 1,
+            },
+            4,
+        );
         assert_eq!(cursor, 1, "курсор в начале — окно от начала");
     }
 

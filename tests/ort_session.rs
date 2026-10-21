@@ -36,8 +36,8 @@ fn model_path() -> Option<PathBuf> {
         let p = PathBuf::from(from_env);
         return p.is_file().then_some(p);
     }
-    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(".models/onnx/bs_roformer_sw_6stem_fp32.onnx");
+    let p =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(".models/onnx/bs_roformer_sw_6stem_fp32.onnx");
     p.is_file().then_some(p)
 }
 

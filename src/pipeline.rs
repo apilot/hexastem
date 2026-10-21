@@ -178,7 +178,12 @@ pub struct BatchPlan {
 /// и `DUPLICATE_*`, скип уже обработанного (resume: у файла есть
 /// `<basename>/` со всеми 6 стемами). Проверка resume идёт через
 /// инжектируемый `smb` — тестируется на моке.
-pub fn plan(entries: &[SmbEntry], smb: &dyn SmbOps, remote_dir: &Path, stem_ext: &str) -> Result<BatchPlan, AppError> {
+pub fn plan(
+    entries: &[SmbEntry],
+    smb: &dyn SmbOps,
+    remote_dir: &Path,
+    stem_ext: &str,
+) -> Result<BatchPlan, AppError> {
     let mut batch = BatchPlan::default();
     for entry in entries.iter().filter(|e| e.is_wav()) {
         if entry.name.starts_with(CONVERTED_PREFIX) {
@@ -196,7 +201,12 @@ pub fn plan(entries: &[SmbEntry], smb: &dyn SmbOps, remote_dir: &Path, stem_ext:
 
 /// Resume: на NAS есть директория `<basename>/` со всеми 6 стемами.
 /// Отсутствие директории — нормальный «не обработан», а не ошибка.
-fn resume_done(smb: &dyn SmbOps, remote_dir: &Path, basename: &str, stem_ext: &str) -> Result<bool, AppError> {
+fn resume_done(
+    smb: &dyn SmbOps,
+    remote_dir: &Path,
+    basename: &str,
+    stem_ext: &str,
+) -> Result<bool, AppError> {
     let stems_dir = remote_dir.join(basename);
     if !smb.remote_exists(&stems_dir)? {
         return Ok(false);
@@ -208,7 +218,9 @@ fn resume_done(smb: &dyn SmbOps, remote_dir: &Path, basename: &str, stem_ext: &s
 fn has_all_stems(entries: &[SmbEntry], stem_ext: &str) -> bool {
     EXPECTED_STEMS.iter().all(|stem| {
         let expected = format!("{stem}.{stem_ext}");
-        entries.iter().any(|e| !e.is_dir && e.name.eq_ignore_ascii_case(&expected))
+        entries
+            .iter()
+            .any(|e| !e.is_dir && e.name.eq_ignore_ascii_case(&expected))
     })
 }
 
@@ -245,7 +257,12 @@ pub struct FileResult {
 
 impl FileResult {
     fn failed(name: impl Into<String>, error: impl Into<String>, elapsed: Duration) -> Self {
-        Self { name: name.into(), status: FileStatus::Failed, error: Some(error.into()), elapsed }
+        Self {
+            name: name.into(),
+            status: FileStatus::Failed,
+            error: Some(error.into()),
+            elapsed,
+        }
     }
 }
 
@@ -275,9 +292,19 @@ pub fn summarize(results: Vec<FileResult>, started: Instant) -> BatchResult {
 
 /// Агрегация с итогом дедупликации. Дубли — не отказ: `failed` считает
 /// только [`FileStatus::Failed`], exit code дедупликация не меняет.
-pub fn summarize_with_dedup(results: Vec<FileResult>, dedup: DedupSummary, started: Instant) -> BatchResult {
-    let ok = results.iter().filter(|r| r.status == FileStatus::Ok).count();
-    let failed = results.iter().filter(|r| r.status == FileStatus::Failed).count();
+pub fn summarize_with_dedup(
+    results: Vec<FileResult>,
+    dedup: DedupSummary,
+    started: Instant,
+) -> BatchResult {
+    let ok = results
+        .iter()
+        .filter(|r| r.status == FileStatus::Ok)
+        .count();
+    let failed = results
+        .iter()
+        .filter(|r| r.status == FileStatus::Failed)
+        .count();
     BatchResult {
         total: results.len(),
         ok,
@@ -317,7 +344,14 @@ impl<'a> Pipeline<'a> {
         local_dir: PathBuf,
         stem_ext: &str,
     ) -> Self {
-        Self { smb, engine, remote_dir, local_dir, stem_ext: stem_ext.to_string(), dedup: true }
+        Self {
+            smb,
+            engine,
+            remote_dir,
+            local_dir,
+            stem_ext: stem_ext.to_string(),
+            dedup: true,
+        }
     }
 
     /// Включить/выключить дедупликацию (флаг `--no-dedup` выключает).
@@ -345,7 +379,10 @@ impl<'a> Pipeline<'a> {
         let pairs = self.finalize_duplicates(&pass, &results);
         Ok(summarize_with_dedup(
             results,
-            DedupSummary { pairs, unparseable: pass.unparseable },
+            DedupSummary {
+                pairs,
+                unparseable: pass.unparseable,
+            },
             started,
         ))
     }
@@ -359,8 +396,15 @@ impl<'a> Pipeline<'a> {
             let started = Instant::now();
             let local = self.local_dir.join(&entry.name);
             match self.smb.get(&self.remote_dir.join(&entry.name), &local) {
-                Ok(()) => downloaded.push(Downloaded { name: entry.name.clone(), local }),
-                Err(err) => failed.push(FileResult::failed(entry.name.clone(), err.to_string(), started.elapsed())),
+                Ok(()) => downloaded.push(Downloaded {
+                    name: entry.name.clone(),
+                    local,
+                }),
+                Err(err) => failed.push(FileResult::failed(
+                    entry.name.clone(),
+                    err.to_string(),
+                    started.elapsed(),
+                )),
             }
         }
         (downloaded, failed)
@@ -382,7 +426,11 @@ impl<'a> Pipeline<'a> {
                     let error = engine_error
                         .clone()
                         .unwrap_or_else(|| "engine produced no completion event".to_string());
-                    results.push(FileResult::failed(entry.name.clone(), error, Duration::ZERO));
+                    results.push(FileResult::failed(
+                        entry.name.clone(),
+                        error,
+                        Duration::ZERO,
+                    ));
                 }
             }
         }
@@ -390,12 +438,18 @@ impl<'a> Pipeline<'a> {
 
     /// Прогон движка с разбором событий; возвращает текст батчевой ошибки
     /// (spawn/крах), если движок отчитался ею.
-    fn run_engine(&self, files: &[PathBuf], done: &mut HashMap<String, FileResult>) -> Option<String> {
+    fn run_engine(
+        &self,
+        files: &[PathBuf],
+        done: &mut HashMap<String, FileResult>,
+    ) -> Option<String> {
         let mut on_event = |event: EngineEvent| match event {
             // `[engine]`-строки печатает сам движок (stderr-sink):
             // CLI — в терминал, TUI — в общий канал событий (таб Log).
             // Device — событие шапки TUI, пайплайн не использует.
-            EngineEvent::Progress { .. } | EngineEvent::BatchDone { .. } | EngineEvent::Device { .. } => {}
+            EngineEvent::Progress { .. }
+            | EngineEvent::BatchDone { .. }
+            | EngineEvent::Device { .. } => {}
             EngineEvent::FileDone { file, stems, .. } => {
                 let result = self.finalize_separated(&file, &stems);
                 done.insert(file, result);
@@ -405,7 +459,10 @@ impl<'a> Pipeline<'a> {
                 done.insert(file, FileResult::failed(name, error, Duration::ZERO));
             }
         };
-        self.engine.separate_batch(files, &self.local_dir, &mut on_event).err().map(|err| err.to_string())
+        self.engine
+            .separate_batch(files, &self.local_dir, &mut on_event)
+            .err()
+            .map(|err| err.to_string())
     }
 
     /// Пост-обработка разделённого файла: upload → rename → cleanup.
@@ -426,7 +483,12 @@ impl<'a> Pipeline<'a> {
     /// Заливка всех стемов → rename `CONVERTED_*` → локальный cleanup.
     /// Инвариант: rename ТОЛЬКО после успешной заливки всех 6 стемов —
     /// любой сбой раньше оставляет исходник на NAS нетронутым.
-    fn upload_rename_cleanup(&self, name: &str, local_file: &str, stems: &[String]) -> Result<(), String> {
+    fn upload_rename_cleanup(
+        &self,
+        name: &str,
+        local_file: &str,
+        stems: &[String],
+    ) -> Result<(), String> {
         let stem_dir = self.remote_dir.join(stem_dir_name(name));
         let uploads = stem_uploads(stems, &stem_dir)?;
         // smbclient `put` не создаёт промежуточных директорий: без этого на
@@ -437,7 +499,9 @@ impl<'a> Pipeline<'a> {
             .create_dir(&stem_dir)
             .map_err(|err| format!("create dir `{}`: {err}", stem_dir.display()))?;
         for (local, remote) in uploads {
-            self.smb.put(&local, &remote).map_err(|err| format!("upload `{}`: {err}", remote.display()))?;
+            self.smb
+                .put(&local, &remote)
+                .map_err(|err| format!("upload `{}`: {err}", remote.display()))?;
         }
         let converted = self.remote_dir.join(converted_name(name));
         self.smb
@@ -502,7 +566,11 @@ struct DedupPass {
 impl DedupPass {
     /// Стадия выключена/нечего сравнивать: всё идёт движку как есть.
     fn passthrough(downloaded: &[Downloaded]) -> Self {
-        Self { worklist: downloaded.to_vec(), pending: Vec::new(), unparseable: Vec::new() }
+        Self {
+            worklist: downloaded.to_vec(),
+            pending: Vec::new(),
+            unparseable: Vec::new(),
+        }
     }
 }
 
@@ -521,7 +589,9 @@ impl<'a> Pipeline<'a> {
             let local = downloaded[dup.duplicate_idx].local.clone();
             results.push(FileResult {
                 name: dup.duplicate.clone(),
-                status: FileStatus::Duplicate { kept: dup.kept.clone() },
+                status: FileStatus::Duplicate {
+                    kept: dup.kept.clone(),
+                },
                 error: None,
                 elapsed: Duration::ZERO,
             });
@@ -535,7 +605,11 @@ impl<'a> Pipeline<'a> {
             .filter(|(i, _)| !dup_indexes.contains(i))
             .map(|(_, d)| d.clone())
             .collect();
-        DedupPass { worklist, pending, unparseable }
+        DedupPass {
+            worklist,
+            pending,
+            unparseable,
+        }
     }
 
     /// Rename дубля `DUPLICATE_<имя>` на NAS строго после `Ok` его хранителя;
@@ -544,9 +618,14 @@ impl<'a> Pipeline<'a> {
         pass.pending
             .iter()
             .map(|dup| {
-                let keeper_ok = results.iter().any(|r| r.name == dup.kept && r.status == FileStatus::Ok);
+                let keeper_ok = results
+                    .iter()
+                    .any(|r| r.name == dup.kept && r.status == FileStatus::Ok);
                 let (renamed, rename_error) = if keeper_ok {
-                    match self.rename_on_nas(&dup.duplicate, &format!("{DUPLICATE_PREFIX}{}", dup.duplicate)) {
+                    match self.rename_on_nas(
+                        &dup.duplicate,
+                        &format!("{DUPLICATE_PREFIX}{}", dup.duplicate),
+                    ) {
                         Ok(()) => (true, None),
                         Err(err) => (false, Some(err.to_string())),
                     }
@@ -572,7 +651,10 @@ impl<'a> Pipeline<'a> {
 
     /// Переименование на шаре (имена внутри `remote_dir`).
     fn rename_on_nas(&self, from_name: &str, to_name: &str) -> Result<(), AppError> {
-        self.smb.rename(&self.remote_dir.join(from_name), &self.remote_dir.join(to_name))
+        self.smb.rename(
+            &self.remote_dir.join(from_name),
+            &self.remote_dir.join(to_name),
+        )
     }
 }
 
@@ -601,7 +683,10 @@ fn resolve_duplicates(
     let mut groups: HashMap<(u64, u64), Vec<usize>> = HashMap::new();
     for (i, analysis) in analyses.iter().enumerate() {
         if let Some(a) = analysis {
-            groups.entry((a.info.data_size, a.info.frames)).or_default().push(i);
+            groups
+                .entry((a.info.data_size, a.info.frames))
+                .or_default()
+                .push(i);
         }
     }
     // Детерминизм отчёта: группы в порядке первого вхождения.
@@ -629,15 +714,22 @@ fn resolve_duplicates(
 
 /// Пары (локальный стем → удалённый `<basename>/<имя>`); число стемов —
 /// инвариант: отклонение означает отказ ДО любых заливок.
-fn stem_uploads(stems: &[String], remote_stem_dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+fn stem_uploads(
+    stems: &[String],
+    remote_stem_dir: &Path,
+) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     if stems.len() != EXPECTED_STEM_COUNT {
-        return Err(format!("engine returned {} stems, expected {EXPECTED_STEM_COUNT}", stems.len()));
+        return Err(format!(
+            "engine returned {} stems, expected {EXPECTED_STEM_COUNT}",
+            stems.len()
+        ));
     }
     stems
         .iter()
         .map(|stem| {
-            let file_name =
-                Path::new(stem).file_name().ok_or_else(|| format!("stem path has no file name: `{stem}`"))?;
+            let file_name = Path::new(stem)
+                .file_name()
+                .ok_or_else(|| format!("stem path has no file name: `{stem}`"))?;
             Ok((PathBuf::from(stem), remote_stem_dir.join(file_name)))
         })
         .collect()
@@ -662,7 +754,10 @@ fn stem_dir_name(name: &str) -> &str {
 
 /// Последний компонент пути как строка (иначе — вход как есть).
 fn file_name_of(path: &str) -> &str {
-    Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path)
+    Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(path)
 }
 
 /// `song.wav` → `CONVERTED_song.wav`.
@@ -721,8 +816,10 @@ mod tests {
         }
 
         fn with_dir(mut self, dir: &str, names: &[&str]) -> Self {
-            self.dirs
-                .insert(PathBuf::from(dir), names.iter().map(|n| file_entry(n)).collect());
+            self.dirs.insert(
+                PathBuf::from(dir),
+                names.iter().map(|n| file_entry(n)).collect(),
+            );
             self
         }
 
@@ -764,7 +861,10 @@ mod tests {
 
     impl SmbOps for MockSmb {
         fn list(&self, dir: &Path) -> Result<Vec<SmbEntry>, AppError> {
-            self.calls.lock().expect("lock").push(SmbCall::List(dir.display().to_string()));
+            self.calls
+                .lock()
+                .expect("lock")
+                .push(SmbCall::List(dir.display().to_string()));
             self.dirs.get(dir).cloned().ok_or_else(|| AppError::Smb {
                 operation: "list",
                 path: dir.to_path_buf(),
@@ -773,7 +873,10 @@ mod tests {
         }
 
         fn get(&self, remote: &Path, local: &Path) -> Result<(), AppError> {
-            self.calls.lock().expect("lock").push(SmbCall::Get(remote.display().to_string(), local.display().to_string()));
+            self.calls.lock().expect("lock").push(SmbCall::Get(
+                remote.display().to_string(),
+                local.display().to_string(),
+            ));
             if self.fail_get.contains(remote) {
                 return Err(AppError::Smb {
                     operation: "get",
@@ -794,7 +897,10 @@ mod tests {
         }
 
         fn put(&self, local: &Path, remote: &Path) -> Result<(), AppError> {
-            self.calls.lock().expect("lock").push(SmbCall::Put(local.display().to_string(), remote.display().to_string()));
+            self.calls.lock().expect("lock").push(SmbCall::Put(
+                local.display().to_string(),
+                remote.display().to_string(),
+            ));
             if self.fail_put.contains(remote) {
                 return Err(AppError::Smb {
                     operation: "put",
@@ -806,7 +912,10 @@ mod tests {
         }
 
         fn create_dir(&self, dir: &Path) -> Result<(), AppError> {
-            self.calls.lock().expect("lock").push(SmbCall::CreateDir(dir.display().to_string()));
+            self.calls
+                .lock()
+                .expect("lock")
+                .push(SmbCall::CreateDir(dir.display().to_string()));
             if self.fail_create_dir.contains(dir) {
                 return Err(AppError::Smb {
                     operation: "mkdir",
@@ -818,7 +927,10 @@ mod tests {
         }
 
         fn rename(&self, from: &Path, to: &Path) -> Result<(), AppError> {
-            self.calls.lock().expect("lock").push(SmbCall::Rename(from.display().to_string(), to.display().to_string()));
+            self.calls.lock().expect("lock").push(SmbCall::Rename(
+                from.display().to_string(),
+                to.display().to_string(),
+            ));
             if self.fail_rename {
                 return Err(AppError::Smb {
                     operation: "rename",
@@ -830,7 +942,10 @@ mod tests {
         }
 
         fn remote_exists(&self, path: &Path) -> Result<bool, AppError> {
-            self.calls.lock().expect("lock").push(SmbCall::Exists(path.display().to_string()));
+            self.calls
+                .lock()
+                .expect("lock")
+                .push(SmbCall::Exists(path.display().to_string()));
             Ok(self.exists.contains(path))
         }
     }
@@ -845,7 +960,11 @@ mod tests {
 
     impl MockEngine {
         fn new(events: Vec<EngineEvent>) -> Self {
-            Self { calls: Mutex::new(Vec::new()), events, fail: false }
+            Self {
+                calls: Mutex::new(Vec::new()),
+                events,
+                fail: false,
+            }
         }
 
         fn failing() -> Self {
@@ -855,7 +974,12 @@ mod tests {
         }
 
         fn called_files(&self) -> Vec<PathBuf> {
-            self.calls.lock().expect("lock").iter().flat_map(|(files, _)| files.clone()).collect()
+            self.calls
+                .lock()
+                .expect("lock")
+                .iter()
+                .flat_map(|(files, _)| files.clone())
+                .collect()
         }
     }
 
@@ -897,7 +1021,8 @@ mod tests {
     /// Уникальная локальная рабочая директория теста (параллельные тесты не
     /// пересекаются; повторный запуск стартует с чистой).
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("hexastem_pipeline_{}_{tag}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("hexastem_pipeline_{}_{tag}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -909,7 +1034,13 @@ mod tests {
     fn stem_paths(local_dir: &Path, base: &str) -> Vec<String> {
         EXPECTED_STEMS
             .iter()
-            .map(|s| local_dir.join(base).join(format!("{s}.{EXT}")).to_string_lossy().into_owned())
+            .map(|s| {
+                local_dir
+                    .join(base)
+                    .join(format!("{s}.{EXT}"))
+                    .to_string_lossy()
+                    .into_owned()
+            })
             .collect()
     }
 
@@ -930,12 +1061,21 @@ mod tests {
         }
     }
 
-    fn pipeline<'a>(smb: &'a MockSmb, engine: &'a MockEngine, remote: &str, local: &Path) -> Pipeline<'a> {
+    fn pipeline<'a>(
+        smb: &'a MockSmb,
+        engine: &'a MockEngine,
+        remote: &str,
+        local: &Path,
+    ) -> Pipeline<'a> {
         Pipeline::new(smb, engine, PathBuf::from(remote), local.to_path_buf(), EXT)
     }
 
     fn file_entry(name: &str) -> SmbEntry {
-        SmbEntry { name: name.to_string(), is_dir: false, size: 1 }
+        SmbEntry {
+            name: name.to_string(),
+            is_dir: false,
+            size: 1,
+        }
     }
 
     fn wav_entry(name: &str) -> SmbEntry {
@@ -973,12 +1113,23 @@ mod tests {
             wav_entry("a.wav"),
             wav_entry("CONVERTED_b.wav"),
             file_entry("notes.txt"),
-            SmbEntry { name: "nested".to_string(), is_dir: true, size: 0 },
+            SmbEntry {
+                name: "nested".to_string(),
+                is_dir: true,
+                size: 0,
+            },
         ];
 
         let batch = plan(&entries, &smb, Path::new("/remote"), EXT).unwrap();
 
-        assert_eq!(batch.pending.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["a.wav"]);
+        assert_eq!(
+            batch
+                .pending
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            ["a.wav"]
+        );
         assert_eq!(batch.skipped_converted, ["CONVERTED_b.wav"]);
         assert!(batch.skipped_done.is_empty());
         // Из сетевых запросов — только resume-проверка кандидата (remote_exists).
@@ -989,16 +1140,43 @@ mod tests {
     fn plan_resume_skips_only_complete_stem_sets() {
         let smb = MockSmb::new()
             .with_exists("/remote/done")
-            .with_dir("/remote/done", &["vocals.flac", "drums.flac", "bass.flac", "guitar.flac", "piano.flac", "other.flac"])
+            .with_dir(
+                "/remote/done",
+                &[
+                    "vocals.flac",
+                    "drums.flac",
+                    "bass.flac",
+                    "guitar.flac",
+                    "piano.flac",
+                    "other.flac",
+                ],
+            )
             .with_exists("/remote/half")
-            .with_dir("/remote/half", &["vocals.flac", "drums.flac", "bass.flac", "guitar.flac", "piano.flac"]);
-        let entries = vec![wav_entry("done.wav"), wav_entry("half.wav"), wav_entry("todo.wav")];
+            .with_dir(
+                "/remote/half",
+                &[
+                    "vocals.flac",
+                    "drums.flac",
+                    "bass.flac",
+                    "guitar.flac",
+                    "piano.flac",
+                ],
+            );
+        let entries = vec![
+            wav_entry("done.wav"),
+            wav_entry("half.wav"),
+            wav_entry("todo.wav"),
+        ];
 
         let batch = plan(&entries, &smb, Path::new("/remote"), EXT).unwrap();
 
         assert_eq!(batch.skipped_done, ["done.wav"], "6 of 6 stems = done");
         assert_eq!(
-            batch.pending.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            batch
+                .pending
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
             ["half.wav", "todo.wav"],
             "partial stems and missing dir = pending"
         );
@@ -1009,17 +1187,26 @@ mod tests {
         // Боевой кейс «...unnamed place .WAV» (пробел перед расширением):
         // resume-проверка обязана найти существующую директорию по имени
         // без хвостового пробела — тому же, под которым заливаются стемы.
-        let smb = MockSmb::new()
-            .with_exists("/remote/name")
-            .with_dir(
-                "/remote/name",
-                &["vocals.flac", "drums.flac", "bass.flac", "guitar.flac", "piano.flac", "other.flac"],
-            );
+        let smb = MockSmb::new().with_exists("/remote/name").with_dir(
+            "/remote/name",
+            &[
+                "vocals.flac",
+                "drums.flac",
+                "bass.flac",
+                "guitar.flac",
+                "piano.flac",
+                "other.flac",
+            ],
+        );
         let entries = vec![wav_entry("name .WAV")];
 
         let batch = plan(&entries, &smb, Path::new("/remote"), EXT).unwrap();
 
-        assert_eq!(batch.skipped_done, ["name .WAV"], "trim-имя нашло готовую директорию");
+        assert_eq!(
+            batch.skipped_done,
+            ["name .WAV"],
+            "trim-имя нашло готовую директорию"
+        );
         assert_eq!(
             smb.calls(),
             vec![
@@ -1057,7 +1244,11 @@ mod tests {
         assert_eq!((result.total, result.ok, result.failed), (1, 1, 0));
         assert_eq!(engine.called_files(), vec![local.join("a.wav")]);
         let calls = smb.calls();
-        assert_eq!(calls[0], SmbCall::List("/remote".to_string()), "run starts with the directory listing");
+        assert_eq!(
+            calls[0],
+            SmbCall::List("/remote".to_string()),
+            "run starts with the directory listing"
+        );
         let gets: Vec<_> = calls
             .iter()
             .filter(|c| matches!(c, SmbCall::Get(..)))
@@ -1065,16 +1256,27 @@ mod tests {
             .collect();
         assert_eq!(
             gets,
-            vec![SmbCall::Get("/remote/a.wav".to_string(), local.join("a.wav").display().to_string())]
+            vec![SmbCall::Get(
+                "/remote/a.wav".to_string(),
+                local.join("a.wav").display().to_string()
+            )]
         );
         // 6 заливок в `<basename>/` на шаре.
         let uploads = puts(&calls);
         assert_eq!(uploads.len(), 6);
-        assert!(uploads.iter().all(|(_, remote)| remote.starts_with("/remote/a/")), "{uploads:?}");
+        assert!(
+            uploads
+                .iter()
+                .all(|(_, remote)| remote.starts_with("/remote/a/")),
+            "{uploads:?}"
+        );
         // Rename ровно один, последняя операция, целевое имя CONVERTED_*.
         assert_eq!(
             calls.last(),
-            Some(&SmbCall::Rename("/remote/a.wav".to_string(), "/remote/CONVERTED_a.wav".to_string()))
+            Some(&SmbCall::Rename(
+                "/remote/a.wav".to_string(),
+                "/remote/CONVERTED_a.wav".to_string()
+            ))
         );
         assert_eq!(renames(&calls).len(), 1);
         // Локальный cleanup: исходник и стемы удалены.
@@ -1102,17 +1304,25 @@ mod tests {
         let uploads = puts(&calls);
         assert_eq!(uploads.len(), 6);
         assert!(
-            uploads.iter().all(|(_, remote)| remote.starts_with("/remote/name/")),
+            uploads
+                .iter()
+                .all(|(_, remote)| remote.starts_with("/remote/name/")),
             "uploads go to the trimmed dir: {uploads:?}"
         );
         // Исходник переименовывается по своему полному имени — без trim.
         assert_eq!(
             renames(&calls),
-            vec![("/remote/name .WAV".to_string(), "/remote/CONVERTED_name .WAV".to_string())]
+            vec![(
+                "/remote/name .WAV".to_string(),
+                "/remote/CONVERTED_name .WAV".to_string()
+            )]
         );
         // Локальный cleanup — по сырой раскладке движка («name »).
         assert!(!local.join("name .WAV").exists(), "source cleaned up");
-        assert!(!local.join("name ").exists(), "local stems dir (raw stem) cleaned up");
+        assert!(
+            !local.join("name ").exists(),
+            "local stems dir (raw stem) cleaned up"
+        );
     }
 
     #[test]
@@ -1121,18 +1331,32 @@ mod tests {
         let smb = MockSmb::new()
             .with_dir("/remote", &["a.wav", "b.wav"])
             .failing_put("/remote/a/other.flac");
-        let engine = MockEngine::new(vec![done_event(&local, "a.wav"), done_event(&local, "b.wav")]);
+        let engine = MockEngine::new(vec![
+            done_event(&local, "a.wav"),
+            done_event(&local, "b.wav"),
+        ]);
 
         let result = pipeline(&smb, &engine, "/remote", &local).run().unwrap();
 
-        assert_eq!((result.ok, result.failed), (1, 1), "isolation: a failed, b succeeded");
+        assert_eq!(
+            (result.ok, result.failed),
+            (1, 1),
+            "isolation: a failed, b succeeded"
+        );
         let failed = result.results.iter().find(|r| r.name == "a.wav").unwrap();
         assert_eq!(failed.status, FileStatus::Failed);
-        assert!(failed.error.as_deref().unwrap_or_default().contains("upload"));
+        assert!(failed
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("upload"));
         // Инвариант: rename выполнен только для b — у a заливка неполная.
         assert_eq!(
             renames(&smb.calls()),
-            vec![("/remote/b.wav".to_string(), "/remote/CONVERTED_b.wav".to_string())]
+            vec![(
+                "/remote/b.wav".to_string(),
+                "/remote/CONVERTED_b.wav".to_string()
+            )]
         );
     }
 
@@ -1146,9 +1370,14 @@ mod tests {
 
         assert_eq!(result.ok, 1);
         let calls = smb.calls();
-        let first_put =
-            calls.iter().position(|c| matches!(c, SmbCall::Put(..))).expect("stems uploaded");
-        assert!(first_put >= 1, "listing must precede uploads; calls: {calls:?}");
+        let first_put = calls
+            .iter()
+            .position(|c| matches!(c, SmbCall::Put(..)))
+            .expect("stems uploaded");
+        assert!(
+            first_put >= 1,
+            "listing must precede uploads; calls: {calls:?}"
+        );
         assert_eq!(
             calls.get(first_put - 1),
             Some(&SmbCall::CreateDir("/remote/a".to_string())),
@@ -1159,24 +1388,39 @@ mod tests {
     #[test]
     fn failed_create_dir_fails_file_without_any_put_or_rename() {
         let local = temp_dir("mkdir_fail");
-        let smb = MockSmb::new().with_dir("/remote", &["a.wav"]).failing_create_dir("/remote/a");
+        let smb = MockSmb::new()
+            .with_dir("/remote", &["a.wav"])
+            .failing_create_dir("/remote/a");
         let engine = MockEngine::new(vec![done_event(&local, "a.wav")]);
 
         let result = pipeline(&smb, &engine, "/remote", &local).run().unwrap();
 
         assert_eq!(result.failed, 1);
-        let failed = result.results.iter().find(|r| r.name == "a.wav").expect("result");
+        let failed = result
+            .results
+            .iter()
+            .find(|r| r.name == "a.wav")
+            .expect("result");
         assert_eq!(failed.status, FileStatus::Failed);
         assert!(
-            failed.error.as_deref().unwrap_or_default().contains("create dir"),
+            failed
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("create dir"),
             "{failed:?}"
         );
         let calls = smb.calls();
         assert!(
-            calls.iter().all(|c| !matches!(c, SmbCall::Put(..) | SmbCall::Rename(..))),
+            calls
+                .iter()
+                .all(|c| !matches!(c, SmbCall::Put(..) | SmbCall::Rename(..))),
             "invariant: no uploads and no rename when create_dir fails: {calls:?}"
         );
-        assert!(renames(&calls).is_empty(), "source must not be renamed to CONVERTED_");
+        assert!(
+            renames(&calls).is_empty(),
+            "source must not be renamed to CONVERTED_"
+        );
     }
 
     #[test]
@@ -1185,14 +1429,24 @@ mod tests {
         let smb = MockSmb::new()
             .with_dir("/remote", &["a.wav", "b.wav"])
             .failing_create_dir("/remote/a");
-        let engine = MockEngine::new(vec![done_event(&local, "a.wav"), done_event(&local, "b.wav")]);
+        let engine = MockEngine::new(vec![
+            done_event(&local, "a.wav"),
+            done_event(&local, "b.wav"),
+        ]);
 
         let result = pipeline(&smb, &engine, "/remote", &local).run().unwrap();
 
-        assert_eq!((result.ok, result.failed), (1, 1), "isolation: a failed, b succeeded");
+        assert_eq!(
+            (result.ok, result.failed),
+            (1, 1),
+            "isolation: a failed, b succeeded"
+        );
         assert_eq!(
             renames(&smb.calls()),
-            vec![("/remote/b.wav".to_string(), "/remote/CONVERTED_b.wav".to_string())]
+            vec![(
+                "/remote/b.wav".to_string(),
+                "/remote/CONVERTED_b.wav".to_string()
+            )]
         );
     }
 
@@ -1203,18 +1457,34 @@ mod tests {
         let short = EngineEvent::FileDone {
             file: local.join("a.wav").to_string_lossy().into_owned(),
             stems: vec![
-                local.join("a").join("vocals.flac").to_string_lossy().into_owned(),
-                local.join("a").join("drums.flac").to_string_lossy().into_owned(),
+                local
+                    .join("a")
+                    .join("vocals.flac")
+                    .to_string_lossy()
+                    .into_owned(),
+                local
+                    .join("a")
+                    .join("drums.flac")
+                    .to_string_lossy()
+                    .into_owned(),
             ],
             seconds: 1.0,
         };
 
-        let result = pipeline(&smb, &MockEngine::new(vec![short]), "/remote", &local).run().unwrap();
+        let result = pipeline(&smb, &MockEngine::new(vec![short]), "/remote", &local)
+            .run()
+            .unwrap();
 
         assert_eq!(result.failed, 1);
-        assert!(result.results[0].error.as_deref().unwrap_or_default().contains("expected 6"));
+        assert!(result.results[0]
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("expected 6"));
         assert!(
-            smb.calls().iter().all(|c| !matches!(c, SmbCall::Put(..) | SmbCall::Rename(..))),
+            smb.calls()
+                .iter()
+                .all(|c| !matches!(c, SmbCall::Put(..) | SmbCall::Rename(..))),
             "invariant: no uploads and no rename for an incomplete stem set"
         );
     }
@@ -1222,21 +1492,34 @@ mod tests {
     #[test]
     fn failed_rename_marks_file_failed_but_stems_are_uploaded() {
         let local = temp_dir("rename_fail");
-        let smb = MockSmb::new().with_dir("/remote", &["a.wav"]).failing_rename();
+        let smb = MockSmb::new()
+            .with_dir("/remote", &["a.wav"])
+            .failing_rename();
         let engine = MockEngine::new(vec![done_event(&local, "a.wav")]);
 
         let result = pipeline(&smb, &engine, "/remote", &local).run().unwrap();
 
         assert_eq!(result.failed, 1);
-        assert_eq!(puts(&smb.calls()).len(), 6, "all stems uploaded before the rename attempt");
-        assert!(result.results[0].error.as_deref().unwrap_or_default().contains("rename"));
+        assert_eq!(
+            puts(&smb.calls()).len(),
+            6,
+            "all stems uploaded before the rename attempt"
+        );
+        assert!(result.results[0]
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("rename"));
     }
 
     #[test]
     fn engine_file_error_does_not_stop_batch() {
         let local = temp_dir("file_error");
         let smb = MockSmb::new().with_dir("/remote", &["a.wav", "b.wav"]);
-        let engine = MockEngine::new(vec![error_event(&local, "a.wav", "CUDA OOM"), done_event(&local, "b.wav")]);
+        let engine = MockEngine::new(vec![
+            error_event(&local, "a.wav", "CUDA OOM"),
+            done_event(&local, "b.wav"),
+        ]);
 
         let result = pipeline(&smb, &engine, "/remote", &local).run().unwrap();
 
@@ -1249,15 +1532,25 @@ mod tests {
     #[test]
     fn failed_download_is_reported_and_excluded_from_engine() {
         let local = temp_dir("get_fail");
-        let smb = MockSmb::new().with_dir("/remote", &["a.wav", "b.wav"]).failing_get("/remote/a.wav");
+        let smb = MockSmb::new()
+            .with_dir("/remote", &["a.wav", "b.wav"])
+            .failing_get("/remote/a.wav");
         let engine = MockEngine::new(vec![done_event(&local, "b.wav")]);
 
         let result = pipeline(&smb, &engine, "/remote", &local).run().unwrap();
 
         assert_eq!((result.ok, result.failed), (1, 1));
-        assert_eq!(engine.called_files(), vec![local.join("b.wav")], "failed download must not reach the engine");
         assert_eq!(
-            result.results.iter().find(|r| r.name == "a.wav").map(|r| &r.status),
+            engine.called_files(),
+            vec![local.join("b.wav")],
+            "failed download must not reach the engine"
+        );
+        assert_eq!(
+            result
+                .results
+                .iter()
+                .find(|r| r.name == "a.wav")
+                .map(|r| &r.status),
             Some(&FileStatus::Failed)
         );
     }
@@ -1271,9 +1564,15 @@ mod tests {
         let result = pipeline(&smb, &engine, "/remote", &local).run().unwrap();
 
         assert_eq!((result.ok, result.failed), (0, 1));
-        assert!(result.results[0].error.as_deref().unwrap_or_default().contains("spawn failed"));
+        assert!(result.results[0]
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("spawn failed"));
         assert!(
-            smb.calls().iter().all(|c| !matches!(c, SmbCall::Put(..) | SmbCall::Rename(..))),
+            smb.calls()
+                .iter()
+                .all(|c| !matches!(c, SmbCall::Put(..) | SmbCall::Rename(..))),
             "nothing is uploaded or renamed after an engine crash"
         );
     }
@@ -1295,7 +1594,12 @@ mod tests {
     #[test]
     fn summarize_aggregates_counts() {
         let results = vec![
-            FileResult { name: "a".to_string(), status: FileStatus::Ok, error: None, elapsed: Duration::ZERO },
+            FileResult {
+                name: "a".to_string(),
+                status: FileStatus::Ok,
+                error: None,
+                elapsed: Duration::ZERO,
+            },
             FileResult::failed("b", "boom", Duration::ZERO),
             FileResult::failed("c", "boom", Duration::ZERO),
         ];
@@ -1360,19 +1664,38 @@ mod tests {
         let result = pipeline(&smb, &engine, "/remote", &local).run().unwrap();
 
         // Движок — ровно один вызов и только с хранителем (более динамичным).
-        assert_eq!(engine.calls.lock().expect("lock").len(), 1, "one batch call");
+        assert_eq!(
+            engine.calls.lock().expect("lock").len(),
+            1,
+            "one batch call"
+        );
         assert_eq!(engine.called_files(), vec![local.join("clean.wav")]);
         // После Ok хранителя на NAS есть CONVERTED_<keeper> и DUPLICATE_<dup>.
         assert_eq!(
             renames(&smb.calls()),
             vec![
-                ("/remote/clean.wav".to_string(), "/remote/CONVERTED_clean.wav".to_string()),
-                ("/remote/loud.wav".to_string(), "/remote/DUPLICATE_loud.wav".to_string()),
+                (
+                    "/remote/clean.wav".to_string(),
+                    "/remote/CONVERTED_clean.wav".to_string()
+                ),
+                (
+                    "/remote/loud.wav".to_string(),
+                    "/remote/DUPLICATE_loud.wav".to_string()
+                ),
             ]
         );
         // Статусы: хранитель Ok, дубль Duplicate{kept}; дубль — не отказ.
-        let dup = result.results.iter().find(|r| r.name == "loud.wav").expect("dup result");
-        assert_eq!(dup.status, FileStatus::Duplicate { kept: "clean.wav".to_string() });
+        let dup = result
+            .results
+            .iter()
+            .find(|r| r.name == "loud.wav")
+            .expect("dup result");
+        assert_eq!(
+            dup.status,
+            FileStatus::Duplicate {
+                kept: "clean.wav".to_string()
+            }
+        );
         assert_eq!((result.ok, result.failed), (1, 0));
         // Заливок ровно 6 — только стемы хранителя.
         assert_eq!(puts(&smb.calls()).len(), 6);
@@ -1387,10 +1710,23 @@ mod tests {
 
         let result = pipeline(&smb, &engine, "/remote", &local).run().unwrap();
 
-        let keeper = result.results.iter().find(|r| r.name == "clean.wav").expect("keeper result");
+        let keeper = result
+            .results
+            .iter()
+            .find(|r| r.name == "clean.wav")
+            .expect("keeper result");
         assert_eq!(keeper.status, FileStatus::Failed);
-        let dup = result.results.iter().find(|r| r.name == "loud.wav").expect("dup result");
-        assert_eq!(dup.status, FileStatus::Duplicate { kept: "clean.wav".to_string() });
+        let dup = result
+            .results
+            .iter()
+            .find(|r| r.name == "loud.wav")
+            .expect("dup result");
+        assert_eq!(
+            dup.status,
+            FileStatus::Duplicate {
+                kept: "clean.wav".to_string()
+            }
+        );
         // Хранитель не дошёл до Ok → дубль не переименован (и не удалён на NAS).
         assert!(
             renames(&smb.calls()).is_empty(),
@@ -1401,18 +1737,25 @@ mod tests {
     #[test]
     fn no_dedup_processes_both_files_without_duplicate_renames() {
         let (local, smb) = smb_with_pair("no_dedup");
-        let engine =
-            MockEngine::new(vec![done_event(&local, "clean.wav"), done_event(&local, "loud.wav")]);
+        let engine = MockEngine::new(vec![
+            done_event(&local, "clean.wav"),
+            done_event(&local, "loud.wav"),
+        ]);
 
         let result = Pipeline::new(&smb, &engine, PathBuf::from("/remote"), local.clone(), EXT)
             .with_dedup(false)
             .run()
             .unwrap();
 
-        assert_eq!(engine.called_files(), vec![local.join("clean.wav"), local.join("loud.wav")]);
+        assert_eq!(
+            engine.called_files(),
+            vec![local.join("clean.wav"), local.join("loud.wav")]
+        );
         assert_eq!((result.ok, result.failed), (2, 0));
         assert!(result.dedup.pairs.is_empty());
-        assert!(!renames(&smb.calls()).iter().any(|(_, to)| to.contains("DUPLICATE_")));
+        assert!(!renames(&smb.calls())
+            .iter()
+            .any(|(_, to)| to.contains("DUPLICATE_")));
     }
 
     #[test]
@@ -1420,13 +1763,24 @@ mod tests {
         let local = temp_dir("dedup_junk");
         // Дефолтный мок отдаёт b"wav-bytes" — не PCM WAV.
         let smb = MockSmb::new().with_dir("/remote", &["a.wav", "b.wav"]);
-        let engine = MockEngine::new(vec![done_event(&local, "a.wav"), done_event(&local, "b.wav")]);
+        let engine = MockEngine::new(vec![
+            done_event(&local, "a.wav"),
+            done_event(&local, "b.wav"),
+        ]);
 
         let result = pipeline(&smb, &engine, "/remote", &local).run().unwrap();
 
-        assert_eq!(result.dedup.unparseable, ["a.wav", "b.wav"], "примечание в отчёт");
+        assert_eq!(
+            result.dedup.unparseable,
+            ["a.wav", "b.wav"],
+            "примечание в отчёт"
+        );
         assert!(result.dedup.pairs.is_empty());
-        assert_eq!((result.ok, result.failed), (2, 0), "нечитаемые считаются уникальными");
+        assert_eq!(
+            (result.ok, result.failed),
+            (2, 0),
+            "нечитаемые считаются уникальными"
+        );
     }
 
     #[test]
@@ -1437,7 +1791,14 @@ mod tests {
         let batch = plan(&entries, &smb, Path::new("/remote"), EXT).unwrap();
 
         assert_eq!(batch.skipped_duplicate, ["DUPLICATE_x.wav"]);
-        assert_eq!(batch.pending.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["a.wav"]);
+        assert_eq!(
+            batch
+                .pending
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            ["a.wav"]
+        );
         assert_eq!(
             smb.calls(),
             vec![SmbCall::Exists("/remote/a".to_string())],
@@ -1448,7 +1809,12 @@ mod tests {
     #[test]
     fn summarize_counts_duplicate_separately_from_failed() {
         let results = vec![
-            FileResult { name: "a".into(), status: FileStatus::Ok, error: None, elapsed: Duration::ZERO },
+            FileResult {
+                name: "a".into(),
+                status: FileStatus::Ok,
+                error: None,
+                elapsed: Duration::ZERO,
+            },
             FileResult {
                 name: "b".into(),
                 status: FileStatus::Duplicate { kept: "a".into() },
@@ -1459,6 +1825,10 @@ mod tests {
 
         let summary = summarize(results, Instant::now());
 
-        assert_eq!((summary.total, summary.ok, summary.failed), (2, 1, 0), "дубль — не отказ");
+        assert_eq!(
+            (summary.total, summary.ok, summary.failed),
+            (2, 1, 0),
+            "дубль — не отказ"
+        );
     }
 }

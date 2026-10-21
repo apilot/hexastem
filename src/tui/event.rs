@@ -140,7 +140,11 @@ pub enum AppEvent {
     /// Валидация полей попапа завершена (spawn_blocking): `None` — все
     /// проверки пройдены (`wav_count` — найдено .wav листингом), спека ждёт
     /// подтверждения старта повторным Enter.
-    ValidationFinished { spec: RunSpec, error: Option<String>, wav_count: usize },
+    ValidationFinished {
+        spec: RunSpec,
+        error: Option<String>,
+        wav_count: usize,
+    },
     /// Runner собрал план прогона: засев таблицы файлов, Running.
     RunStarted { plan: PlanSummary },
     /// Runner не смог начать прогон (скан/сеть/отмена до старта).
@@ -149,7 +153,12 @@ pub enum AppEvent {
     FileStage { name: String, stage: Stage },
     /// Прогресс по файлу (pct 0..100): стадия `Separate` из `EngineEvent::Progress`,
     /// `Download` — от поллера размеров (фактический локальный объём).
-    FileProgress { name: String, stage: Stage, pct: f64, estimated: bool },
+    FileProgress {
+        name: String,
+        stage: Stage,
+        pct: f64,
+        estimated: bool,
+    },
     /// Драйвер сообщил вычислительное устройство (после загрузки модели):
     /// шапка показывает «Считает: <name>» (GPU или `cpu`).
     Device { name: String },
@@ -175,16 +184,27 @@ pub enum AppEvent {
     BatchFinished { outcome: BatchOutcome },
     /// Огибающая файла посчитана (после download, ровно 1 раз на файл);
     /// при терминальном статусе файла-адресата отбрасывается.
-    Envelope { path: PathBuf, envelope: Arc<StereoEnvelope> },
+    Envelope {
+        path: PathBuf,
+        envelope: Arc<StereoEnvelope>,
+    },
     /// План установки CUDA собран (spawn_blocking, сеть): `Ok` — показать
     /// попап-предупреждение; `Err` — текст ошибки в панели устройств.
-    InstallPlanned { outcome: Result<Box<crate::install::InstallPlan>, String> },
+    InstallPlanned {
+        outcome: Result<Box<crate::install::InstallPlan>, String>,
+    },
     /// Прогресс скачивания компонента установки (spawn_blocking):
     /// `done`/`total` — байты текущего компонента.
-    InstallProgress { component: String, done: u64, total: u64 },
+    InstallProgress {
+        component: String,
+        done: u64,
+        total: u64,
+    },
     /// Установка CUDA завершена: все компоненты скачаны/распакованы и
     /// манифест записан — либо отмена/ошибка (манифест не тронут).
-    InstallDone { outcome: Result<InstallSummary, InstallFailure> },
+    InstallDone {
+        outcome: Result<InstallSummary, InstallFailure>,
+    },
 }
 
 /// Итог успешной установки CUDA-библиотек (для журнала/панели).
@@ -264,15 +284,30 @@ mod tests {
     #[test]
     fn resize_event_carries_dimensions() {
         let mapped = AppEvent::from(Event::Resize(100, 30));
-        assert_eq!(mapped, AppEvent::Resize { width: 100, height: 30 });
+        assert_eq!(
+            mapped,
+            AppEvent::Resize {
+                width: 100,
+                height: 30
+            }
+        );
     }
 
     #[test]
     fn paste_event_carries_text_and_is_not_dropped() {
         let mapped = AppEvent::from(Event::Paste("/mnt/nas/записи".into()));
 
-        assert_eq!(mapped, AppEvent::Paste { text: "/mnt/nas/записи".into() });
-        assert_ne!(mapped, AppEvent::Ignored, "paste обязан доходить до event loop");
+        assert_eq!(
+            mapped,
+            AppEvent::Paste {
+                text: "/mnt/nas/записи".into()
+            }
+        );
+        assert_ne!(
+            mapped,
+            AppEvent::Ignored,
+            "paste обязан доходить до event loop"
+        );
     }
 
     #[test]
@@ -287,7 +322,14 @@ mod tests {
         };
 
         assert_eq!(spec, spec.clone());
-        assert!(matches!(&spec, RunSpec { local_mode: true, dedup: false, .. }));
+        assert!(matches!(
+            &spec,
+            RunSpec {
+                local_mode: true,
+                dedup: false,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -319,7 +361,9 @@ mod tests {
             },
             FileResult {
                 name: "b.wav".to_string(),
-                status: FileStatus::Duplicate { kept: "a.wav".to_string() },
+                status: FileStatus::Duplicate {
+                    kept: "a.wav".to_string(),
+                },
                 error: None,
                 elapsed: Duration::ZERO,
             },
@@ -338,7 +382,11 @@ mod tests {
         assert_eq!(outcome.failed, 0);
         assert_eq!(outcome.results.len(), 2);
         assert_eq!(outcome.dedup, DedupSummary::default());
-        assert_eq!(outcome, BatchOutcome::from(&result), "снимок детерминирован");
+        assert_eq!(
+            outcome,
+            BatchOutcome::from(&result),
+            "снимок детерминирован"
+        );
     }
 
     #[test]
@@ -364,7 +412,9 @@ mod tests {
 
     #[test]
     fn device_event_carries_engine_name() {
-        let event = AppEvent::Device { name: "NVIDIA GeForce RTX 4090".into() };
+        let event = AppEvent::Device {
+            name: "NVIDIA GeForce RTX 4090".into(),
+        };
         let copy = event.clone();
         assert_eq!(event, copy);
         assert!(matches!(copy, AppEvent::Device { ref name } if name.contains("RTX")));

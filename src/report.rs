@@ -14,13 +14,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::config::Config;
 use crate::dedup::{DedupSummary, PairReport};
 use crate::error::AppError;
-use crate::pipeline::{BatchResult, EXPECTED_STEM_COUNT, FileResult, FileStatus, SmbOps, DUPLICATE_PREFIX};
+use crate::pipeline::{
+    BatchResult, FileResult, FileStatus, SmbOps, DUPLICATE_PREFIX, EXPECTED_STEM_COUNT,
+};
 
 // --- метки времени (UTC, без внешних крейтов) -------------------------------------
 
 /// Секунды от эпохи; время до эпохи не используется — берём 0 (отчёт, не лог).
 fn unix_seconds(run_time: SystemTime) -> i64 {
-    run_time.duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    run_time
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 /// Дни от эпохи → (год, месяц, день) — алгоритм civil_from_days (H. Hinnant).
@@ -65,7 +70,12 @@ pub fn format_duration(d: Duration) -> String {
     } else if secs < 3600 {
         format!("{}m {:02}s", secs / 60, secs % 60)
     } else {
-        format!("{}h {:02}m {:02}s", secs / 3600, (secs % 3600) / 60, secs % 60)
+        format!(
+            "{}h {:02}m {:02}s",
+            secs / 3600,
+            (secs % 3600) / 60,
+            secs % 60
+        )
     }
 }
 
@@ -93,7 +103,12 @@ pub fn exit_code(batch: &BatchResult) -> i32 {
 
 /// Markdown-отчёт прогона — ЧИСТАЯ функция: тот же вход → тот же текст.
 /// Хвосты сообщений об ошибках уже усечены пайплайном (≤300 символов stderr).
-pub fn generate_markdown(batch: &BatchResult, skipped: &Skipped, config: &Config, run_time: SystemTime) -> String {
+pub fn generate_markdown(
+    batch: &BatchResult,
+    skipped: &Skipped,
+    config: &Config,
+    run_time: SystemTime,
+) -> String {
     let mut md = markdown_header(config, run_time);
     md.push_str(&markdown_summary(batch, skipped));
     md.push_str(&markdown_files(batch));
@@ -114,8 +129,16 @@ pub fn console_summary(batch: &BatchResult, skipped: &Skipped) -> String {
         batch.dedup.pairs.len(),
         format_duration(batch.elapsed),
     );
-    for r in batch.results.iter().filter(|r| r.status == FileStatus::Failed) {
-        out.push_str(&format!("  ошибка {}: {}\n", r.name, r.error.as_deref().unwrap_or("unknown error")));
+    for r in batch
+        .results
+        .iter()
+        .filter(|r| r.status == FileStatus::Failed)
+    {
+        out.push_str(&format!(
+            "  ошибка {}: {}\n",
+            r.name,
+            r.error.as_deref().unwrap_or("unknown error")
+        ));
     }
     out
 }
@@ -251,7 +274,11 @@ fn dedup_pair_row(pair: &PairReport) -> String {
 
 /// Секция деталей ошибок (пуста, если отказов нет).
 fn markdown_errors(batch: &BatchResult) -> String {
-    let failed: Vec<&FileResult> = batch.results.iter().filter(|r| r.status == FileStatus::Failed).collect();
+    let failed: Vec<&FileResult> = batch
+        .results
+        .iter()
+        .filter(|r| r.status == FileStatus::Failed)
+        .collect();
     if failed.is_empty() {
         return String::new();
     }
@@ -283,7 +310,10 @@ pub fn publish(
     markdown: &str,
 ) -> Result<PathBuf, AppError> {
     let local = local_dir.join(name);
-    std::fs::write(&local, markdown).map_err(|source| AppError::Io { path: local.clone(), source })?;
+    std::fs::write(&local, markdown).map_err(|source| AppError::Io {
+        path: local.clone(),
+        source,
+    })?;
     let remote = remote_dir.join(name);
     smb.put(&local, &remote)?;
     Ok(remote)
@@ -309,11 +339,21 @@ mod tests {
     // --- фикстуры -------------------------------------------------------------
 
     fn result_ok(name: &str, elapsed: Duration) -> FileResult {
-        FileResult { name: name.into(), status: FileStatus::Ok, error: None, elapsed }
+        FileResult {
+            name: name.into(),
+            status: FileStatus::Ok,
+            error: None,
+            elapsed,
+        }
     }
 
     fn result_failed(name: &str, error: &str, elapsed: Duration) -> FileResult {
-        FileResult { name: name.into(), status: FileStatus::Failed, error: Some(error.into()), elapsed }
+        FileResult {
+            name: name.into(),
+            status: FileStatus::Failed,
+            error: Some(error.into()),
+            elapsed,
+        }
     }
 
     fn batch(results: Vec<FileResult>, elapsed: Duration) -> BatchResult {
@@ -355,12 +395,17 @@ mod tests {
     }
 
     fn skipped() -> Skipped {
-        Skipped { converted: 1, resume: 4, duplicates: 2 }
+        Skipped {
+            converted: 1,
+            resume: 4,
+            duplicates: 2,
+        }
     }
 
     /// Уникальная локальная директория теста (параллельные тесты не пересекаются).
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("hexastem_report_{}_{tag}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("hexastem_report_{}_{tag}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -379,8 +424,10 @@ mod tests {
         }
 
         fn put(&self, local: &Path, remote: &Path) -> Result<(), AppError> {
-            let content = fs::read_to_string(local)
-                .map_err(|source| AppError::Io { path: local.to_path_buf(), source })?;
+            let content = fs::read_to_string(local).map_err(|source| AppError::Io {
+                path: local.to_path_buf(),
+                source,
+            })?;
             *self.0.lock().unwrap() = Some((remote.to_path_buf(), content));
             Ok(())
         }
@@ -404,7 +451,10 @@ mod tests {
     fn format_utc_renders_known_epochs() {
         assert_eq!(format_utc(UNIX_EPOCH), "1970-01-01 00:00:00");
         // Високосный день.
-        assert_eq!(format_utc(UNIX_EPOCH + Duration::from_secs(951_782_400)), "2000-02-29 00:00:00");
+        assert_eq!(
+            format_utc(UNIX_EPOCH + Duration::from_secs(951_782_400)),
+            "2000-02-29 00:00:00"
+        );
         assert_eq!(format_utc(run_time()), "2001-09-09 01:46:40");
     }
 
@@ -430,11 +480,18 @@ mod tests {
     fn exit_code_is_zero_only_without_failures() {
         let all_ok = batch(vec![result_ok("a.wav", Duration::ZERO)], Duration::ZERO);
         let mixed = batch(
-            vec![result_ok("a.wav", Duration::ZERO), result_failed("b.wav", "boom", Duration::ZERO)],
+            vec![
+                result_ok("a.wav", Duration::ZERO),
+                result_failed("b.wav", "boom", Duration::ZERO),
+            ],
             Duration::ZERO,
         );
         assert_eq!(exit_code(&all_ok), 0);
-        assert_eq!(exit_code(&batch(vec![], Duration::ZERO)), 0, "empty batch is success");
+        assert_eq!(
+            exit_code(&batch(vec![], Duration::ZERO)),
+            0,
+            "empty batch is success"
+        );
         assert_eq!(exit_code(&mixed), 1);
     }
 
@@ -493,14 +550,20 @@ CUDA out of memory
 
     #[test]
     fn markdown_all_ok_has_no_errors_section() {
-        let batch = batch(vec![result_ok("a.wav", Duration::ZERO)], Duration::from_secs(5));
+        let batch = batch(
+            vec![result_ok("a.wav", Duration::ZERO)],
+            Duration::from_secs(5),
+        );
 
         let md = generate_markdown(&batch, &Skipped::default(), &config(), run_time());
 
         assert!(md.contains("| Успешно | 1 |"));
         assert!(md.contains("Пропущено (resume) | 0 |"));
         assert!(!md.contains("## Ошибки"));
-        assert!(!md.contains("## Дедупликация"), "пустая стадия — секции нет: {md}");
+        assert!(
+            !md.contains("## Дедупликация"),
+            "пустая стадия — секции нет: {md}"
+        );
     }
 
     // --- дедупликация ----------------------------------------------------------------
@@ -511,14 +574,19 @@ CUDA out of memory
             result_ok("unknown 2.wav", Duration::from_secs(10)),
             FileResult {
                 name: "unknown 3.wav".into(),
-                status: FileStatus::Duplicate { kept: "unknown 2.wav".into() },
+                status: FileStatus::Duplicate {
+                    kept: "unknown 2.wav".into(),
+                },
                 error: None,
                 elapsed: Duration::ZERO,
             },
         ];
         let mut summary = summarize_with_dedup(
             results,
-            DedupSummary { pairs: vec![pair_report()], unparseable: vec!["broken.wav".into()] },
+            DedupSummary {
+                pairs: vec![pair_report()],
+                unparseable: vec!["broken.wav".into()],
+            },
             Instant::now(),
         );
         summary.elapsed = Duration::from_secs(30);
@@ -531,7 +599,10 @@ CUDA out of memory
             md.contains("| `unknown 3.wav` | `unknown 2.wav` | 0.985/0.999/0.991 | +11.1 | 28.2 | 23.0 | — | `DUPLICATE_unknown 3.wav` |"),
             "{md}"
         );
-        assert!(md.contains("Заголовок не разобран как PCM WAV — считаны уникальными: `broken.wav`"), "{md}");
+        assert!(
+            md.contains("Заголовок не разобран как PCM WAV — считаны уникальными: `broken.wav`"),
+            "{md}"
+        );
     }
 
     #[test]
@@ -540,7 +611,9 @@ CUDA out of memory
             result_ok("kept.wav", Duration::ZERO),
             FileResult {
                 name: "dup.wav".into(),
-                status: FileStatus::Duplicate { kept: "kept.wav".into() },
+                status: FileStatus::Duplicate {
+                    kept: "kept.wav".into(),
+                },
                 error: None,
                 elapsed: Duration::ZERO,
             },
@@ -558,20 +631,29 @@ CUDA out of memory
     #[test]
     fn console_summary_all_ok_is_one_line() {
         let batch = batch(
-            vec![result_ok("a.wav", Duration::ZERO), result_ok("b.wav", Duration::ZERO)],
+            vec![
+                result_ok("a.wav", Duration::ZERO),
+                result_ok("b.wav", Duration::ZERO),
+            ],
             Duration::from_secs(30),
         );
 
         let out = console_summary(&batch, &Skipped::default());
 
         assert!(out.contains("ok=2 failed=0"), "{out}");
-        assert!(out.contains("skip(resume)=0 skip(converted)=0 dup=0"), "{out}");
+        assert!(
+            out.contains("skip(resume)=0 skip(converted)=0 dup=0"),
+            "{out}"
+        );
         assert!(!out.contains("ошибка"), "no failure lines expected: {out}");
     }
 
     #[test]
     fn console_summary_failed_shows_error_tails() {
-        let batch = batch(vec![result_failed("b.wav", "CUDA out of memory", Duration::ZERO)], Duration::ZERO);
+        let batch = batch(
+            vec![result_failed("b.wav", "CUDA out of memory", Duration::ZERO)],
+            Duration::ZERO,
+        );
 
         let out = console_summary(&batch, &skipped());
 
@@ -586,12 +668,26 @@ CUDA out of memory
         let dir = temp_dir("publish");
         let smb = PutCapture(Mutex::new(None));
 
-        let remote = publish(&smb, &dir, Path::new("/remote"), "split_report_x.md", "# md").unwrap();
+        let remote = publish(
+            &smb,
+            &dir,
+            Path::new("/remote"),
+            "split_report_x.md",
+            "# md",
+        )
+        .unwrap();
 
-        assert_eq!(remote, PathBuf::from("/remote/split_report_x.md"), "report goes to remote_dir root");
+        assert_eq!(
+            remote,
+            PathBuf::from("/remote/split_report_x.md"),
+            "report goes to remote_dir root"
+        );
         let (put_remote, content) = smb.0.lock().unwrap().clone().expect("put captured");
         assert_eq!(put_remote, PathBuf::from("/remote/split_report_x.md"));
-        assert_eq!(content, "# md", "uploaded content equals generated markdown");
+        assert_eq!(
+            content, "# md",
+            "uploaded content equals generated markdown"
+        );
     }
 
     #[test]
@@ -599,9 +695,18 @@ CUDA out of memory
         let smb = PutCapture(Mutex::new(None));
         let missing = temp_dir("publish_missing_parent").join("no/such/dir");
 
-        let result = publish(&smb, &missing, Path::new("/remote"), "split_report_x.md", "# md");
+        let result = publish(
+            &smb,
+            &missing,
+            Path::new("/remote"),
+            "split_report_x.md",
+            "# md",
+        );
 
         assert!(matches!(result, Err(AppError::Io { .. })), "{result:?}");
-        assert!(smb.0.lock().unwrap().is_none(), "nothing uploaded after a local write failure");
+        assert!(
+            smb.0.lock().unwrap().is_none(),
+            "nothing uploaded after a local write failure"
+        );
     }
 }

@@ -54,9 +54,7 @@ impl Stft {
         let inverse = planner.plan_fft_inverse(N_FFT);
         // periodic hann: знаменатель N, не N-1 (совпадает с torch.hann_window).
         let window: Vec<f32> = (0..N_FFT)
-            .map(|i| {
-                (0.5 * (1.0 - (std::f64::consts::TAU * i as f64 / N_FFT as f64).cos())) as f32
-            })
+            .map(|i| (0.5 * (1.0 - (std::f64::consts::TAU * i as f64 / N_FFT as f64).cos())) as f32)
             .collect();
         let mut window_sum = vec![0.0f32; PADDED_LEN];
         for t in 0..SPEC_FRAMES {
@@ -91,7 +89,8 @@ impl Stft {
         for t in 0..SPEC_FRAMES {
             for (i, slot) in frame.iter_mut().enumerate() {
                 // frameStart = t*hop - n_fft/2 может выходить за края → reflect.
-                let src = reflect_index((t as isize) * HOP_LENGTH as isize + i as isize - PAD as isize);
+                let src =
+                    reflect_index((t as isize) * HOP_LENGTH as isize + i as isize - PAD as isize);
                 *slot = Complex::new(chunk[src] * self.window[i], 0.0);
             }
             self.forward.process(&mut frame);
@@ -139,7 +138,8 @@ impl Stft {
                 spectrum[k] = Complex::new(re, im);
                 spectrum[N_FFT - k] = Complex::new(re, -im);
             }
-            spectrum[SPEC_BINS - 1] = Complex::new(spec_real[(SPEC_BINS - 1) * SPEC_FRAMES + t], 0.0);
+            spectrum[SPEC_BINS - 1] =
+                Complex::new(spec_real[(SPEC_BINS - 1) * SPEC_FRAMES + t], 0.0);
             self.inverse.process(&mut spectrum);
             // rustfft НЕ нормирует ifft — 1/N_FFT вручную, вместе с окном.
             for (i, x) in spectrum.iter().enumerate() {
@@ -213,7 +213,10 @@ mod tests {
             .take(PAD + CHUNK_SAMPLES)
             .skip(PAD)
         {
-            assert!(inv > ENV_THRESHOLD && inv.is_finite(), "нулевая огибающая при i={i}");
+            assert!(
+                inv > ENV_THRESHOLD && inv.is_finite(),
+                "нулевая огибающая при i={i}"
+            );
         }
     }
 

@@ -364,7 +364,11 @@ pub fn full_plan_names() -> [&'static str; 4] {
 /// когда она уже выполнена.
 pub fn manifest_complete(manifest: &Manifest) -> bool {
     let wanted = full_plan_names();
-    let have: Vec<&str> = manifest.components.iter().map(|c| c.name.as_str()).collect();
+    let have: Vec<&str> = manifest
+        .components
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
     wanted.iter().all(|name| have.contains(name))
 }
 
@@ -400,7 +404,9 @@ pub fn download_with_progress(
     cancelled: &AtomicBool,
 ) -> Result<u64, AppError> {
     if cancelled.load(Ordering::Relaxed) {
-        return Err(AppError::Install(format!("скачивание {url}: отменено до запроса")));
+        return Err(AppError::Install(format!(
+            "скачивание {url}: отменено до запроса"
+        )));
     }
     let agent = http_agent();
     let response = agent
@@ -1092,7 +1098,8 @@ mod tests {
         // версионированная libcuda.so.1) и обычная libcudart.so.9. Заглушки
         // НЕ извлекаются (в lib/ и манифест не попадают — иначе перехватили
         // бы soname libcuda.so.1 настоящего драйвера), cudart извлечён.
-        let root = std::env::temp_dir().join(format!("hexastem_unpack_stub_{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("hexastem_unpack_stub_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let archive_path = root.join("stub.tar.xz");
         let lib_dir = root.join("out");
@@ -1116,9 +1123,18 @@ mod tests {
         let files = unpack_so_files(&archive_path, &lib_dir).unwrap();
         assert_eq!(files.len(), 1, "в манифест только cudart: {files:?}");
         assert_eq!(files[0].path, "lib/libcudart.so.9");
-        assert!(!lib_dir.join("libcuda.so").exists(), "заглушка не извлечена");
-        assert!(!lib_dir.join("libcuda.so.1").exists(), "заглушка .1 не извлечена");
-        assert_eq!(fs::read(lib_dir.join("libcudart.so.9")).unwrap(), b"REAL_CUDART");
+        assert!(
+            !lib_dir.join("libcuda.so").exists(),
+            "заглушка не извлечена"
+        );
+        assert!(
+            !lib_dir.join("libcuda.so.1").exists(),
+            "заглушка .1 не извлечена"
+        );
+        assert_eq!(
+            fs::read(lib_dir.join("libcudart.so.9")).unwrap(),
+            b"REAL_CUDART"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1145,7 +1161,12 @@ mod tests {
     fn bare_and_nvblas_filters_boundaries() {
         // bare = имя ровно lib<имя>.so (после .so ничего нет); версионированные
         // имена (.so.12, .so.12.6.4.1) — не bare. nvblas — любой вариант имени.
-        for bare in ["libcublas.so", "libcublasLt.so", "libcudnn.so", "libnvblas.so"] {
+        for bare in [
+            "libcublas.so",
+            "libcublasLt.so",
+            "libcudnn.so",
+            "libnvblas.so",
+        ] {
             assert!(is_bare_soname_name(bare), "{bare} — bare");
         }
         for full in [
@@ -1192,11 +1213,23 @@ mod tests {
             b.append_data(&mut h, path, data).unwrap();
         };
         add(&mut builder, "topdir/lib/libcublas.so", b"BARE_CUBLAS");
-        add(&mut builder, "topdir/lib/libcublas.so.12.6.4.1", b"FULL_CUBLAS");
+        add(
+            &mut builder,
+            "topdir/lib/libcublas.so.12.6.4.1",
+            b"FULL_CUBLAS",
+        );
         add(&mut builder, "topdir/lib/libcublasLt.so", b"BARE_CUBLASLT");
         add(&mut builder, "topdir/lib/libnvblas.so", b"BARE_NVBLAS");
-        add(&mut builder, "topdir/lib/libnvblas.so.12.6.4.1", b"FULL_NVBLAS");
-        add(&mut builder, "topdir/lib/libcudart.so.12.6.77", b"REAL_CUDART");
+        add(
+            &mut builder,
+            "topdir/lib/libnvblas.so.12.6.4.1",
+            b"FULL_NVBLAS",
+        );
+        add(
+            &mut builder,
+            "topdir/lib/libcudart.so.12.6.77",
+            b"REAL_CUDART",
+        );
         builder.into_inner().unwrap().finish().unwrap();
 
         let files = unpack_so_files(&archive_path, &lib_dir).unwrap();
@@ -1213,7 +1246,10 @@ mod tests {
             "libnvblas.so",
             "libnvblas.so.12.6.4.1",
         ] {
-            assert!(!lib_dir.join(absent).exists(), "{absent} не должен извлекаться");
+            assert!(
+                !lib_dir.join(absent).exists(),
+                "{absent} не должен извлекаться"
+            );
         }
         assert_eq!(
             fs::read(lib_dir.join("libcublas.so.12.6.4.1")).unwrap(),
@@ -1232,8 +1268,7 @@ mod tests {
         // Боевой случай: ORT лениво зовёт dlopen("libcudnn.so") — голое имя.
         // В тарболле NVIDIA это симлинк (распаковка его пропускает), поэтому
         // после unpack восстанавливаем симлинк на libcudnn.so.9.
-        let root =
-            std::env::temp_dir().join(format!("hexastem_cudnn_link_{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("hexastem_cudnn_link_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let archive_path = root.join("cudnn.tar.xz");
         let lib_dir = root.join("out");
@@ -1252,7 +1287,11 @@ mod tests {
             b.append_data(&mut h, path, data).unwrap();
         };
         add(&mut builder, "topdir/lib/libcudnn.so.9", b"CUDNN_SONAME");
-        add(&mut builder, "topdir/lib/libcudnn_graph.so.9", b"CUDNN_GRAPH");
+        add(
+            &mut builder,
+            "topdir/lib/libcudnn_graph.so.9",
+            b"CUDNN_GRAPH",
+        );
         let mut h = tar::Header::new_gnu();
         h.set_size(0);
         h.set_entry_type(tar::EntryType::Symlink);
@@ -1297,7 +1336,10 @@ mod tests {
                 component("cudnn", files),
             ],
         };
-        assert!(manifest_complete(&manifest), "симлинк не требуется для полного плана");
+        assert!(
+            manifest_complete(&manifest),
+            "симлинк не требуется для полного плана"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1323,17 +1365,29 @@ mod tests {
     #[test]
     fn ld_value_empty_current_is_just_lib_dir() {
         let lib = Path::new("/home/u/.local/share/hexastem/cuda12/lib");
-        assert_eq!(build_ld_value(None, lib), "/home/u/.local/share/hexastem/cuda12/lib");
+        assert_eq!(
+            build_ld_value(None, lib),
+            "/home/u/.local/share/hexastem/cuda12/lib"
+        );
         // Пустые сегменты (пустой путь = «текущий каталог») выбрасываются.
-        assert_eq!(build_ld_value(Some(""), lib), "/home/u/.local/share/hexastem/cuda12/lib");
-        assert_eq!(build_ld_value(Some("::"), lib), "/home/u/.local/share/hexastem/cuda12/lib");
+        assert_eq!(
+            build_ld_value(Some(""), lib),
+            "/home/u/.local/share/hexastem/cuda12/lib"
+        );
+        assert_eq!(
+            build_ld_value(Some("::"), lib),
+            "/home/u/.local/share/hexastem/cuda12/lib"
+        );
     }
 
     #[test]
     fn ld_value_existing_lib_dir_not_duplicated() {
         let lib = Path::new("/our/lib");
         // Каталог уже в пути: дубль не добавляется, позиция — впереди.
-        assert_eq!(build_ld_value(Some("/a:/our/lib:/b"), lib), "/our/lib:/a:/b");
+        assert_eq!(
+            build_ld_value(Some("/a:/our/lib:/b"), lib),
+            "/our/lib:/a:/b"
+        );
         assert_eq!(build_ld_value(Some("/our/lib"), lib), "/our/lib");
     }
 
@@ -1455,7 +1509,8 @@ mod tests {
 
     #[test]
     fn install_failure_cleans_temp_and_writes_no_manifest() {
-        let root = std::env::temp_dir().join(format!("hexastem_install_fail_{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("hexastem_install_fail_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         // Недостижимый порт: connect refused — быстро и без сети.
         let plan = InstallPlan {

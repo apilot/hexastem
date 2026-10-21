@@ -171,7 +171,10 @@ impl DeviceSource for SystemSource {
     fn nvidia_gpu(&self) -> Option<DeviceGpu> {
         // `nounits`: значения без «MiB» — парсер ожидает голые числа.
         let output = std::process::Command::new("nvidia-smi")
-            .args(["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"])
+            .args([
+                "--query-gpu=name,memory.total",
+                "--format=csv,noheader,nounits",
+            ])
             .output()
             .ok()?;
         if !output.status.success() {
@@ -194,8 +197,7 @@ impl DeviceSource for SystemSource {
         let cache = ldconfig_cache()
             .map(|output| classify_system_libs(&parse_ldconfig_names(&output)))
             .unwrap_or(CudaSystemLibs::Absent);
-        let names =
-            cuda_dirs_lib_names(&std::env::var("LD_LIBRARY_PATH").unwrap_or_default());
+        let names = cuda_dirs_lib_names(&std::env::var("LD_LIBRARY_PATH").unwrap_or_default());
         let dirs = classify_system_libs(&names);
         cache.max(dirs)
     }
@@ -214,7 +216,10 @@ impl DeviceSource for SystemSource {
 /// из `spawn_blocking`).
 pub fn collect(source: &dyn DeviceSource) -> DeviceSnapshot {
     // Нет /proc/cpuinfo (не-Linux) → дефолт: «неизвестно», 0 ядер.
-    let cpu = source.cpuinfo().map(|text| parse_cpuinfo(&text)).unwrap_or_default();
+    let cpu = source
+        .cpuinfo()
+        .map(|text| parse_cpuinfo(&text))
+        .unwrap_or_default();
     let system_libs = source.cuda_system_libs();
     DeviceSnapshot {
         cpu,
@@ -238,7 +243,10 @@ fn manifest_libs(install_dir: &Path) -> Option<Vec<InstalledLib>> {
         manifest
             .components
             .into_iter()
-            .map(|comp| InstalledLib { name: comp.name, version: comp.version })
+            .map(|comp| InstalledLib {
+                name: comp.name,
+                version: comp.version,
+            })
             .collect(),
     )
 }
@@ -272,7 +280,10 @@ pub fn parse_nvidia_smi_static(output: &str) -> Option<DeviceGpu> {
         return None;
     }
     let vram_mib = line.split(',').nth(1).and_then(|v| v.trim().parse().ok());
-    Some(DeviceGpu { name: name.to_string(), vram_mib })
+    Some(DeviceGpu {
+        name: name.to_string(),
+        vram_mib,
+    })
 }
 
 /// Имена библиотек из вывода `ldconfig -p`: первый токен каждой записи
@@ -280,14 +291,19 @@ pub fn parse_nvidia_smi_static(output: &str) -> Option<DeviceGpu> {
 /// функция. Служебные строки (счётчик в шапке кэша) не начинаются с
 /// `libcublas*`/`libcuda*`, классификатору не мешают.
 pub fn parse_ldconfig_names(output: &str) -> Vec<&str> {
-    output.lines().filter_map(|line| line.split_whitespace().next()).collect()
+    output
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect()
 }
 
 /// Есть ли в выводе `ldconfig -p` записи с префиксом `prefix` («\tlib…»)
 /// — чистая функция. Записи ldconfig начинаются с таба:
 /// «\tlibcuda.so.1 (libc6,x86-64) => …».
 pub fn parse_ldconfig_entry(output: &str, prefix: &str) -> bool {
-    parse_ldconfig_names(output).into_iter().any(|name| name.starts_with(prefix))
+    parse_ldconfig_names(output)
+        .into_iter()
+        .any(|name| name.starts_with(prefix))
 }
 
 /// Каталоги поиска CUDA-библиотек: стандартные пути + LD_LIBRARY_PATH
@@ -326,7 +342,10 @@ fn cuda_via_ldconfig(prefix: &str) -> bool {
 
 /// Вывод `ldconfig -p` (`None` — команда недоступна/ошибка).
 fn ldconfig_cache() -> Option<String> {
-    let output = std::process::Command::new("ldconfig").arg("-p").output().ok()?;
+    let output = std::process::Command::new("ldconfig")
+        .arg("-p")
+        .output()
+        .ok()?;
     output
         .status
         .success()
@@ -336,7 +355,9 @@ fn ldconfig_cache() -> Option<String> {
 /// CUDA-библиотеки прямым сканом стандартных путей + LD_LIBRARY_PATH.
 fn cuda_via_dirs(prefix: &str) -> bool {
     let ld = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
-    cuda_search_dirs(&ld).iter().any(|dir| dir_has_lib(dir, prefix))
+    cuda_search_dirs(&ld)
+        .iter()
+        .any(|dir| dir_has_lib(dir, prefix))
 }
 
 /// Имена файлов в каталогах поиска CUDA-библиотек (стандартные пути +
@@ -373,7 +394,10 @@ pub fn classify_system_libs<S: AsRef<str>>(names: &[S]) -> CudaSystemLibs {
     if names.iter().any(|name| is_cublas_major12(name.as_ref())) {
         return CudaSystemLibs::Major12;
     }
-    if names.iter().any(|name| name.as_ref().starts_with("libcublas")) {
+    if names
+        .iter()
+        .any(|name| name.as_ref().starts_with("libcublas"))
+    {
         return CudaSystemLibs::OtherMajor;
     }
     CudaSystemLibs::Absent
@@ -434,7 +458,10 @@ flags\t\t: fpu vme";
     fn cpuinfo_parses_model_and_cores() {
         let info = parse_cpuinfo(CPUINFO_TWO_CORES);
         assert_eq!(info.cores, 2);
-        assert_eq!(info.model.as_deref(), Some("Intel(R) Core(TM) i7-9850H CPU @ 2.60GHz"));
+        assert_eq!(
+            info.model.as_deref(),
+            Some("Intel(R) Core(TM) i7-9850H CPU @ 2.60GHz")
+        );
     }
 
     #[test]
@@ -561,7 +588,10 @@ flags\t\t: fpu vme";
             classify_system_libs(&parse_ldconfig_names(output)),
             CudaSystemLibs::Absent
         );
-        assert_eq!(classify_system_libs(&["libcuda.so.1"]), CudaSystemLibs::Absent);
+        assert_eq!(
+            classify_system_libs(&["libcuda.so.1"]),
+            CudaSystemLibs::Absent
+        );
     }
 
     #[test]
@@ -655,7 +685,10 @@ flags\t\t: fpu vme";
     fn installed_libs(names: &[&str]) -> Vec<InstalledLib> {
         names
             .iter()
-            .map(|name| InstalledLib { name: (*name).to_string(), version: "1.0".into() })
+            .map(|name| InstalledLib {
+                name: (*name).to_string(),
+                version: "1.0".into(),
+            })
             .collect()
     }
 
@@ -697,54 +730,97 @@ flags\t\t: fpu vme";
 
     fn snapshot(gpu: Option<DeviceGpu>, driver: bool) -> DeviceSnapshot {
         DeviceSnapshot {
-            cpu: CpuInfo { model: Some("CPU".into()), cores: 8 },
+            cpu: CpuInfo {
+                model: Some("CPU".into()),
+                cores: 8,
+            },
             gpu,
             cuda_driver: driver,
             cuda_libs_system: false,
             cuda_libs_system_mismatch: false,
             cuda_install: CudaInstall::Absent,
-            model: ModelInfo { path: PathBuf::from("m.onnx"), present: true, size_gb: Some(1.0) },
+            model: ModelInfo {
+                path: PathBuf::from("m.onnx"),
+                present: true,
+                size_gb: Some(1.0),
+            },
         }
     }
 
     #[test]
     fn reco_cuda_fp32_when_enough_vram() {
-        let gpu = DeviceGpu { name: "RTX 4090".into(), vram_mib: Some(8192) };
-        assert_eq!(recommend(&snapshot(Some(gpu), true)), Recommendation::CudaFp32);
+        let gpu = DeviceGpu {
+            name: "RTX 4090".into(),
+            vram_mib: Some(8192),
+        };
+        assert_eq!(
+            recommend(&snapshot(Some(gpu), true)),
+            Recommendation::CudaFp32
+        );
     }
 
     #[test]
     fn reco_cuda_fp16_in_middle_band() {
-        let gpu = DeviceGpu { name: "RTX 3050".into(), vram_mib: Some(4096) };
-        assert_eq!(recommend(&snapshot(Some(gpu), true)), Recommendation::CudaFp16);
+        let gpu = DeviceGpu {
+            name: "RTX 3050".into(),
+            vram_mib: Some(4096),
+        };
+        assert_eq!(
+            recommend(&snapshot(Some(gpu), true)),
+            Recommendation::CudaFp16
+        );
     }
 
     #[test]
     fn reco_cpu_below_fp16_band() {
-        let gpu = DeviceGpu { name: "GT 1030".into(), vram_mib: Some(2048) };
-        assert_eq!(recommend(&snapshot(Some(gpu), true)), Recommendation::CpuFp32);
+        let gpu = DeviceGpu {
+            name: "GT 1030".into(),
+            vram_mib: Some(2048),
+        };
+        assert_eq!(
+            recommend(&snapshot(Some(gpu), true)),
+            Recommendation::CpuFp32
+        );
     }
 
     #[test]
     fn reco_cpu_without_driver_even_with_gpu() {
         // nvidia-smi работает, libcuda нет → CUDA EP не поднимется.
-        let gpu = DeviceGpu { name: "RTX 4090".into(), vram_mib: Some(24564) };
-        assert_eq!(recommend(&snapshot(Some(gpu), false)), Recommendation::CpuFp32);
+        let gpu = DeviceGpu {
+            name: "RTX 4090".into(),
+            vram_mib: Some(24564),
+        };
+        assert_eq!(
+            recommend(&snapshot(Some(gpu), false)),
+            Recommendation::CpuFp32
+        );
     }
 
     #[test]
     fn reco_ignores_missing_libs_matrix_unchanged() {
         // Драйвер есть, библиотек нет → матрица НЕ меняется (подпись «после
         // установки библиотек» — забота UI, не recommend).
-        let gpu = DeviceGpu { name: "RTX 4090".into(), vram_mib: Some(24564) };
-        assert_eq!(recommend(&snapshot(Some(gpu), true)), Recommendation::CudaFp32);
+        let gpu = DeviceGpu {
+            name: "RTX 4090".into(),
+            vram_mib: Some(24564),
+        };
+        assert_eq!(
+            recommend(&snapshot(Some(gpu), true)),
+            Recommendation::CudaFp32
+        );
     }
 
     #[test]
     fn reco_cpu_without_gpu_or_unknown_vram() {
         assert_eq!(recommend(&snapshot(None, true)), Recommendation::CpuFp32);
-        let gpu = DeviceGpu { name: "RTX A2000".into(), vram_mib: None };
-        assert_eq!(recommend(&snapshot(Some(gpu), true)), Recommendation::CpuFp32);
+        let gpu = DeviceGpu {
+            name: "RTX A2000".into(),
+            vram_mib: None,
+        };
+        assert_eq!(
+            recommend(&snapshot(Some(gpu), true)),
+            Recommendation::CpuFp32
+        );
     }
 
     // --- collect через мок-источник -------------------------------------------
@@ -756,7 +832,10 @@ flags\t\t: fpu vme";
             Some(CPUINFO_TWO_CORES.to_string())
         }
         fn nvidia_gpu(&self) -> Option<DeviceGpu> {
-            Some(DeviceGpu { name: "RTX 4090".into(), vram_mib: Some(24564) })
+            Some(DeviceGpu {
+                name: "RTX 4090".into(),
+                vram_mib: Some(24564),
+            })
         }
         fn cuda_driver(&self) -> bool {
             true
@@ -765,7 +844,12 @@ flags\t\t: fpu vme";
             CudaSystemLibs::Major12
         }
         fn cuda_manifest(&self) -> Option<Vec<InstalledLib>> {
-            Some(installed_libs(&["cuda_cudart", "cublas", "curand", "cudnn"]))
+            Some(installed_libs(&[
+                "cuda_cudart",
+                "cublas",
+                "curand",
+                "cudnn",
+            ]))
         }
         fn model_path(&self) -> PathBuf {
             PathBuf::from("/nonexistent/model.onnx")
@@ -858,7 +942,10 @@ flags\t\t: fpu vme";
                     url: String::new(),
                     sha256: None,
                     size: 6,
-                    files: vec![ManifestFile { path: "lib/libcublas.so.12".into(), size: 6 }],
+                    files: vec![ManifestFile {
+                        path: "lib/libcublas.so.12".into(),
+                        size: 6,
+                    }],
                 },
             ],
         };
@@ -867,8 +954,14 @@ flags\t\t: fpu vme";
         assert_eq!(
             libs,
             vec![
-                InstalledLib { name: "cuda_cudart".into(), version: "12.9.79".into() },
-                InstalledLib { name: "cublas".into(), version: "12.9.1".into() },
+                InstalledLib {
+                    name: "cuda_cudart".into(),
+                    version: "12.9.79".into()
+                },
+                InstalledLib {
+                    name: "cublas".into(),
+                    version: "12.9.1".into()
+                },
             ]
         );
         // Нет манифеста → None.

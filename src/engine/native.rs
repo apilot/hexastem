@@ -39,16 +39,18 @@ use std::time::{Duration, Instant};
 use flacenc::bitsink::ByteSink;
 use flacenc::component::BitRepr;
 use flacenc::config;
-use flacenc::error::{Verify, Verified};
-use flacenc::source::MemSource;
 use flacenc::encode_with_fixed_block_size;
+use flacenc::error::{Verified, Verify};
+use flacenc::source::MemSource;
 
 use crate::engine::chunker::{chunk_signal, merge_chunks};
 use crate::engine::ort_session::{Ep, OrtSession};
 use crate::engine::resample::resample_stereo;
 use crate::engine::stft::Stft;
 use crate::engine::wav::read_stereo_f32;
-use crate::engine::{CHUNK_SAMPLES, MODEL_SAMPLE_RATE, NUM_STEMS, SPEC_BINS, SPEC_FRAMES, STEM_NAMES};
+use crate::engine::{
+    CHUNK_SAMPLES, MODEL_SAMPLE_RATE, NUM_STEMS, SPEC_BINS, SPEC_FRAMES, STEM_NAMES,
+};
 use crate::error::AppError;
 use crate::pipeline::{EngineEvent, EngineOps, StderrSink};
 
@@ -161,9 +163,14 @@ fn build_backend(model_path: &Path, sink: &StderrSink) -> Result<BuiltBackend, A
                 short_cuda_reason(&cuda_err)
             ));
             let session = OrtSession::new(model_path, Ep::Cpu, sink).map_err(|cpu_err| {
-                AppError::Dsp(format!("model load failed: CUDA: {cuda_err}; CPU: {cpu_err}"))
+                AppError::Dsp(format!(
+                    "model load failed: CUDA: {cuda_err}; CPU: {cpu_err}"
+                ))
             })?;
-            Ok(BuiltBackend { backend: Arc::new(session), device: "cpu".to_string() })
+            Ok(BuiltBackend {
+                backend: Arc::new(session),
+                device: "cpu".to_string(),
+            })
         }
     }
 }
@@ -245,7 +252,11 @@ fn separate_chunk(
         for (channel, samples) in pair.iter_mut().enumerate() {
             let base = (stem * 2 + channel) * SPEC_LEN;
             let mut chunk = vec![0.0f32; CHUNK_SAMPLES];
-            stft.inverse(&out_real[base..base + SPEC_LEN], &out_imag[base..base + SPEC_LEN], &mut chunk)?;
+            stft.inverse(
+                &out_real[base..base + SPEC_LEN],
+                &out_imag[base..base + SPEC_LEN],
+                &mut chunk,
+            )?;
             *samples = chunk;
         }
         stems.push(pair);
@@ -286,10 +297,15 @@ fn separate_signal(
     let chunks_r = chunk_signal(&channels[1]);
     // Одинаковое число чанков следует из одинаковой длины каналов (chunker
     // детерминирован); assert страхует от регрессии чанкера.
-    assert_eq!(chunks_l.len(), chunks_r.len(), "chunker обязан резать каналы поровну");
+    assert_eq!(
+        chunks_l.len(),
+        chunks_r.len(),
+        "chunker обязан резать каналы поровну"
+    );
 
     // collected[stem][channel] — список чанков стема (для merge_chunks).
-    let mut collected: Vec<[Vec<Vec<f32>>; 2]> = (0..NUM_STEMS).map(|_| [Vec::new(), Vec::new()]).collect();
+    let mut collected: Vec<[Vec<Vec<f32>>; 2]> =
+        (0..NUM_STEMS).map(|_| [Vec::new(), Vec::new()]).collect();
     for (chunk_l, chunk_r) in chunks_l.iter().zip(&chunks_r) {
         if cancel.load(Ordering::Relaxed) {
             return Err(AppError::Dsp(CANCELLED.to_string()));
@@ -306,7 +322,10 @@ fn separate_signal(
     collected
         .into_iter()
         .map(|pair| {
-            Ok([merge_chunks(&pair[0], num_samples)?, merge_chunks(&pair[1], num_samples)?])
+            Ok([
+                merge_chunks(&pair[0], num_samples)?,
+                merge_chunks(&pair[1], num_samples)?,
+            ])
         })
         .collect::<Result<Vec<_>, AppError>>()
 }
@@ -314,7 +333,11 @@ fn separate_signal(
 fn encoder_config() -> Result<&'static Verified<config::Encoder>, AppError> {
     static CONFIG: OnceLock<Result<Verified<config::Encoder>, String>> = OnceLock::new();
     CONFIG
-        .get_or_init(|| config::Encoder::default().into_verified().map_err(|(_, e)| e.to_string()))
+        .get_or_init(|| {
+            config::Encoder::default()
+                .into_verified()
+                .map_err(|(_, e)| e.to_string())
+        })
         .as_ref()
         .map_err(|msg| AppError::Dsp(format!("flac encoder config: {msg}")))
 }
@@ -343,7 +366,10 @@ fn write_stem_flac(
     stream
         .write(&mut sink)
         .map_err(|e| AppError::Dsp(format!("flac write `{}`: {e}", path.display())))?;
-    fs::write(path, sink.as_slice()).map_err(|source| AppError::Io { path: path.to_path_buf(), source })?;
+    fs::write(path, sink.as_slice()).map_err(|source| AppError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
     Ok(())
 }
 
@@ -366,7 +392,12 @@ fn round_pct(pct: f64) -> f64 {
 }
 
 /// Точный pct по чанкам: (files_done + chunks_done/total_chunks) / total_files.
-fn exact_pct(files_done: usize, chunks_done: usize, total_chunks: usize, total_files: usize) -> f64 {
+fn exact_pct(
+    files_done: usize,
+    chunks_done: usize,
+    total_chunks: usize,
+    total_files: usize,
+) -> f64 {
     if total_files == 0 || total_chunks == 0 {
         return 0.0;
     }
@@ -387,14 +418,22 @@ struct ChunkState {
 
 impl ChunkState {
     fn new(total_chunks: usize) -> Self {
-        Self { total_chunks, chunks_done: 0, avg_chunk_secs: 0.0, cur_started: None }
+        Self {
+            total_chunks,
+            chunks_done: 0,
+            avg_chunk_secs: 0.0,
+            cur_started: None,
+        }
     }
 
     /// Обновление воркером после завершения чанка (кумулятивное среднее).
     fn record_chunk(&mut self, secs: f64) {
         let done = self.chunks_done as f64;
-        self.avg_chunk_secs =
-            if done == 0.0 { secs } else { (self.avg_chunk_secs * done + secs) / (done + 1.0) };
+        self.avg_chunk_secs = if done == 0.0 {
+            secs
+        } else {
+            (self.avg_chunk_secs * done + secs) / (done + 1.0)
+        };
         self.chunks_done += 1;
         self.cur_started = Some(Instant::now());
     }
@@ -432,7 +471,9 @@ pub struct NativeEngine {
 
 impl std::fmt::Debug for NativeEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NativeEngine").field("model_path", &self.model_path).finish_non_exhaustive()
+        f.debug_struct("NativeEngine")
+            .field("model_path", &self.model_path)
+            .finish_non_exhaustive()
     }
 }
 
@@ -497,7 +538,10 @@ impl EngineOps for NativeEngine {
                         error: message.clone(),
                     });
                 }
-                on_event(EngineEvent::BatchDone { ok: 0, failed: files.len() as u32 });
+                on_event(EngineEvent::BatchDone {
+                    ok: 0,
+                    failed: files.len() as u32,
+                });
                 return Ok(());
             }
         };
@@ -531,7 +575,10 @@ impl EngineOps for NativeEngine {
                 ok += 1;
             } else {
                 failed += 1;
-                on_event(EngineEvent::FileError { file: path, error: last_error });
+                on_event(EngineEvent::FileError {
+                    file: path,
+                    error: last_error,
+                });
             }
         }
         on_event(EngineEvent::BatchDone { ok, failed });
@@ -553,7 +600,12 @@ impl NativeEngine {
 }
 
 fn progress(file: &str, stage: &str, pct: f64, estimated: bool) -> EngineEvent {
-    EngineEvent::Progress { file: file.to_string(), stage: stage.to_string(), pct: round_pct(pct), estimated }
+    EngineEvent::Progress {
+        file: file.to_string(),
+        stage: stage.to_string(),
+        pct: round_pct(pct),
+        estimated,
+    }
 }
 
 impl NativeEngine {
@@ -576,9 +628,21 @@ impl NativeEngine {
             if self.cancelled.load(Ordering::Relaxed) {
                 return (false, CANCELLED.to_string());
             }
-            match self.separate_one(backend, stft, file, files_done, total_files, output_dir, on_event) {
+            match self.separate_one(
+                backend,
+                stft,
+                file,
+                files_done,
+                total_files,
+                output_dir,
+                on_event,
+            ) {
                 Ok((stems, seconds)) => {
-                    on_event(EngineEvent::FileDone { file: path.to_string(), stems, seconds });
+                    on_event(EngineEvent::FileDone {
+                        file: path.to_string(),
+                        stems,
+                        seconds,
+                    });
                     return (true, String::new());
                 }
                 Err(err) => {
@@ -661,12 +725,21 @@ impl NativeEngine {
         let paths = stem_output_paths(output_dir, file);
         for (path, stem) in paths.iter().zip(&stems) {
             if let Some(dir) = path.parent() {
-                fs::create_dir_all(dir).map_err(|source| AppError::Io { path: dir.to_path_buf(), source })?;
+                fs::create_dir_all(dir).map_err(|source| AppError::Io {
+                    path: dir.to_path_buf(),
+                    source,
+                })?;
             }
             write_stem_flac(path, source_rate, stem, num_frames)?;
         }
         let seconds = (started.elapsed().as_secs_f64() * 100.0).round() / 100.0;
-        Ok((paths.iter().map(|p| p.to_string_lossy().into_owned()).collect(), seconds))
+        Ok((
+            paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+            seconds,
+        ))
     }
 }
 
@@ -714,8 +787,12 @@ fn run_with_progress(
                     if snapshot.chunks_done != emitted_chunks {
                         // Точный прогресс: граница чанка только что пройдена.
                         emitted_chunks = snapshot.chunks_done;
-                        let pct =
-                            exact_pct(files_done, snapshot.chunks_done, snapshot.total_chunks, total_files);
+                        let pct = exact_pct(
+                            files_done,
+                            snapshot.chunks_done,
+                            snapshot.total_chunks,
+                            total_files,
+                        );
                         on_event(progress(file, "separate", pct, false));
                     } else {
                         // Оценка между чанками по скользящему среднему (est, кап 95%).
@@ -732,7 +809,10 @@ fn run_with_progress(
 
 /// `Vec<Vec<f32>>` (длина 2) → `[Vec<f32>; 2]` (контракт resample_stereo).
 fn into_pair(mut channels: Vec<Vec<f32>>) -> [Vec<f32>; 2] {
-    assert!(channels.len() == 2, "resample_stereo возвращает ровно 2 канала");
+    assert!(
+        channels.len() == 2,
+        "resample_stereo возвращает ровно 2 канала"
+    );
     let right = channels.pop().expect("len == 2 проверен");
     let left = channels.pop().expect("len == 2 проверен");
     [left, right]
@@ -805,7 +885,10 @@ mod tests {
 
         /// Отказ после `n` успешных вызовов (для ретрай-сценариев).
         fn failing_after(self, n: usize) -> Self {
-            Self { fail_after: n, ..self }
+            Self {
+                fail_after: n,
+                ..self
+            }
         }
 
         fn call_count(&self) -> usize {
@@ -814,9 +897,16 @@ mod tests {
     }
 
     impl InferenceBackend for MockBackend {
-        fn run(&self, spec_real: &[f32], spec_imag: &[f32]) -> Result<(Vec<f32>, Vec<f32>), AppError> {
+        fn run(
+            &self,
+            spec_real: &[f32],
+            spec_imag: &[f32],
+        ) -> Result<(Vec<f32>, Vec<f32>), AppError> {
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
-            self.seen_inputs.lock().expect("inputs lock").push((spec_real.to_vec(), spec_imag.to_vec()));
+            self.seen_inputs
+                .lock()
+                .expect("inputs lock")
+                .push((spec_real.to_vec(), spec_imag.to_vec()));
             if call >= self.fail_after {
                 return Err(AppError::Dsp("mock backend forced failure".to_string()));
             }
@@ -832,7 +922,10 @@ mod tests {
                 .lock()
                 .expect("factory lock")
                 .take()
-                .map(|backend| BuiltBackend { backend, device: "mock".to_string() })
+                .map(|backend| BuiltBackend {
+                    backend,
+                    device: "mock".to_string(),
+                })
                 .ok_or_else(|| AppError::Dsp("mock factory exhausted".to_string()))
         })
     }
@@ -863,10 +956,19 @@ mod tests {
 
     #[test]
     fn parse_gpu_name_takes_first_stripped_line() {
-        assert_eq!(parse_gpu_name("NVIDIA GeForce RTX 3060\n"), Some("NVIDIA GeForce RTX 3060".into()));
-        assert_eq!(parse_gpu_name("NVIDIA GeForce RTX 3060\r\n"), Some("NVIDIA GeForce RTX 3060".into()));
+        assert_eq!(
+            parse_gpu_name("NVIDIA GeForce RTX 3060\n"),
+            Some("NVIDIA GeForce RTX 3060".into())
+        );
+        assert_eq!(
+            parse_gpu_name("NVIDIA GeForce RTX 3060\r\n"),
+            Some("NVIDIA GeForce RTX 3060".into())
+        );
         // CSV может брать строки в кавычки — снимаем их.
-        assert_eq!(parse_gpu_name("\"NVIDIA GeForce RTX 3060\"\n"), Some("NVIDIA GeForce RTX 3060".into()));
+        assert_eq!(
+            parse_gpu_name("\"NVIDIA GeForce RTX 3060\"\n"),
+            Some("NVIDIA GeForce RTX 3060".into())
+        );
         // Многострочный вывод (несколько GPU) — только первая строка.
         assert_eq!(parse_gpu_name("RTX A\nRTX B\n"), Some("RTX A".into()));
     }
@@ -987,17 +1089,20 @@ mod tests {
         // фолбэка фабрики идёт в sink движка.
         let lines = line_collector();
         let collector = Arc::clone(&lines);
-        let engine = NativeEngine::new(Path::new("/hexastem/definitely_missing.onnx"))
-            .on_stderr(Box::new(move |line: &str| {
+        let engine = NativeEngine::new(Path::new("/hexastem/definitely_missing.onnx")).on_stderr(
+            Box::new(move |line: &str| {
                 collector.lock().expect("sink mutex").push(line.to_string());
-            }));
+            }),
+        );
         let out = std::env::temp_dir().join(format!("hexastem_sink_out_{}", std::process::id()));
         let mut events = Vec::new();
         let result =
             engine.separate_batch(&[PathBuf::from("take.wav")], &out, &mut |e| events.push(e));
         assert!(result.is_ok(), "сбой фабрики — отказы файлов, не паника");
         assert!(
-            events.iter().any(|e| matches!(e, EngineEvent::FileError { error, .. }
+            events
+                .iter()
+                .any(|e| matches!(e, EngineEvent::FileError { error, .. }
                 if error.contains("model load failed"))),
             "файлы отказом из-за модели: {events:?}"
         );
@@ -1011,7 +1116,10 @@ mod tests {
     #[test]
     fn stem_output_paths_follow_expected_layout() {
         let paths = stem_output_paths(Path::new("/tmp/out"), Path::new("/work/song.wav"));
-        let actual: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let actual: Vec<String> = paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
         let expected: Vec<String> = STEM_NAMES
             .iter()
             .map(|stem| format!("/tmp/out/song/{stem}.flac"))
@@ -1027,7 +1135,10 @@ mod tests {
         assert_eq!(state.chunks_done, 1);
         assert_eq!(state.avg_chunk_secs, 1.0);
         state.record_chunk(1.0);
-        assert!((state.avg_chunk_secs - 1.0).abs() < 1e-12, "среднее стабильно");
+        assert!(
+            (state.avg_chunk_secs - 1.0).abs() < 1e-12,
+            "среднее стабильно"
+        );
         let frac = state.estimated_file_frac();
         assert!((0.5..=0.75).contains(&frac), "frac = {frac}");
     }
@@ -1037,10 +1148,15 @@ mod tests {
     #[test]
     fn separate_chunk_input_is_channel_major_stft_concat() {
         let stft = Stft::new();
-        let chunk_l: Vec<f32> = (0..CHUNK_SAMPLES).map(|i| (i as f32 * 0.01).sin() * 0.3).collect();
-        let chunk_r: Vec<f32> = (0..CHUNK_SAMPLES).map(|i| (i as f32 * 0.017).cos() * 0.2).collect();
+        let chunk_l: Vec<f32> = (0..CHUNK_SAMPLES)
+            .map(|i| (i as f32 * 0.01).sin() * 0.3)
+            .collect();
+        let chunk_r: Vec<f32> = (0..CHUNK_SAMPLES)
+            .map(|i| (i as f32 * 0.017).cos() * 0.2)
+            .collect();
 
-        let backend = MockBackend::responding(|_, _| (vec![0.0f32; OUT_LEN], vec![0.0f32; OUT_LEN]));
+        let backend =
+            MockBackend::responding(|_, _| (vec![0.0f32; OUT_LEN], vec![0.0f32; OUT_LEN]));
         let _ = separate_chunk(&backend, &stft, &chunk_l, &chunk_r).expect("chunk ok");
 
         let inputs = backend.seen_inputs.lock().expect("inputs");
@@ -1062,8 +1178,12 @@ mod tests {
         // канала с множителем (stem+1): после iSTFT стем s ≈ канал×(s+1) —
         // это проверяет индексацию выхода по обеим осям.
         let stft = Stft::new();
-        let chunk_l: Vec<f32> = (0..CHUNK_SAMPLES).map(|i| (i as f32 * 0.011).sin() * 0.25).collect();
-        let chunk_r: Vec<f32> = (0..CHUNK_SAMPLES).map(|i| (i as f32 * 0.019).sin() * 0.25).collect();
+        let chunk_l: Vec<f32> = (0..CHUNK_SAMPLES)
+            .map(|i| (i as f32 * 0.011).sin() * 0.25)
+            .collect();
+        let chunk_r: Vec<f32> = (0..CHUNK_SAMPLES)
+            .map(|i| (i as f32 * 0.019).sin() * 0.25)
+            .collect();
         let (l_real, l_imag) = stft.forward(&chunk_l).expect("forward");
         let (r_real, r_imag) = stft.forward(&chunk_r).expect("forward");
 
@@ -1095,13 +1215,7 @@ mod tests {
             for (channel, source) in [&chunk_l, &chunk_r].into_iter().enumerate() {
                 let out = &pair[channel];
                 assert_eq!(out.len(), CHUNK_SAMPLES);
-                for (i, (&a, &b)) in out
-                    .iter()
-                    .zip(source)
-                    .enumerate()
-                    .skip(2_048)
-                    .take(10_000)
-                {
+                for (i, (&a, &b)) in out.iter().zip(source).enumerate().skip(2_048).take(10_000) {
                     assert!(
                         (a - b * gain).abs() < 5e-3 * gain.max(1.0),
                         "stem {stem} ch {channel} pos {i}: {a} vs {}",
@@ -1120,15 +1234,22 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let channels = [lcg_signal(50_000, 7), lcg_signal(50_000, 11)];
         let mut chunks_seen = Vec::new();
-        let stems = separate_signal(&MockBackend::zeros(), &stft, &channels, &cancel, |done, _| {
-            chunks_seen.push(done)
-        })
+        let stems = separate_signal(
+            &MockBackend::zeros(),
+            &stft,
+            &channels,
+            &cancel,
+            |done, _| chunks_seen.push(done),
+        )
         .expect("separate ok");
         assert_eq!(stems.len(), NUM_STEMS);
         for pair in &stems {
             assert_eq!(pair[0].len(), 50_000, "длина = длине входа");
             assert_eq!(pair[1].len(), 50_000);
-            assert!(pair.iter().all(|c| c.iter().all(|&s| s == 0.0)), "нули → тишина");
+            assert!(
+                pair.iter().all(|c| c.iter().all(|&s| s == 0.0)),
+                "нули → тишина"
+            );
         }
         assert_eq!(chunks_seen, vec![1], "один чанк на 50k сэмплов");
     }
@@ -1157,7 +1278,8 @@ mod tests {
             }
             (out_real, out_imag)
         });
-        let stems = separate_signal(&backend, &stft, &channels, &cancel, |_, _| {}).expect("separate ok");
+        let stems =
+            separate_signal(&backend, &stft, &channels, &cancel, |_, _| {}).expect("separate ok");
         assert_eq!(stems.len(), NUM_STEMS);
         // Края чанков (±N_FFT, reflect-пад + OLA-огибающая) шумят — сверяем
         // только «безопасные зоны»: interior неперекрытой части и центр
@@ -1184,17 +1306,22 @@ mod tests {
         let stft = Stft::new();
         let cancel = AtomicBool::new(false);
         let channels = [vec![0.0; 10], vec![0.0; 9]];
-        let err =
-            separate_signal(&MockBackend::zeros(), &stft, &channels, &cancel, |_, _| {})
-                .expect_err("расхождение каналов");
+        let err = separate_signal(&MockBackend::zeros(), &stft, &channels, &cancel, |_, _| {})
+            .expect_err("расхождение каналов");
         assert!(matches!(err, AppError::Dsp(_)));
     }
     #[test]
     fn separate_signal_empty_input_is_error() {
         let stft = Stft::new();
         let cancel = AtomicBool::new(false);
-        let err = separate_signal(&MockBackend::zeros(), &stft, &[Vec::new(), Vec::new()], &cancel, |_, _| ())
-            .expect_err("пустой вход");
+        let err = separate_signal(
+            &MockBackend::zeros(),
+            &stft,
+            &[Vec::new(), Vec::new()],
+            &cancel,
+            |_, _| (),
+        )
+        .expect_err("пустой вход");
         assert!(matches!(err, AppError::Dsp(_)));
     }
 
@@ -1208,16 +1335,10 @@ mod tests {
         // Отмена взводится после первого чанка → второй не должен стартовать.
         let flag = Arc::clone(&cancel);
         let mut chunks_run = 0usize;
-        let result = separate_signal(
-            &MockBackend::zeros(),
-            &stft,
-            &channels,
-            &cancel,
-            |_, _| {
-                chunks_run += 1;
-                flag.store(true, Ordering::SeqCst);
-            },
-        );
+        let result = separate_signal(&MockBackend::zeros(), &stft, &channels, &cancel, |_, _| {
+            chunks_run += 1;
+            flag.store(true, Ordering::SeqCst);
+        });
         assert!(result.is_err(), "отмена должна прервать конвейер");
         assert!(
             matches!(result.unwrap_err(), AppError::Dsp(msg) if msg.contains("cancelled")),
@@ -1231,8 +1352,10 @@ mod tests {
         let stft = Stft::new();
         let cancel = AtomicBool::new(false);
         let channels = [lcg_signal(1000, 1), lcg_signal(1000, 1)];
-        let backend = Arc::new(MockBackend::responding(|_, _| (Vec::new(), Vec::new())).failing_after(0));
-        let err = separate_signal(&*backend, &stft, &channels, &cancel, |_, _| ()).expect_err("бэкенд падает");
+        let backend =
+            Arc::new(MockBackend::responding(|_, _| (Vec::new(), Vec::new())).failing_after(0));
+        let err = separate_signal(&*backend, &stft, &channels, &cancel, |_, _| ())
+            .expect_err("бэкенд падает");
         assert!(matches!(err, AppError::Dsp(_)));
         assert_eq!(backend.call_count(), 1);
     }
@@ -1299,7 +1422,9 @@ mod tests {
         let mut writer = hound::WavWriter::create(path, spec).expect("fixture wav");
         for &s in samples {
             for channel in [s, -s] {
-                writer.write_sample((channel * 32_767.0).round() as i16).expect("fixture sample");
+                writer
+                    .write_sample((channel * 32_767.0).round() as i16)
+                    .expect("fixture sample");
             }
         }
         writer.finalize().expect("fixture finalize");
@@ -1316,7 +1441,9 @@ mod tests {
     /// Прогон батча со сбором всех событий.
     fn collect_events(engine: &NativeEngine, files: &[PathBuf], out: &Path) -> Vec<EngineEvent> {
         let mut events = Vec::new();
-        engine.separate_batch(files, out, &mut |event| events.push(event)).expect("batch ok");
+        engine
+            .separate_batch(files, out, &mut |event| events.push(event))
+            .expect("batch ok");
         events
     }
 
@@ -1333,8 +1460,8 @@ mod tests {
         let wav = dir.join("song.wav");
         write_wav(&wav, 44_100, &sine_stereo(44_100, 0.5, 220.0));
 
-        let engine =
-            NativeEngine::new(Path::new("/unused.onnx")).with_backend_factory(factory_of(Arc::new(MockBackend::zeros())));
+        let engine = NativeEngine::new(Path::new("/unused.onnx"))
+            .with_backend_factory(factory_of(Arc::new(MockBackend::zeros())));
         let events = collect_events(&engine, std::slice::from_ref(&wav), &dir);
 
         // Протокол: load 0 → load 100 → device → separate 0 → file_done → batch_done.
@@ -1346,7 +1473,9 @@ mod tests {
             2,
             "load 0% и 100%: {events:?}"
         );
-        assert!(events.iter().any(|e| matches!(e, EngineEvent::Device { name } if name == "mock")));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::Device { name } if name == "mock")));
         let Some((stems, seconds)) = events.iter().find_map(|e| match e {
             EngineEvent::FileDone { stems, seconds, .. } => Some((stems.clone(), *seconds)),
             _ => None,
@@ -1357,12 +1486,23 @@ mod tests {
         assert_eq!(stems.len(), 6, "по стему на имя");
         for (i, stem) in stems.iter().enumerate() {
             assert!(Path::new(stem).is_file(), "{stem} записан");
-            let name = Path::new(stem).file_name().expect("file name").to_string_lossy().into_owned();
-            assert_eq!(name, format!("{}.flac", STEM_NAMES[i]), "имена в порядке STEM_NAMES");
+            let name = Path::new(stem)
+                .file_name()
+                .expect("file name")
+                .to_string_lossy()
+                .into_owned();
+            assert_eq!(
+                name,
+                format!("{}.flac", STEM_NAMES[i]),
+                "имена в порядке STEM_NAMES"
+            );
         }
         assert_eq!(
             stems[0],
-            dir.join("song").join("bass.flac").to_string_lossy().into_owned(),
+            dir.join("song")
+                .join("bass.flac")
+                .to_string_lossy()
+                .into_owned(),
             "раскладка <output_dir>/<file_stem>/<stem>.flac"
         );
 
@@ -1371,7 +1511,11 @@ mod tests {
         let info = reader.streaminfo();
         assert_eq!(info.sample_rate, 44_100, "passthrough: sr источника");
         assert_eq!(info.bits_per_sample, 24);
-        assert_eq!(info.samples.expect("samples"), 22_050, "0.5 c при 44.1k (кадры на канал)");
+        assert_eq!(
+            info.samples.expect("samples"),
+            22_050,
+            "0.5 c при 44.1k (кадры на канал)"
+        );
         assert_eq!(
             events.last(),
             Some(&EngineEvent::BatchDone { ok: 1, failed: 0 }),
@@ -1386,8 +1530,8 @@ mod tests {
         let wav = dir.join("take.wav");
         write_wav(&wav, 48_000, &sine_stereo(48_000, 0.5, 330.0));
 
-        let engine =
-            NativeEngine::new(Path::new("/unused.onnx")).with_backend_factory(factory_of(Arc::new(MockBackend::zeros())));
+        let engine = NativeEngine::new(Path::new("/unused.onnx"))
+            .with_backend_factory(factory_of(Arc::new(MockBackend::zeros())));
         let events = collect_events(&engine, std::slice::from_ref(&wav), &dir);
         let Some(stems) = events.iter().find_map(|e| match e {
             EngineEvent::FileDone { stems, .. } => Some(stems.clone()),
@@ -1399,7 +1543,11 @@ mod tests {
         let reader = claxon::FlacReader::open(&stems[0]).expect("flac");
         let info = reader.streaminfo();
         assert_eq!(info.sample_rate, 48_000, "стемы в частоте источника");
-        assert_eq!(info.samples.expect("samples"), 24_000, "длительность совпадает с исходником");
+        assert_eq!(
+            info.samples.expect("samples"),
+            24_000,
+            "длительность совпадает с исходником"
+        );
 
         // Ресемпл туда-обратно действительно был: бэкенд получил чанк в 44.1k
         // (24_000·147/160 = 22_050 сэмплов — один чанк).
@@ -1427,7 +1575,10 @@ mod tests {
             events.iter().find(|e| matches!(e, EngineEvent::FileError { .. })),
             Some(EngineEvent::FileError { error, .. }) if error.contains("forced failure")
         ));
-        assert_eq!(events.last(), Some(&EngineEvent::BatchDone { ok: 0, failed: 1 }));
+        assert_eq!(
+            events.last(),
+            Some(&EngineEvent::BatchDone { ok: 0, failed: 1 })
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1438,16 +1589,23 @@ mod tests {
         write_wav(&wav, 44_100, &sine_stereo(44_100, 0.2, 110.0));
 
         // Первый инференс падает, второй — успех (тишина): файл должен сойтись.
-        let backend =
-            Arc::new(MockBackend::responding(|_, _| (vec![0.0f32; OUT_LEN], vec![0.0f32; OUT_LEN]))
-                .failing_after(1));
-        let engine = NativeEngine::new(Path::new("/unused.onnx")).with_backend_factory(factory_of(backend));
+        let backend = Arc::new(
+            MockBackend::responding(|_, _| (vec![0.0f32; OUT_LEN], vec![0.0f32; OUT_LEN]))
+                .failing_after(1),
+        );
+        let engine =
+            NativeEngine::new(Path::new("/unused.onnx")).with_backend_factory(factory_of(backend));
         let events = collect_events(&engine, &[wav], &dir);
         assert!(
-            events.iter().any(|e| matches!(e, EngineEvent::FileDone { .. })),
+            events
+                .iter()
+                .any(|e| matches!(e, EngineEvent::FileDone { .. })),
             "файл сошёлся со второй попытки: {events:?}"
         );
-        assert_eq!(events.last(), Some(&EngineEvent::BatchDone { ok: 1, failed: 0 }));
+        assert_eq!(
+            events.last(),
+            Some(&EngineEvent::BatchDone { ok: 1, failed: 0 })
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1463,10 +1621,20 @@ mod tests {
         engine.kill_current_engine();
         let events = collect_events(&engine, &[wav, dir.join("y.wav")], &dir);
 
-        assert_eq!(backend.call_count(), 0, "инференс не запускается после отмены");
-        let errors = events.iter().filter(|e| matches!(e, EngineEvent::FileError { .. })).count();
+        assert_eq!(
+            backend.call_count(),
+            0,
+            "инференс не запускается после отмены"
+        );
+        let errors = events
+            .iter()
+            .filter(|e| matches!(e, EngineEvent::FileError { .. }))
+            .count();
         assert_eq!(errors, 2, "оба файла получили file_error: {events:?}");
-        assert_eq!(events.last(), Some(&EngineEvent::BatchDone { ok: 0, failed: 2 }));
+        assert_eq!(
+            events.last(),
+            Some(&EngineEvent::BatchDone { ok: 0, failed: 2 })
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1487,12 +1655,19 @@ mod tests {
         let engine = engine.with_backend_factory(factory_of(backend.clone()));
         let events = collect_events(&engine, &[wav], &dir);
 
-        assert_eq!(backend.call_count(), 1, "после cancel следующий чанк/ретрай не идут");
+        assert_eq!(
+            backend.call_count(),
+            1,
+            "после cancel следующий чанк/ретрай не идут"
+        );
         assert!(matches!(
             events.iter().find(|e| matches!(e, EngineEvent::FileError { .. })),
             Some(EngineEvent::FileError { error, .. }) if error.contains("cancelled")
         ));
-        assert_eq!(events.last(), Some(&EngineEvent::BatchDone { ok: 0, failed: 1 }));
+        assert_eq!(
+            events.last(),
+            Some(&EngineEvent::BatchDone { ok: 0, failed: 1 })
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1507,11 +1682,22 @@ mod tests {
         let engine = NativeEngine::new(Path::new("/unused.onnx")).with_backend_factory(factory);
         let events = collect_events(&engine, &[wav, dir.join("b.wav")], &dir);
 
-        let errors: Vec<&EngineEvent> =
-            events.iter().filter(|e| matches!(e, EngineEvent::FileError { .. })).collect();
-        assert_eq!(errors.len(), 2, "сбой загрузки отказывает все файлы: {events:?}");
-        assert!(matches!(&errors[0], EngineEvent::FileError { error, .. } if error.contains("model load failed")));
-        assert_eq!(events.last(), Some(&EngineEvent::BatchDone { ok: 0, failed: 2 }));
+        let errors: Vec<&EngineEvent> = events
+            .iter()
+            .filter(|e| matches!(e, EngineEvent::FileError { .. }))
+            .collect();
+        assert_eq!(
+            errors.len(),
+            2,
+            "сбой загрузки отказывает все файлы: {events:?}"
+        );
+        assert!(
+            matches!(&errors[0], EngineEvent::FileError { error, .. } if error.contains("model load failed"))
+        );
+        assert_eq!(
+            events.last(),
+            Some(&EngineEvent::BatchDone { ok: 0, failed: 2 })
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1521,8 +1707,8 @@ mod tests {
         let file = dir.join("notes.wav");
         fs::write(&file, b"definitely not a wav file....").expect("fixture");
 
-        let engine =
-            NativeEngine::new(Path::new("/unused.onnx")).with_backend_factory(factory_of(Arc::new(MockBackend::zeros())));
+        let engine = NativeEngine::new(Path::new("/unused.onnx"))
+            .with_backend_factory(factory_of(Arc::new(MockBackend::zeros())));
         let events = collect_events(&engine, &[file], &dir);
         assert!(
             matches!(
@@ -1536,8 +1722,8 @@ mod tests {
 
     #[test]
     fn engine_empty_batch_is_noop() {
-        let engine =
-            NativeEngine::new(Path::new("/unused.onnx")).with_backend_factory(factory_of(Arc::new(MockBackend::zeros())));
+        let engine = NativeEngine::new(Path::new("/unused.onnx"))
+            .with_backend_factory(factory_of(Arc::new(MockBackend::zeros())));
         let mut events = Vec::new();
         let result = engine.separate_batch(&[], Path::new("/tmp"), &mut |event| events.push(event));
         assert!(result.is_ok());
@@ -1566,9 +1752,12 @@ mod tests {
         let separate: Vec<(f64, bool)> = events
             .iter()
             .filter_map(|e| match e {
-                EngineEvent::Progress { stage, pct, estimated, .. } if stage == "separate" => {
-                    Some((*pct, *estimated))
-                }
+                EngineEvent::Progress {
+                    stage,
+                    pct,
+                    estimated,
+                    ..
+                } if stage == "separate" => Some((*pct, *estimated)),
                 _ => None,
             })
             .collect();
@@ -1577,7 +1766,9 @@ mod tests {
             "старт файла — точные 0%: {separate:?}"
         );
         assert!(
-            separate.iter().any(|(pct, est)| (*pct - 50.0).abs() < 0.1 && !est),
+            separate
+                .iter()
+                .any(|(pct, est)| (*pct - 50.0).abs() < 0.1 && !est),
             "после первого чанка из двух — точные 50%: {separate:?}"
         );
         let _ = fs::remove_dir_all(&dir);

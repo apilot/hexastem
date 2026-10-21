@@ -69,28 +69,42 @@ fn parse_gvfs_mount(path: &str) -> Option<RemotePathHint> {
             _ => {}
         }
     }
-    Some(RemotePathHint { host: host?, share: share?, remote_dir: normalize_rel(rel) })
+    Some(RemotePathHint {
+        host: host?,
+        share: share?,
+        remote_dir: normalize_rel(rel),
+    })
 }
 
 /// `smb://[user@]host[:port]/share/<rel>`: первый сегмент пути — шара.
 fn parse_smb_url(url: &str) -> Option<RemotePathHint> {
     let rest = url.strip_prefix(SMB_URL_PREFIX)?;
     let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
     let host = host_without_port(host)?;
     let mut segments = path.split('/');
     let share = segments.next().unwrap_or("");
     if share.is_empty() {
         return None; // без шары прогон невозможен — это не подсказка
     }
-    let rel = segments.filter(|segment| !segment.is_empty()).collect::<Vec<_>>();
-    Some(RemotePathHint { host: host.to_string(), share: share.to_string(), remote_dir: rel.join("/") })
+    let rel = segments
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>();
+    Some(RemotePathHint {
+        host: host.to_string(),
+        share: share.to_string(),
+        remote_dir: rel.join("/"),
+    })
 }
 
 /// Хост до `:`; порт (если указан) должен быть числом — иначе это мусор.
 fn host_without_port(host: &str) -> Option<&str> {
     match host.split_once(':') {
-        Some((host, port)) if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) => {
+        Some((host, port))
+            if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
             Some(host)
         }
         Some(_) => None,
@@ -100,7 +114,10 @@ fn host_without_port(host: &str) -> Option<&str> {
 
 /// Схлопнуть слэши в относительном пути: ведущий, дублирующиеся и хвостовой.
 fn normalize_rel(rel: &str) -> String {
-    rel.split('/').filter(|segment| !segment.is_empty()).collect::<Vec<_>>().join("/")
+    rel.split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 #[cfg(test)]
@@ -108,7 +125,11 @@ mod tests {
     use super::*;
 
     fn hint(host: &str, share: &str, remote_dir: &str) -> Option<RemotePathHint> {
-        Some(RemotePathHint { host: host.into(), share: share.into(), remote_dir: remote_dir.into() })
+        Some(RemotePathHint {
+            host: host.into(),
+            share: share.into(),
+            remote_dir: remote_dir.into(),
+        })
     }
 
     /// Золотая таблица: боевой сценарий владельца + варианты GVFS и `smb://`.

@@ -19,7 +19,10 @@ pub struct LocalFs;
 
 /// `AppError::Io` с путём (все операции локального диска).
 fn io_error(path: &Path, source: std::io::Error) -> AppError {
-    AppError::Io { path: path.to_path_buf(), source }
+    AppError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
 }
 
 /// `true`, если оба пути указывают на один и тот же файл: канонические пути
@@ -38,7 +41,9 @@ impl SmbOps for LocalFs {
         let mut entries = Vec::new();
         for item in fs::read_dir(dir).map_err(|source| io_error(dir, source))? {
             let entry = item.map_err(|source| io_error(dir, source))?;
-            let metadata = entry.metadata().map_err(|source| io_error(&entry.path(), source))?;
+            let metadata = entry
+                .metadata()
+                .map_err(|source| io_error(&entry.path(), source))?;
             entries.push(SmbEntry {
                 name: entry.file_name().to_string_lossy().into_owned(),
                 is_dir: metadata.is_dir(),
@@ -60,14 +65,18 @@ impl SmbOps for LocalFs {
         if let Some(parent) = local.parent() {
             fs::create_dir_all(parent).map_err(|source| io_error(parent, source))?;
         }
-        fs::copy(remote, local).map(|_| ()).map_err(|source| io_error(remote, source))
+        fs::copy(remote, local)
+            .map(|_| ())
+            .map_err(|source| io_error(remote, source))
     }
 
     fn put(&self, local: &Path, remote: &Path) -> Result<(), AppError> {
         if let Some(parent) = remote.parent() {
             fs::create_dir_all(parent).map_err(|source| io_error(parent, source))?;
         }
-        fs::copy(local, remote).map(|_| ()).map_err(|source| io_error(remote, source))
+        fs::copy(local, remote)
+            .map(|_| ())
+            .map_err(|source| io_error(remote, source))
     }
 
     fn create_dir(&self, dir: &Path) -> Result<(), AppError> {
@@ -80,7 +89,10 @@ impl SmbOps for LocalFs {
             // Как и SmbClient: цель существует → отказ, инвариант `CONVERTED_`.
             return Err(io_error(
                 to,
-                std::io::Error::new(std::io::ErrorKind::AlreadyExists, "rename target already exists"),
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "rename target already exists",
+                ),
             ));
         }
         fs::rename(from, to).map_err(|source| io_error(from, source))
@@ -100,7 +112,8 @@ mod tests {
 
     /// Уникальная локальная директория теста (параллельные тесты не пересекаются).
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("hexastem_local_fs_{}_{tag}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("hexastem_local_fs_{}_{tag}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -146,7 +159,11 @@ mod tests {
 
         LocalFs.get(&file, &file).unwrap();
 
-        assert_eq!(fs::read(&file).unwrap(), b"payload", "self-get must not truncate the file");
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            b"payload",
+            "self-get must not truncate the file"
+        );
     }
 
     #[test]
@@ -180,9 +197,14 @@ mod tests {
 
         let refused = LocalFs.rename(&dir.join("song.wav"), &dir.join("CONVERTED_song.wav"));
         assert!(refused.is_err(), "existing target must be refused");
-        assert!(dir.join("song.wav").exists(), "source untouched after refusal");
+        assert!(
+            dir.join("song.wav").exists(),
+            "source untouched after refusal"
+        );
 
-        LocalFs.rename(&dir.join("song.wav"), &dir.join("CONVERTED_song.wav.bak")).unwrap();
+        LocalFs
+            .rename(&dir.join("song.wav"), &dir.join("CONVERTED_song.wav.bak"))
+            .unwrap();
         assert!(!dir.join("song.wav").exists());
         assert!(dir.join("CONVERTED_song.wav.bak").exists());
     }

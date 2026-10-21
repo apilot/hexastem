@@ -71,7 +71,9 @@ fn write_wav24(path: &Path, rate: u32, samples: &[f32]) {
     let mut writer = WavWriter::create(path, spec).expect("fixture wav");
     for &s in samples {
         for channel in [s, -s] {
-            writer.write_sample((channel * 8_388_607.0).round() as i32).expect("fixture sample");
+            writer
+                .write_sample((channel * 8_388_607.0).round() as i32)
+                .expect("fixture sample");
         }
     }
     writer.finalize().expect("fixture finalize");
@@ -97,8 +99,8 @@ fn model_path() -> Option<PathBuf> {
         let p = PathBuf::from(from_env);
         return p.is_file().then_some(p);
     }
-    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(".models/onnx/bs_roformer_sw_6stem_fp32.onnx");
+    let p =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(".models/onnx/bs_roformer_sw_6stem_fp32.onnx");
     p.is_file().then_some(p)
 }
 
@@ -130,7 +132,13 @@ fn cuda_native_engine_e2e_48k_ten_seconds_writes_six_live_stems() {
     let started = Instant::now();
     engine
         .separate_batch(std::slice::from_ref(&wav), &dir, &mut |event| {
-            if let EngineEvent::Progress { stage, pct, estimated, .. } = &event {
+            if let EngineEvent::Progress {
+                stage,
+                pct,
+                estimated,
+                ..
+            } = &event
+            {
                 // Шум est-тиков не печатаем — только контрольные точки.
                 if !estimated {
                     eprintln!("  progress {stage} {pct:.1}%");
@@ -143,7 +151,9 @@ fn cuda_native_engine_e2e_48k_ten_seconds_writes_six_live_stems() {
 
     // Протокол: ровно один file_done, ни одного file_error.
     assert!(
-        !events.iter().any(|e| matches!(e, EngineEvent::FileError { .. })),
+        !events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::FileError { .. })),
         "file_error на CUDA-прогоне: {events:?}"
     );
     let stems: Vec<String> = events
@@ -198,8 +208,14 @@ fn cuda_native_engine_e2e_48k_ten_seconds_writes_six_live_stems() {
             .log10();
     let max_db = rms_values.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     eprintln!("mixture: {mixture_db:.1} dB, max stem: {max_db:.1} dB");
-    assert!(mixture_db > -60.0, "сумма стемов не тишина (mixture {mixture_db:.1} dB)");
-    assert!(max_db > -60.0, "хотя бы один стем громкий (max {max_db:.1} dB)");
+    assert!(
+        mixture_db > -60.0,
+        "сумма стемов не тишина (mixture {mixture_db:.1} dB)"
+    );
+    assert!(
+        max_db > -60.0,
+        "хотя бы один стем громкий (max {max_db:.1} dB)"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

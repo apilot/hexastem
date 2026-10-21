@@ -69,9 +69,11 @@ pub fn read_stereo_f32(path: &Path) -> Result<(u32, Vec<[f32; 2]>), AppError> {
     }
     let frames = match spec.sample_format {
         // 24-бит читается как i32 со знаковым расширением (API hound).
-        SampleFormat::Int => {
-            collect_frames(reader.samples::<i32>(), spec.channels, int_to_f32(spec.bits_per_sample))
-        }
+        SampleFormat::Int => collect_frames(
+            reader.samples::<i32>(),
+            spec.channels,
+            int_to_f32(spec.bits_per_sample),
+        ),
         SampleFormat::Float => collect_frames(reader.samples::<f32>(), spec.channels, |v| v),
     }
     .map_err(|e| wav_err(path, e))?;
@@ -146,7 +148,10 @@ pub fn write_stereo_f32(
 /// в [`AppError::Dsp`].
 fn wav_err(path: &Path, err: hound::Error) -> AppError {
     match err {
-        hound::Error::IoError(source) => AppError::Io { path: path.to_path_buf(), source },
+        hound::Error::IoError(source) => AppError::Io {
+            path: path.to_path_buf(),
+            source,
+        },
         other => AppError::Dsp(format!("`{}`: wav: {other}", path.display())),
     }
 }
@@ -167,8 +172,11 @@ mod tests {
     /// Путь временной фикстуры: pid + счётчик — параллельные тесты не пересекаются.
     fn temp_wav(tag: &str) -> PathBuf {
         let n = NEXT_FIXTURE.fetch_add(1, Ordering::SeqCst);
-        std::env::temp_dir()
-            .join(format!("hexastem_wav_{}_{}_{tag}.wav", std::process::id(), n))
+        std::env::temp_dir().join(format!(
+            "hexastem_wav_{}_{}_{tag}.wav",
+            std::process::id(),
+            n
+        ))
     }
 
     /// Удаление фикстуры в конце теста (best effort).
@@ -289,8 +297,7 @@ mod tests {
         let path = temp_wav("int32");
         // Полнодиапазонные значения: 0, +2^30, −2^30, максимум, минимум.
         let raw = [0_i32, 1 << 30, -(1 << 30), i32::MAX, i32::MIN];
-        let interleaved: Vec<i32> =
-            raw.iter().flat_map(|&v| [v, v]).collect();
+        let interleaved: Vec<i32> = raw.iter().flat_map(|&v| [v, v]).collect();
         write_int_wav(&path, 2, 32, &interleaved);
 
         let (rate, read) = read_stereo_f32(&path).expect("read");
@@ -300,8 +307,16 @@ mod tests {
         assert_eq!(read.len(), raw.len());
         let expect = [0.0_f32, 0.5, -0.5, 1.0, -1.0];
         for (i, frame) in read.iter().enumerate() {
-            assert!((frame[0] - expect[i]).abs() < 1e-6, "фрейм {i}: {}", frame[0]);
-            assert!((frame[1] - expect[i]).abs() < 1e-6, "фрейм {i}: {}", frame[1]);
+            assert!(
+                (frame[0] - expect[i]).abs() < 1e-6,
+                "фрейм {i}: {}",
+                frame[0]
+            );
+            assert!(
+                (frame[1] - expect[i]).abs() < 1e-6,
+                "фрейм {i}: {}",
+                frame[1]
+            );
         }
     }
 
@@ -365,7 +380,10 @@ mod tests {
         let err = read_stereo_f32(&path).expect_err("битый файл должен дать ошибку");
         cleanup(&path);
         cleanup(&full);
-        assert!(matches!(err, AppError::Dsp(_) | AppError::Io { .. }), "{err:?}");
+        assert!(
+            matches!(err, AppError::Dsp(_) | AppError::Io { .. }),
+            "{err:?}"
+        );
     }
 
     #[test]

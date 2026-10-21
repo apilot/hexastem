@@ -24,7 +24,10 @@ fn golden_chunker_roundtrip_bitwise_matches_reference() {
         assert_eq!(chunks.len(), 1, "channel {channel}: ожидался 1 чанк");
         assert_eq!(chunks[0].len(), 176_400);
         assert!(
-            chunks[0].iter().zip(input).all(|(a, b)| a.to_bits() == b.to_bits()),
+            chunks[0]
+                .iter()
+                .zip(input)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
             "channel {channel}: чанк обязан побитово совпадать с input_audio"
         );
 
@@ -32,7 +35,10 @@ fn golden_chunker_roundtrip_bitwise_matches_reference() {
         let merged = merge_chunks(&chunks, input.len()).expect("валидный merge");
         assert_eq!(merged.len(), input.len());
         assert!(
-            merged.iter().zip(input).all(|(a, b)| a.to_bits() == b.to_bits()),
+            merged
+                .iter()
+                .zip(input)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
             "channel {channel}: merge обязан побитово восстанавливать input_audio"
         );
     }

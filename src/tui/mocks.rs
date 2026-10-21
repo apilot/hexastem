@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::error::AppError;
-use crate::pipeline::{EngineEvent, EngineOps, EXPECTED_STEMS, SmbOps};
+use crate::pipeline::{EngineEvent, EngineOps, SmbOps, EXPECTED_STEMS};
 use crate::smb::SmbEntry;
 
 /// SMB-мок: фикстуры директорий/содержимого, отказы по путям.
@@ -46,7 +46,14 @@ impl MockSmb {
             PathBuf::from(dir),
             // size: 0 — download-поллер размера не знает (size > 0 не опрашивает):
             // прогонные тесты остаются детерминированными без download-событий.
-            names.iter().map(|n| SmbEntry { name: n.to_string(), is_dir: false, size: 0 }).collect(),
+            names
+                .iter()
+                .map(|n| SmbEntry {
+                    name: n.to_string(),
+                    is_dir: false,
+                    size: 0,
+                })
+                .collect(),
         );
         self
     }
@@ -74,7 +81,10 @@ impl MockSmb {
 
 impl SmbOps for MockSmb {
     fn list(&self, dir: &Path) -> Result<Vec<SmbEntry>, AppError> {
-        self.calls.lock().expect("lock").push(format!("list {}", dir.display()));
+        self.calls
+            .lock()
+            .expect("lock")
+            .push(format!("list {}", dir.display()));
         self.dirs.get(dir).cloned().ok_or_else(|| AppError::Smb {
             operation: "list",
             path: dir.to_path_buf(),
@@ -83,7 +93,10 @@ impl SmbOps for MockSmb {
     }
 
     fn get(&self, remote: &Path, local: &Path) -> Result<(), AppError> {
-        self.calls.lock().expect("lock").push(format!("get {}", remote.display()));
+        self.calls
+            .lock()
+            .expect("lock")
+            .push(format!("get {}", remote.display()));
         if let Some(delay) = self.get_delay {
             std::thread::sleep(delay);
         }
@@ -97,24 +110,38 @@ impl SmbOps for MockSmb {
         if let Some(parent) = local.parent() {
             fs::create_dir_all(parent).expect("create local dir");
         }
-        let bytes =
-            self.bodies.get(remote).cloned().unwrap_or_else(|| b"wav-bytes".to_vec());
+        let bytes = self
+            .bodies
+            .get(remote)
+            .cloned()
+            .unwrap_or_else(|| b"wav-bytes".to_vec());
         fs::write(local, bytes).expect("write local file");
         Ok(())
     }
 
     fn put(&self, local: &Path, remote: &Path) -> Result<(), AppError> {
-        self.calls.lock().expect("lock").push(format!("put {} -> {}", local.display(), remote.display()));
+        self.calls.lock().expect("lock").push(format!(
+            "put {} -> {}",
+            local.display(),
+            remote.display()
+        ));
         Ok(())
     }
 
     fn create_dir(&self, dir: &Path) -> Result<(), AppError> {
-        self.calls.lock().expect("lock").push(format!("mkdir {}", dir.display()));
+        self.calls
+            .lock()
+            .expect("lock")
+            .push(format!("mkdir {}", dir.display()));
         Ok(())
     }
 
     fn rename(&self, from: &Path, to: &Path) -> Result<(), AppError> {
-        self.calls.lock().expect("lock").push(format!("rename {} -> {}", from.display(), to.display()));
+        self.calls.lock().expect("lock").push(format!(
+            "rename {} -> {}",
+            from.display(),
+            to.display()
+        ));
         Ok(())
     }
 
@@ -254,7 +281,13 @@ impl EngineOps for MockEngine {
 pub(crate) fn stem_paths(local_dir: &Path, base: &str, ext: &str) -> Vec<String> {
     EXPECTED_STEMS
         .iter()
-        .map(|s| local_dir.join(base).join(format!("{s}.{ext}")).to_string_lossy().into_owned())
+        .map(|s| {
+            local_dir
+                .join(base)
+                .join(format!("{s}.{ext}"))
+                .to_string_lossy()
+                .into_owned()
+        })
         .collect()
 }
 
@@ -262,7 +295,14 @@ pub(crate) fn stem_paths(local_dir: &Path, base: &str, ext: &str) -> Vec<String>
 pub(crate) fn done_event(local_dir: &Path, name: &str, ext: &str) -> EngineEvent {
     EngineEvent::FileDone {
         file: local_dir.join(name).to_string_lossy().into_owned(),
-        stems: stem_paths(local_dir, Path::new(name).file_stem().and_then(|n| n.to_str()).unwrap_or(name), ext),
+        stems: stem_paths(
+            local_dir,
+            Path::new(name)
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .unwrap_or(name),
+            ext,
+        ),
         seconds: 1.0,
     }
 }

@@ -9,8 +9,10 @@ use clap::Parser;
 /// Дефолт ONNX-модели движка: крейто-относительный путь.
 /// Статическая строка — единая точка для CLI-дефолта (`default_value`
 /// принимает только статические строки без фичи clap «string»).
-pub const DEFAULT_ONNX_MODEL: &str =
-    concat!(env!("CARGO_MANIFEST_DIR"), "/.models/onnx/bs_roformer_sw_6stem_fp32.onnx");
+pub const DEFAULT_ONNX_MODEL: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/.models/onnx/bs_roformer_sw_6stem_fp32.onnx"
+);
 
 /// Дефолт ONNX-модели как путь: единая точка для TUI.
 pub fn default_onnx_model() -> PathBuf {
@@ -68,10 +70,14 @@ mod tests {
     fn base_args() -> Vec<&'static str> {
         vec![
             "hexastem",
-            "--host", "nas.local",
-            "--share", "music",
-            "--remote-dir", "kirtan",
-            "--local-dir", "/tmp/work",
+            "--host",
+            "nas.local",
+            "--share",
+            "music",
+            "--remote-dir",
+            "kirtan",
+            "--local-dir",
+            "/tmp/work",
         ]
     }
 
@@ -89,10 +95,16 @@ mod tests {
         assert!(!minimal.local, "SMB is the default backend");
 
         let local = Config::try_parse_from(
-            base_args().into_iter().chain(["--local"]).collect::<Vec<_>>(),
+            base_args()
+                .into_iter()
+                .chain(["--local"])
+                .collect::<Vec<_>>(),
         )
         .expect("valid args with --local");
-        assert!(local.local, "--local switches the backend to a local folder");
+        assert!(
+            local.local,
+            "--local switches the backend to a local folder"
+        );
     }
 
     #[test]
@@ -101,7 +113,10 @@ mod tests {
         assert!(!default.no_dedup, "дедупликация включена по умолчанию");
 
         let disabled = Config::try_parse_from(
-            base_args().into_iter().chain(["--no-dedup"]).collect::<Vec<_>>(),
+            base_args()
+                .into_iter()
+                .chain(["--no-dedup"])
+                .collect::<Vec<_>>(),
         )
         .expect("valid args with --no-dedup");
         assert!(disabled.no_dedup, "--no-dedup выключает дедупликацию");
@@ -120,7 +135,10 @@ mod tests {
     #[test]
     fn onnx_model_flag_overrides_default() {
         let cfg = Config::try_parse_from(
-            base_args().into_iter().chain(["--onnx-model", "/opt/model.onnx"]).collect::<Vec<_>>(),
+            base_args()
+                .into_iter()
+                .chain(["--onnx-model", "/opt/model.onnx"])
+                .collect::<Vec<_>>(),
         )
         .expect("valid args with --onnx-model");
         assert_eq!(cfg.onnx_model, PathBuf::from("/opt/model.onnx"));

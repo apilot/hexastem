@@ -291,7 +291,14 @@ pub fn parse_wav<R: Read + Seek>(reader: &mut R) -> Option<WavInfo> {
         return None;
     }
     let frames = data_size / block_align_bytes(channels, bits);
-    Some(WavInfo { sample_rate, bits, channels, frames, data_offset, data_size })
+    Some(WavInfo {
+        sample_rate,
+        bits,
+        channels,
+        frames,
+        data_offset,
+        data_size,
+    })
 }
 
 /// Чтение обязательных полей `fmt `-чанка (PCM: формат, каналы, Гц, биты).
@@ -309,7 +316,10 @@ fn read_fmt<R: Read>(reader: &mut R) -> Option<(u16, u16, u32, u16)> {
 /// Пропуск тела чанка с выравниванием RIFF на чётное число байт.
 fn skip_chunk<R: Read + Seek>(reader: &mut R, size: u64) -> Option<()> {
     let padded = size + (size & 1);
-    reader.seek(SeekFrom::Current(padded as i64)).ok().map(|_| ())
+    reader
+        .seek(SeekFrom::Current(padded as i64))
+        .ok()
+        .map(|_| ())
 }
 
 // --- чтение и анализ ---------------------------------------------------------------
@@ -318,14 +328,20 @@ fn skip_chunk<R: Read + Seek>(reader: &mut R, size: u64) -> Option<()> {
 /// уникальным); ошибки I/O отдаются вызывающему.
 pub fn analyze_file(path: &Path) -> std::io::Result<Option<FileAnalysis>> {
     let mut file = File::open(path)?;
-    let Some(info) = parse_wav(&mut file) else { return Ok(None) };
+    let Some(info) = parse_wav(&mut file) else {
+        return Ok(None);
+    };
     let windows = [
         read_window(&mut file, &info, window_start(&info, 0))?,
         read_window(&mut file, &info, window_start(&info, 1))?,
         read_window(&mut file, &info, window_start(&info, 2))?,
     ];
     let clip = scan_clip(&mut file, &info)?;
-    Ok(Some(FileAnalysis { info, windows, clip }))
+    Ok(Some(FileAnalysis {
+        info,
+        windows,
+        clip,
+    }))
 }
 
 /// Старт окна (в фреймах): [старт+60 с, середина−15 с, конец−120 с],
@@ -336,7 +352,8 @@ fn window_start(info: &WavInfo, window: usize) -> u64 {
     let raw = [
         WINDOW_LEAD_SECS * rate,
         (info.frames / 2).saturating_sub(win / 2),
-        info.frames.saturating_sub((WINDOW_TAIL_SECS + WINDOW_SECS) * rate),
+        info.frames
+            .saturating_sub((WINDOW_TAIL_SECS + WINDOW_SECS) * rate),
     ];
     raw[window].min(info.frames.saturating_sub(win))
 }
@@ -355,7 +372,9 @@ fn read_window<R: Read + Seek>(
 ) -> std::io::Result<WindowData> {
     let rate = u64::from(info.sample_rate);
     let len = (WINDOW_SECS * rate).min(info.frames.saturating_sub(start_frame));
-    reader.seek(SeekFrom::Start(info.data_offset + start_frame * info.block_align()))?;
+    reader.seek(SeekFrom::Start(
+        info.data_offset + start_frame * info.block_align(),
+    ))?;
     let mut envelope = Vec::new();
     let mut frame_rms = Vec::new();
     let mut raw = Vec::new();
@@ -364,7 +383,13 @@ fn read_window<R: Read + Seek>(
     let mut left = len;
     while left > 0 {
         let frames = (READ_CHUNK_SECS * rate).min(left);
-        read_samples(reader, frames * info.block_align(), info.bits, &mut raw, &mut samples)?;
+        read_samples(
+            reader,
+            frames * info.block_align(),
+            info.bits,
+            &mut raw,
+            &mut samples,
+        )?;
         left -= frames;
         for &sample in &samples {
             if let Some((peak, rms)) = point.push(sample) {
@@ -378,7 +403,11 @@ fn read_window<R: Read + Seek>(
         frame_rms.push(rms);
     }
     let peak = envelope.iter().copied().fold(0.0_f32, f32::max);
-    Ok(WindowData { envelope, peak, median_rms: median(&mut frame_rms) })
+    Ok(WindowData {
+        envelope,
+        peak,
+        median_rms: median(&mut frame_rms),
+    })
 }
 
 /// Аккумулятор одного фрейма огибающей (50 мс): пик и RMS по сэмплам.
@@ -392,7 +421,12 @@ struct PointAcc {
 
 impl PointAcc {
     fn new(len: u64) -> Self {
-        Self { len, peak: 0.0, sq: 0.0, n: 0 }
+        Self {
+            len,
+            peak: 0.0,
+            sq: 0.0,
+            n: 0,
+        }
     }
 
     /// Добавить сэмпл; на границе фрейма отдаёт (пик, RMS) и сбрасывается.
@@ -401,12 +435,20 @@ impl PointAcc {
         self.peak = self.peak.max(abs);
         self.sq += f64::from(sample * sample);
         self.n += 1;
-        if self.n < self.len { None } else { self.take() }
+        if self.n < self.len {
+            None
+        } else {
+            self.take()
+        }
     }
 
     /// Закрыть неполный хвостовой фрейм (короткое окно/файл).
     fn flush(&mut self) -> Option<(f32, f32)> {
-        if self.n == 0 { None } else { self.take() }
+        if self.n == 0 {
+            None
+        } else {
+            self.take()
+        }
     }
 
     fn take(&mut self) -> Option<(f32, f32)> {
@@ -428,7 +470,13 @@ fn scan_clip<R: Read + Seek>(reader: &mut R, info: &WavInfo) -> std::io::Result<
     let mut left = info.frames;
     while left > 0 {
         let frames = (SCAN_BLOCK_SECS * rate).min(left);
-        read_samples(reader, frames * info.block_align(), info.bits, &mut raw, &mut samples)?;
+        read_samples(
+            reader,
+            frames * info.block_align(),
+            info.bits,
+            &mut raw,
+            &mut samples,
+        )?;
         left -= frames;
         for &sample in &samples {
             let abs = sample.abs();
@@ -474,15 +522,23 @@ pub(crate) fn decode_samples(bytes: &[u8], bits: u16, out: &mut Vec<f32>) {
     out.clear();
     match bits {
         16 => out.extend(
-            bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b) as f32 / 32_768.0),
+            bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| i16::from_le_bytes(*b) as f32 / 32_768.0),
         ),
         24 => out.extend(bytes.as_chunks::<3>().0.iter().map(|b| {
             let v = b[0] as i32 | ((b[1] as i32) << 8) | ((b[2] as i8 as i32) << 16);
             v as f32 / 8_388_608.0
         })),
-        32 => out.extend(bytes.as_chunks::<4>().0.iter().map(|b| {
-            i32::from_le_bytes(*b) as f32 / 2_147_483_648.0
-        })),
+        32 => out.extend(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| i32::from_le_bytes(*b) as f32 / 2_147_483_648.0),
+        ),
         _ => {}
     }
 }
@@ -589,31 +645,48 @@ fn median(values: &mut [f32]) -> f32 {
 /// Клипуют все → максимум крест-фактора.
 pub fn select_keeper(candidates: &[&FileAnalysis]) -> KeeperChoice {
     if candidates.len() == 1 {
-        return KeeperChoice { index: 0, reason: KeeperReason::SoleCandidate };
+        return KeeperChoice {
+            index: 0,
+            reason: KeeperReason::SoleCandidate,
+        };
     }
     let crest = |i: usize| global_crest(candidates[i]);
     let loud = |i: usize| mean_loudness(candidates[i]);
-    let clean: Vec<usize> =
-        (0..candidates.len()).filter(|&i| !candidates[i].clip.is_clipping()).collect();
-    let pool: Vec<usize> = if clean.is_empty() { (0..candidates.len()).collect() } else { clean };
+    let clean: Vec<usize> = (0..candidates.len())
+        .filter(|&i| !candidates[i].clip.is_clipping())
+        .collect();
+    let pool: Vec<usize> = if clean.is_empty() {
+        (0..candidates.len()).collect()
+    } else {
+        clean
+    };
     if pool.len() == 1 {
-        return KeeperChoice { index: pool[0], reason: KeeperReason::OnlyNonClipped };
+        return KeeperChoice {
+            index: pool[0],
+            reason: KeeperReason::OnlyNonClipped,
+        };
     }
     let (best, margin) = top_margin(&pool, crest);
     if margin > CREST_MARGIN_DB {
-        let reason = if pool.len() == candidates.len() && candidates.iter().all(|c| c.clip.is_clipping()) {
-            KeeperReason::AllClipped { margin_db: margin }
-        } else {
-            KeeperReason::CleanerDynamics { margin_db: margin }
+        let reason =
+            if pool.len() == candidates.len() && candidates.iter().all(|c| c.clip.is_clipping()) {
+                KeeperReason::AllClipped { margin_db: margin }
+            } else {
+                KeeperReason::CleanerDynamics { margin_db: margin }
+            };
+        return KeeperChoice {
+            index: best,
+            reason,
         };
-        return KeeperChoice { index: best, reason };
     }
     let (loudest, _) = top_margin(&pool, loud);
     let rest: Vec<usize> = pool.iter().copied().filter(|&i| i != loudest).collect();
     let (second, _) = top_margin(&rest, loud);
     KeeperChoice {
         index: loudest,
-        reason: KeeperReason::Louder { margin_db: ratio_db(loud(loudest), loud(second)) },
+        reason: KeeperReason::Louder {
+            margin_db: ratio_db(loud(loudest), loud(second)),
+        },
     }
 }
 
@@ -622,7 +695,11 @@ pub fn select_keeper(candidates: &[&FileAnalysis]) -> KeeperChoice {
 fn top_margin(indices: &[usize], metric: impl Fn(usize) -> f32) -> (usize, f32) {
     let mut ranked: Vec<usize> = indices.to_vec();
     ranked.sort_by(|a, b| metric(*b).total_cmp(&metric(*a)).then(a.cmp(b)));
-    let margin = if ranked.len() >= 2 { metric(ranked[0]) - metric(ranked[1]) } else { 0.0 };
+    let margin = if ranked.len() >= 2 {
+        metric(ranked[0]) - metric(ranked[1])
+    } else {
+        0.0
+    };
     (ranked[0], margin)
 }
 
@@ -638,9 +715,13 @@ pub fn resolve_group(analyses: &[FileAnalysis]) -> GroupResolution {
             }
         }
     }
-    let mut clusters: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+    let mut clusters: std::collections::HashMap<usize, Vec<usize>> =
+        std::collections::HashMap::new();
     for i in 0..n {
-        clusters.entry(dsu_find(&mut parent, i)).or_default().push(i);
+        clusters
+            .entry(dsu_find(&mut parent, i))
+            .or_default()
+            .push(i);
     }
     // Детерминизм отчёта: кластеры по минимальному индексу, члены по возрастанию.
     let mut roots: Vec<usize> = clusters.keys().copied().collect();
@@ -803,12 +884,18 @@ pub(crate) mod wav_fix {
     /// «Гейн + лимитер»: умножение с жёсткой нормализацией к потолку —
     /// так на рекордере появляется громкая пережатая копия записи.
     pub fn gain_limited(samples: &[f32], gain: f32, ceiling: f32) -> Vec<f32> {
-        samples.iter().map(|s| (s * gain).clamp(-ceiling, ceiling)).collect()
+        samples
+            .iter()
+            .map(|s| (s * gain).clamp(-ceiling, ceiling))
+            .collect()
     }
 
     /// Жёсткий клиппинг к ±1.0 (пики у потолка, длинные серии у потолка).
     pub fn hard_clipped(samples: &[f32], gain: f32) -> Vec<f32> {
-        samples.iter().map(|s| (s * gain).clamp(-1.0, 1.0)).collect()
+        samples
+            .iter()
+            .map(|s| (s * gain).clamp(-1.0, 1.0))
+            .collect()
     }
 }
 
@@ -829,7 +916,9 @@ mod tests {
 
     /// Анализ WAV-фикстуры с диска (паника = ошибка тест-фикстуры).
     fn analysis_of(path: &Path) -> FileAnalysis {
-        analyze_file(path).expect("analysis io").expect("valid wav fixture")
+        analyze_file(path)
+            .expect("analysis io")
+            .expect("valid wav fixture")
     }
 
     /// Частота 8 кГц: компактные фикстуры при полных 3 окнах методики.
@@ -859,10 +948,17 @@ mod tests {
         let good = wav_fix::encode_wav(44_100, 16, 1, &[0.1, -0.1]);
         // Обрыв внутри заголовка и чанков.
         for cut in [0, 4, 12, 30, 40] {
-            assert_eq!(parse_wav(&mut Cursor::new(good[..cut].to_vec())), None, "cut at {cut}");
+            assert_eq!(
+                parse_wav(&mut Cursor::new(good[..cut].to_vec())),
+                None,
+                "cut at {cut}"
+            );
         }
         // Совсем не WAV.
-        assert_eq!(parse_wav(&mut Cursor::new(b"not a wav at all.....".to_vec())), None);
+        assert_eq!(
+            parse_wav(&mut Cursor::new(b"not a wav at all.....".to_vec())),
+            None
+        );
     }
 
     #[test]
@@ -871,11 +967,23 @@ mod tests {
         // format=3 (IEEE float) — не PCM.
         let mut float_wav = wav_fix::encode_wav(44_100, 16, 1, &samples);
         float_wav[20..22].copy_from_slice(&3_u16.to_le_bytes());
-        assert_eq!(parse_wav(&mut Cursor::new(float_wav)), None, "float format must be rejected");
+        assert_eq!(
+            parse_wav(&mut Cursor::new(float_wav)),
+            None,
+            "float format must be rejected"
+        );
         // Поддерживаются только 1/2 канала: ручной заголовок с 4 каналами.
-        assert_eq!(parse_wav(&mut Cursor::new(plain_wav_bytes(44_100, 16, 4))), None, "4 канала");
+        assert_eq!(
+            parse_wav(&mut Cursor::new(plain_wav_bytes(44_100, 16, 4))),
+            None,
+            "4 канала"
+        );
         // И только 16/24/32 бит: ручной заголовок с 8 бит.
-        assert_eq!(parse_wav(&mut Cursor::new(plain_wav_bytes(44_100, 8, 1))), None, "8 бит");
+        assert_eq!(
+            parse_wav(&mut Cursor::new(plain_wav_bytes(44_100, 8, 1))),
+            None,
+            "8 бит"
+        );
     }
 
     /// Минимальный валидный WAV-заголовок (44 байта, без данных) с заданной
@@ -946,7 +1054,11 @@ mod tests {
             24,
             &mut out,
         );
-        assert!((out[0] + 1.0).abs() < 1e-6, "24-bit sign extension: {}", out[0]);
+        assert!(
+            (out[0] + 1.0).abs() < 1e-6,
+            "24-bit sign extension: {}",
+            out[0]
+        );
         assert!((out[1] - 0.5).abs() < 1e-6, "24-bit +0.5: {}", out[1]);
 
         decode_samples(&(-2_147_483_648_i32).to_le_bytes(), 32, &mut out);
@@ -970,14 +1082,29 @@ mod tests {
         let clean_a = analysis_of(&clean_path);
         let loud_a = analysis_of(&loud_path);
 
-        assert_eq!(clean_a.info.frames, loud_a.info.frames, "длительность до фрейма");
-        assert!(clean_a.clip.true_peak < 0.95, "чистая запись без клипа: {}", clean_a.clip.true_peak);
+        assert_eq!(
+            clean_a.info.frames, loud_a.info.frames,
+            "длительность до фрейма"
+        );
+        assert!(
+            clean_a.clip.true_peak < 0.95,
+            "чистая запись без клипа: {}",
+            clean_a.clip.true_peak
+        );
         assert!(loud_a.clip.true_peak >= 0.9, "копия пережита к потолку");
 
         let verdict = compare_pair(&clean_a, &loud_a);
         assert!(verdict.is_duplicate, "corr по окнам: {:?}", verdict.corr);
-        assert!(verdict.corr.iter().all(|c| *c >= 0.98), "corr: {:?}", verdict.corr);
-        assert!(verdict.gain_db > 1.0, "копия громче: +{:.1} дБ", verdict.gain_db);
+        assert!(
+            verdict.corr.iter().all(|c| *c >= 0.98),
+            "corr: {:?}",
+            verdict.corr
+        );
+        assert!(
+            verdict.gain_db > 1.0,
+            "копия громче: +{:.1} дБ",
+            verdict.gain_db
+        );
         let crest_margin = verdict.crest_a_db - verdict.crest_b_db;
         assert!(
             crest_margin > 2.0,
@@ -994,7 +1121,10 @@ mod tests {
             "{:?}",
             choice.reason
         );
-        assert!(mean_loudness(&clean_a) < mean_loudness(&loud_a), "хранитель тише — и всё равно он");
+        assert!(
+            mean_loudness(&clean_a) < mean_loudness(&loud_a),
+            "хранитель тише — и всё равно он"
+        );
     }
 
     #[test]
@@ -1003,7 +1133,10 @@ mod tests {
         // Обе копии в пределах 1.0: гейн не должен упираться в потолок,
         // иначе это уже лимитер и крест-факторы разъедутся. Амплитуды
         // не крошечные — шум квантования 16 бит не искажает крест-фактор.
-        let quiet: Vec<f32> = wav_fix::burst_signal(RATE, 10).iter().map(|s| s * 0.5).collect();
+        let quiet: Vec<f32> = wav_fix::burst_signal(RATE, 10)
+            .iter()
+            .map(|s| s * 0.5)
+            .collect();
         let loud: Vec<f32> = quiet.iter().map(|s| s * 2.0).collect(); // тот же крест-фактор
         let (quiet_path, loud_path) = (dir.join("q.wav"), dir.join("l.wav"));
         wav_fix::write_wav(&quiet_path, RATE, 16, 1, &quiet);
@@ -1011,7 +1144,11 @@ mod tests {
 
         let (quiet_a, loud_a) = (analysis_of(&quiet_path), analysis_of(&loud_path));
         let verdict = compare_pair(&quiet_a, &loud_a);
-        assert!(verdict.is_duplicate, "масштабирование — тоже дубль: {:?}", verdict.corr);
+        assert!(
+            verdict.is_duplicate,
+            "масштабирование — тоже дубль: {:?}",
+            verdict.corr
+        );
         assert!(
             (verdict.crest_a_db - verdict.crest_b_db).abs() < 0.5,
             "у масштабированных копий крест-фактор совпадает: a={:.3} b={:.3} rms_q={:.6} rms_l={:.6}",
@@ -1072,13 +1209,21 @@ mod tests {
         wav_fix::write_wav(&clip_path, RATE, 16, 1, &clipped);
 
         let (clean_a, clip_a) = (analysis_of(&clean_path), analysis_of(&clip_path));
-        assert!(clip_a.clip.is_clipping(), "пик у потолка: {}", clip_a.clip.true_peak);
+        assert!(
+            clip_a.clip.is_clipping(),
+            "пик у потолка: {}",
+            clip_a.clip.true_peak
+        );
         assert!(clip_a.clip.max_clip_run >= MIN_CLIP_RUN, "серия у потолка");
         assert!(!clean_a.clip.is_clipping());
 
         // Контент совпадает — это дубль, но хранителем клипующий не станет.
         let verdict = compare_pair(&clean_a, &clip_a);
-        assert!(verdict.is_duplicate, "клип не ломает совпадение контента: {:?}", verdict.corr);
+        assert!(
+            verdict.is_duplicate,
+            "клип не ломает совпадение контента: {:?}",
+            verdict.corr
+        );
 
         let choice = select_keeper(&[&clip_a, &clean_a]);
         assert_eq!(choice.index, 1, "клипующий исключён, хранитель — чистый");
@@ -1141,7 +1286,11 @@ mod tests {
 
         let (clean_a, loud_a) = (analysis_of(&clean_path), analysis_of(&loud_path));
         assert_eq!(clean_a.info.frames, loud_a.info.frames);
-        assert!(clean_a.clip.true_peak < 0.5, "тихая чистая: {}", clean_a.clip.true_peak);
+        assert!(
+            clean_a.clip.true_peak < 0.5,
+            "тихая чистая: {}",
+            clean_a.clip.true_peak
+        );
         assert!(loud_a.clip.true_peak >= 0.95, "копия ограничена к потолку");
         assert!(
             clean_a.clip.true_peak > loud_a.clip.true_peak / 3.0,
@@ -1149,9 +1298,16 @@ mod tests {
         );
 
         let verdict = compare_pair(&clean_a, &loud_a);
-        assert!(verdict.is_duplicate, "гейн-копия — дубль: {:?}", verdict.corr);
+        assert!(
+            verdict.is_duplicate,
+            "гейн-копия — дубль: {:?}",
+            verdict.corr
+        );
         let global_margin = verdict.crest_a_db - verdict.crest_b_db;
-        assert!(global_margin > CREST_MARGIN_DB, "глобальный крест расходится > 2 дБ: {global_margin:.2}");
+        assert!(
+            global_margin > CREST_MARGIN_DB,
+            "глобальный крест расходится > 2 дБ: {global_margin:.2}"
+        );
 
         // Правило хранителя: динамичнее = чистая, хоть она и тише.
         let choice = select_keeper(&[&clean_a, &loud_a]);
@@ -1181,7 +1337,10 @@ mod tests {
 
         let refs: Vec<&FileAnalysis> = analyses.iter().collect();
         let choice = select_keeper(&refs);
-        assert_eq!(choice.index, 0, "хранитель — чистая, а не самая громкая копия");
+        assert_eq!(
+            choice.index, 0,
+            "хранитель — чистая, а не самая громкая копия"
+        );
         assert!(
             matches!(choice.reason, KeeperReason::CleanerDynamics { margin_db } if margin_db > CREST_MARGIN_DB),
             "{:?}",
@@ -1191,8 +1350,11 @@ mod tests {
         let resolution = resolve_group(&analyses);
         assert_eq!(resolution.keepers, vec![0], "хранитель — чистая запись");
         assert!(resolution.unique.is_empty());
-        let dups: Vec<(usize, usize)> =
-            resolution.duplicates.iter().map(|m| (m.duplicate, m.kept)).collect();
+        let dups: Vec<(usize, usize)> = resolution
+            .duplicates
+            .iter()
+            .map(|m| (m.duplicate, m.kept))
+            .collect();
         assert_eq!(dups, vec![(1, 0), (2, 0)], "обе лимитерованные копии сняты");
     }
 
@@ -1200,11 +1362,7 @@ mod tests {
     fn group_of_three_yields_one_keeper_and_two_duplicates() {
         let dir = temp_dir("trio");
         let clean = wav_fix::burst_signal(RATE, 10);
-        let (a, b, c) = (
-            dir.join("a.wav"),
-            dir.join("b.wav"),
-            dir.join("c.wav"),
-        );
+        let (a, b, c) = (dir.join("a.wav"), dir.join("b.wav"), dir.join("c.wav"));
         wav_fix::write_wav(&a, RATE, 16, 1, &clean);
         wav_fix::write_wav(&b, RATE, 16, 1, &wav_fix::gain_limited(&clean, 3.16, 0.96));
         wav_fix::write_wav(&c, RATE, 16, 1, &wav_fix::gain_limited(&clean, 6.31, 0.96));
@@ -1214,9 +1372,16 @@ mod tests {
 
         assert_eq!(resolution.keepers, vec![0], "хранитель — чистая запись");
         assert!(resolution.unique.is_empty());
-        let dups: Vec<(usize, usize)> =
-            resolution.duplicates.iter().map(|m| (m.duplicate, m.kept)).collect();
-        assert_eq!(dups, vec![(1, 0), (2, 0)], "оба гейн-дубля сняты за одним хранителем");
+        let dups: Vec<(usize, usize)> = resolution
+            .duplicates
+            .iter()
+            .map(|m| (m.duplicate, m.kept))
+            .collect();
+        assert_eq!(
+            dups,
+            vec![(1, 0), (2, 0)],
+            "оба гейн-дубля сняты за одним хранителем"
+        );
         assert!(resolution.duplicates.iter().all(|m| m.verdict.is_duplicate));
     }
 
@@ -1243,7 +1408,10 @@ mod tests {
         let path = dir.join("junk.wav");
         std::fs::write(&path, b"wav-bytes").expect("junk");
 
-        assert!(matches!(analyze_file(&path), Ok(None)), "не-PCM → None, файл уникален");
+        assert!(
+            matches!(analyze_file(&path), Ok(None)),
+            "не-PCM → None, файл уникален"
+        );
     }
 
     #[test]
@@ -1271,7 +1439,11 @@ mod tests {
 
         assert_eq!(analysis.info.bits, 24);
         assert_eq!(analysis.info.channels, 2);
-        assert!(analysis.clip.true_peak > 0.5, "пик по обоим каналам: {}", analysis.clip.true_peak);
+        assert!(
+            analysis.clip.true_peak > 0.5,
+            "пик по обоим каналам: {}",
+            analysis.clip.true_peak
+        );
     }
 
     // --- корреляция: вырожденные случаи ---------------------------------------------------
@@ -1279,11 +1451,25 @@ mod tests {
     #[test]
     fn envelope_corr_degenerate_cases_are_zero() {
         assert_eq!(envelope_corr(&[], &[]), 0.0, "пустые огибающие");
-        assert_eq!(envelope_corr(&[1.0, 2.0], &[1.0, 2.0, 3.0]), 0.0, "разная длина");
-        assert_eq!(envelope_corr(&[0.0, 0.0], &[1.0, 2.0]), 0.0, "тишина в одном файле");
+        assert_eq!(
+            envelope_corr(&[1.0, 2.0], &[1.0, 2.0, 3.0]),
+            0.0,
+            "разная длина"
+        );
+        assert_eq!(
+            envelope_corr(&[0.0, 0.0], &[1.0, 2.0]),
+            0.0,
+            "тишина в одном файле"
+        );
         assert!((envelope_corr(&[1.0, 2.0, 3.0], &[2.0, 4.0, 6.0]) - 1.0).abs() < 1e-5);
-        assert!(envelope_corr(&[1.0, 2.0, 3.0], &[3.0, 2.0, 1.0]) < -0.99, "антикорреляция = −1");
-        assert!(envelope_corr(&[1.0, 2.0, 3.0], &[2.0, 1.0, 2.0]).abs() < 1e-5, "нет связи → 0");
+        assert!(
+            envelope_corr(&[1.0, 2.0, 3.0], &[3.0, 2.0, 1.0]) < -0.99,
+            "антикорреляция = −1"
+        );
+        assert!(
+            envelope_corr(&[1.0, 2.0, 3.0], &[2.0, 1.0, 2.0]).abs() < 1e-5,
+            "нет связи → 0"
+        );
     }
 
     #[test]

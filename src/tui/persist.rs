@@ -62,9 +62,7 @@ impl TuiSettings {
 /// Полный путь пресета: `~/.config/hexastem/tui.toml`.
 /// `None` — домашняя директория не определена (грузим дефолты, не сохраняем).
 pub fn path() -> Option<PathBuf> {
-    std::env::home_dir().map(|home| {
-        home.join(".config").join("hexastem").join(SETTINGS_FILE)
-    })
+    std::env::home_dir().map(|home| home.join(".config").join("hexastem").join(SETTINGS_FILE))
 }
 
 /// Загрузить пресет: отсутствующий/битый файл → дефолты (graceful).
@@ -103,7 +101,8 @@ mod tests {
 
     /// Уникальный файл пресета в temp-директории теста.
     fn temp_path(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("hexastem_persist_{}_{tag}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("hexastem_persist_{}_{tag}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir.join(SETTINGS_FILE)
     }
@@ -181,21 +180,35 @@ mod tests {
 
         assert_eq!(settings.host, "nas");
         assert!(!settings.dedup);
-        assert_eq!(settings.lang(), crate::tui::i18n::Lang::Ru, "остальное — дефолт");
+        assert_eq!(
+            settings.lang(),
+            crate::tui::i18n::Lang::Ru,
+            "остальное — дефолт"
+        );
     }
 
     #[test]
     fn lang_roundtrip_and_graceful_fallback() {
         // Выбор языка переживает сохранение/загрузку.
         let path = temp_path("lang");
-        let settings = TuiSettings { lang: "en".into(), ..TuiSettings::default() };
+        let settings = TuiSettings {
+            lang: "en".into(),
+            ..TuiSettings::default()
+        };
         save_to(&path, &settings).expect("save");
         assert_eq!(load_from(&path).lang(), crate::tui::i18n::Lang::En);
 
         // Дефолт — ru (решение владельца); неизвестное значение → ru.
         assert_eq!(TuiSettings::default().lang(), crate::tui::i18n::Lang::Ru);
-        let bogus = TuiSettings { lang: "de".into(), ..TuiSettings::default() };
-        assert_eq!(bogus.lang(), crate::tui::i18n::Lang::Ru, "неизвестное → дефолт");
+        let bogus = TuiSettings {
+            lang: "de".into(),
+            ..TuiSettings::default()
+        };
+        assert_eq!(
+            bogus.lang(),
+            crate::tui::i18n::Lang::Ru,
+            "неизвестное → дефолт"
+        );
 
         // Файл без поля lang (старый пресет) — дефолт.
         let legacy = temp_path("lang_legacy");
@@ -211,7 +224,10 @@ mod tests {
 
         // Выбор темы переживает сохранение/загрузку.
         let path = temp_path("theme");
-        let settings = TuiSettings { theme: Some("dracula".into()), ..TuiSettings::default() };
+        let settings = TuiSettings {
+            theme: Some("dracula".into()),
+            ..TuiSettings::default()
+        };
         save_to(&path, &settings).expect("save");
         assert_eq!(load_from(&path).theme.as_deref(), Some("dracula"));
 
@@ -237,6 +253,9 @@ mod tests {
             panic!("в тестовом окружении HOME определён");
         };
         assert!(path.ends_with(Path::new("hexastem").join(SETTINGS_FILE)));
-        assert_eq!(path.file_name().and_then(|n| n.to_str()), Some(SETTINGS_FILE));
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some(SETTINGS_FILE)
+        );
     }
 }

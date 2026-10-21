@@ -11,20 +11,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use hexastem::error::AppError;
 use hexastem::pipeline::{EngineEvent, EngineOps, FileStatus, SmbOps};
 use hexastem::smb::SmbEntry;
 use hexastem::tui::app::{App, State};
 use hexastem::tui::event::{AppEvent, RunSpec};
-use hexastem::tui::gpu::{GpuEvent, parse_nvidia_smi_csv};
+use hexastem::tui::gpu::{parse_nvidia_smi_csv, GpuEvent};
 use hexastem::tui::persist::TuiSettings;
-use hexastem::tui::runner::{RunnerDeps, RunnerOptions, exit_code, spawn};
+use hexastem::tui::runner::{exit_code, spawn, RunnerDeps, RunnerOptions};
 use hexastem::tui::theme::TERMINAL_DEFAULT;
 use hexastem::tui::{apply_event, draw, handle_mouse, validate_spec};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
-use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
 const EXT: &str = "flac";
 const RUN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -58,13 +58,21 @@ fn render(app: &App) -> String {
 /// Рендер кадра: терминал для проверок стилей ячеек (цвета, модификаторы).
 fn render_term(app: &App) -> Terminal<TestBackend> {
     let mut terminal = Terminal::new(TestBackend::new(SCREEN.width, SCREEN.height)).unwrap();
-    terminal.draw(|frame| draw(frame, app, &TERMINAL_DEFAULT)).unwrap();
+    terminal
+        .draw(|frame| draw(frame, app, &TERMINAL_DEFAULT))
+        .unwrap();
     terminal
 }
 
 /// Плоский текст буфера отрендеренного терминала.
 fn buffer_text_of(terminal: &Terminal<TestBackend>) -> String {
-    terminal.backend().buffer().content().iter().map(|cell| cell.symbol()).collect()
+    terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect()
 }
 
 /// Уникальная локальная рабочая директория теста.
@@ -95,7 +103,10 @@ async fn drive(app: &mut App, rx: &mut UnboundedReceiver<AppEvent>, stops: usize
             .await
             .expect("раннер завис")
             .expect("канал закрыт");
-        if matches!(event, AppEvent::BatchFinished { .. } | AppEvent::RunFailed { .. }) {
+        if matches!(
+            event,
+            AppEvent::BatchFinished { .. } | AppEvent::RunFailed { .. }
+        ) {
             seen += 1;
         }
         apply_event(app, &event);
@@ -114,12 +125,18 @@ async fn drain(app: &mut App, rx: &mut UnboundedReceiver<AppEvent>) {
 fn start_from_popup(app: &mut App, remote: &Path, local: &Path) -> RunSpec {
     app.handle(&key(KeyCode::Enter)); // Idle → Config
     assert_eq!(app.state(), State::Config);
-    app.open_config(TuiSettings { local_mode: true, dedup: true, ..TuiSettings::default() });
+    app.open_config(TuiSettings {
+        local_mode: true,
+        dedup: true,
+        ..TuiSettings::default()
+    });
 
     app.handle(&key(KeyCode::Tab)); // Host → Share
     app.handle(&key(KeyCode::Tab)); // Share → RemoteDir
     let remote_text = remote.display().to_string();
-    app.handle(&AppEvent::Paste { text: format!("{remote_text}\n") });
+    app.handle(&AppEvent::Paste {
+        text: format!("{remote_text}\n"),
+    });
     app.handle(&key(KeyCode::Tab)); // RemoteDir → LocalDir
     let local_text = local.display().to_string();
     app.handle(&AppEvent::Paste { text: local_text });
@@ -165,7 +182,11 @@ fn wav_bytes(gate_period: f64, gate_width: f64, amp: f64, freqs: &[f64]) -> Vec<
     let samples: Vec<f32> = (0..u64::from(rate) * 2)
         .map(|i| {
             let t = i as f64 / f64::from(rate);
-            let gate = if t % gate_period < gate_width { 1.0 } else { 0.001 };
+            let gate = if t % gate_period < gate_width {
+                1.0
+            } else {
+                0.001
+            };
             let tone: f64 = freqs
                 .iter()
                 .enumerate()
@@ -202,7 +223,14 @@ impl MockSmb {
     fn with_dir(mut self, dir: &Path, names: &[&str]) -> Self {
         self.dirs.insert(
             dir.to_path_buf(),
-            names.iter().map(|n| SmbEntry { name: n.to_string(), is_dir: false, size: 1 }).collect(),
+            names
+                .iter()
+                .map(|n| SmbEntry {
+                    name: n.to_string(),
+                    is_dir: false,
+                    size: 1,
+                })
+                .collect(),
         );
         self
     }
@@ -233,7 +261,11 @@ impl MockSmb {
     }
 
     fn entry(name: &str) -> SmbEntry {
-        SmbEntry { name: name.to_string(), is_dir: false, size: 1 }
+        SmbEntry {
+            name: name.to_string(),
+            is_dir: false,
+            size: 1,
+        }
     }
 }
 
@@ -260,7 +292,11 @@ impl SmbOps for MockSmb {
         if let Some(parent) = local.parent() {
             std::fs::create_dir_all(parent).expect("create local dir");
         }
-        let bytes = self.bodies.get(remote).cloned().unwrap_or_else(|| b"wav-bytes".to_vec());
+        let bytes = self
+            .bodies
+            .get(remote)
+            .cloned()
+            .unwrap_or_else(|| b"wav-bytes".to_vec());
         std::fs::write(local, bytes).expect("write local file");
         Ok(())
     }
@@ -301,7 +337,10 @@ impl MockEngine {
 
     /// Отказать файлу при ПЕРВОМ вызове, на повторном (retry) — успех.
     fn failing_file_once(self, name: &str) -> Self {
-        self.fail_file_once.lock().expect("lock").insert(name.to_string());
+        self.fail_file_once
+            .lock()
+            .expect("lock")
+            .insert(name.to_string());
         self
     }
 
@@ -320,7 +359,10 @@ impl EngineOps for MockEngine {
         self.batches.lock().expect("lock").push(files.to_vec());
         for event in &self.events {
             if let EngineEvent::FileDone { file, stems, .. } = event {
-                let name = Path::new(file).file_name().and_then(|n| n.to_str()).unwrap_or(file);
+                let name = Path::new(file)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(file);
                 if self.fail_file_once.lock().expect("lock").remove(name) {
                     on_event(EngineEvent::FileError {
                         file: file.clone(),
@@ -345,7 +387,13 @@ impl EngineOps for MockEngine {
 fn stem_paths(local_dir: &Path, base: &str) -> Vec<String> {
     hexastem::pipeline::EXPECTED_STEMS
         .iter()
-        .map(|stem| local_dir.join(base).join(format!("{stem}.{EXT}")).to_string_lossy().into_owned())
+        .map(|stem| {
+            local_dir
+                .join(base)
+                .join(format!("{stem}.{EXT}"))
+                .to_string_lossy()
+                .into_owned()
+        })
         .collect()
 }
 
@@ -365,14 +413,20 @@ fn engine_events(local: &Path, names: &[&str]) -> Vec<EngineEvent> {
             estimated: false,
         });
         let file = local.join(name).to_string_lossy().into_owned();
-        let base = Path::new(name).file_stem().and_then(|n| n.to_str()).unwrap_or(name);
+        let base = Path::new(name)
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .unwrap_or(name);
         events.push(EngineEvent::FileDone {
             file,
             stems: stem_paths(local, base),
             seconds: 1.0,
         });
     }
-    events.push(EngineEvent::BatchDone { ok: names.len() as u32, failed: 0 });
+    events.push(EngineEvent::BatchDone {
+        ok: names.len() as u32,
+        failed: 0,
+    });
     events
 }
 
@@ -382,9 +436,21 @@ fn engine_events(local: &Path, names: &[&str]) -> Vec<EngineEvent> {
 fn native_engine_events(local: &Path, names: &[&str]) -> Vec<EngineEvent> {
     let first = local.join(names[0]).to_string_lossy().into_owned();
     let mut events = vec![
-        EngineEvent::Progress { file: first.clone(), stage: "load".into(), pct: 0.0, estimated: false },
-        EngineEvent::Progress { file: first, stage: "load".into(), pct: 100.0, estimated: false },
-        EngineEvent::Device { name: "NVIDIA GeForce RTX 3060".to_string() },
+        EngineEvent::Progress {
+            file: first.clone(),
+            stage: "load".into(),
+            pct: 0.0,
+            estimated: false,
+        },
+        EngineEvent::Progress {
+            file: first,
+            stage: "load".into(),
+            pct: 100.0,
+            estimated: false,
+        },
+        EngineEvent::Device {
+            name: "NVIDIA GeForce RTX 3060".to_string(),
+        },
     ];
     for name in names {
         let file = local.join(name).to_string_lossy().into_owned();
@@ -396,18 +462,30 @@ fn native_engine_events(local: &Path, names: &[&str]) -> Vec<EngineEvent> {
                 estimated: false,
             });
         }
-        let base = Path::new(name).file_stem().and_then(|n| n.to_str()).unwrap_or(name);
-        events.push(EngineEvent::FileDone { file, stems: stem_paths(local, base), seconds: 2.0 });
+        let base = Path::new(name)
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .unwrap_or(name);
+        events.push(EngineEvent::FileDone {
+            file,
+            stems: stem_paths(local, base),
+            seconds: 2.0,
+        });
     }
-    events.push(EngineEvent::BatchDone { ok: names.len() as u32, failed: 0 });
+    events.push(EngineEvent::BatchDone {
+        ok: names.len() as u32,
+        failed: 0,
+    });
     events
 }
 
-fn result_status<'a>(
-    result: &'a hexastem::pipeline::BatchResult,
-    name: &str,
-) -> &'a FileStatus {
-    &result.results.iter().find(|r| r.name == name).expect("файл в итоге").status
+fn result_status<'a>(result: &'a hexastem::pipeline::BatchResult, name: &str) -> &'a FileStatus {
+    &result
+        .results
+        .iter()
+        .find(|r| r.name == name)
+        .expect("файл в итоге")
+        .status
 }
 
 // --- сценарий 1: полный прогон из попапа -------------------------------------
@@ -423,7 +501,10 @@ async fn e2e_popup_to_finished_with_summary_dedup_log_and_gpu() {
     let wav_b = wav_bytes(3.0, 0.4, 0.6, &[442.0]);
     let wav_keeper = wav_bytes(5.0, 0.3, 0.65, &[517.0, 733.0]);
     let smb = MockSmb::new()
-        .with_dir(&remote, &["a.wav", "b.wav", "keeper.wav", "copy.wav", "fail.wav"])
+        .with_dir(
+            &remote,
+            &["a.wav", "b.wav", "keeper.wav", "copy.wav", "fail.wav"],
+        )
         .with_body(&remote.join("a.wav"), wav_a)
         .with_body(&remote.join("b.wav"), wav_b)
         .with_body(&remote.join("keeper.wav"), wav_keeper.clone())
@@ -434,15 +515,30 @@ async fn e2e_popup_to_finished_with_summary_dedup_log_and_gpu() {
     // Попап: paste путей → спека → та же валидация, что в event loop.
     let mut app = App::new();
     let spec = start_from_popup(&mut app, &base, &work);
-    let wav_count = validate_spec(&spec, hexastem::tui::i18n::Lang::Ru).expect("валидация реальных директорий проходит");
-    apply_event(&mut app, &AppEvent::ValidationFinished { spec: spec.clone(), error: None, wav_count });
-    assert_eq!(app.state(), State::Config, "после проверки попап ждёт подтверждения");
+    let wav_count = validate_spec(&spec, hexastem::tui::i18n::Lang::Ru)
+        .expect("валидация реальных директорий проходит");
+    apply_event(
+        &mut app,
+        &AppEvent::ValidationFinished {
+            spec: spec.clone(),
+            error: None,
+            wav_count,
+        },
+    );
+    assert_eq!(
+        app.state(),
+        State::Config,
+        "после проверки попап ждёт подтверждения"
+    );
     app.handle(&key(KeyCode::Enter)); // подтверждение старта после показа факта
     assert_eq!(app.state(), State::Running);
     assert_eq!(app.take_confirmed_start().as_ref(), Some(&spec));
 
     // GPU-поллер (мок-вывод nvidia-smi) → шапка.
-    assert!(render(&app).contains("GPU: n/a"), "без данных — заглушка n/a");
+    assert!(
+        render(&app).contains("GPU: n/a"),
+        "без данных — заглушка n/a"
+    );
     apply_event(
         &mut app,
         &AppEvent::Gpu(GpuEvent::Info(parse_nvidia_smi_csv(NVIDIA_SMI_SAMPLE))),
@@ -450,7 +546,14 @@ async fn e2e_popup_to_finished_with_summary_dedup_log_and_gpu() {
 
     // Прогон через реальный раннер на моках.
     let (tx, mut rx) = unbounded_channel();
-    let handle = spawn(RunnerDeps { smb: std::sync::Arc::new(smb), engine: std::sync::Arc::new(engine) }, opts(&work, &remote), tx);
+    let handle = spawn(
+        RunnerDeps {
+            smb: std::sync::Arc::new(smb),
+            engine: std::sync::Arc::new(engine),
+        },
+        opts(&work, &remote),
+        tx,
+    );
     drive(&mut app, &mut rx, 1).await;
     handle.shutdown();
     let result = handle.finish().await.expect("итог прогона");
@@ -461,7 +564,9 @@ async fn e2e_popup_to_finished_with_summary_dedup_log_and_gpu() {
     assert_eq!(exit_code(&result), 1, "есть отказ — код 1");
     assert_eq!(
         result_status(&result, "copy.wav"),
-        &FileStatus::Duplicate { kept: "keeper.wav".to_string() }
+        &FileStatus::Duplicate {
+            kept: "keeper.wav".to_string()
+        }
     );
     assert_eq!(result_status(&result, "fail.wav"), &FileStatus::Failed);
     assert_eq!(result.dedup.pairs.len(), 1, "одна пара дедупликации");
@@ -474,9 +579,15 @@ async fn e2e_popup_to_finished_with_summary_dedup_log_and_gpu() {
     // Кадр: сводка footer + GPU-шапка из мок-вывода (шапка показывает
     // бар + VRAM; имя в кадр не выводится — см. widgets::gpu_spans).
     let text = render(&app);
-    assert!(text.contains("ГОТ 3 · ОШБ 1 · ДУБЛ 1 · ПРОП 0"), "сводка: {text}");
+    assert!(
+        text.contains("ГОТ 3 · ОШБ 1 · ДУБЛ 1 · ПРОП 0"),
+        "сводка: {text}"
+    );
     assert!(text.contains("2.1/24.0GiB"), "VRAM из nvidia-smi в шапке");
-    assert!(!text.contains("GPU: n/a"), "заглушка сменилась данными поллера");
+    assert!(
+        !text.contains("GPU: n/a"),
+        "заглушка сменилась данными поллера"
+    );
 
     // Таб Dedup: решения (дубль → хранитель).
     app.handle(&key(KeyCode::Char('2')));
@@ -490,11 +601,18 @@ async fn e2e_popup_to_finished_with_summary_dedup_log_and_gpu() {
     let text = render(&app);
     assert!(text.contains("прогон завершён: 3 ок, 1 ошибок"), "{text}");
     assert!(text.contains("дубль copy.wav → хранитель keeper.wav"));
-    let messages: Vec<String> =
-        app.log().visible().iter().map(|entry| entry.message.clone()).collect();
-    assert!(messages.iter().any(|message| {
-        message.starts_with("ОШИБКА: fail.wav:") && message.contains("forced failure")
-    }), "отказ файла в буфере журнала: {messages:?}");
+    let messages: Vec<String> = app
+        .log()
+        .visible()
+        .iter()
+        .map(|entry| entry.message.clone())
+        .collect();
+    assert!(
+        messages.iter().any(|message| {
+            message.starts_with("ОШИБКА: fail.wav:") && message.contains("forced failure")
+        }),
+        "отказ файла в буфере журнала: {messages:?}"
+    );
     assert!(text.contains("дубль copy.wav → хранитель keeper.wav"));
 
     let _ = std::fs::remove_dir_all(&base);
@@ -516,7 +634,10 @@ async fn e2e_retry_after_engine_failure_via_ui_makes_batch_clean() {
     let mut app = App::new();
     let (tx, mut rx) = unbounded_channel();
     let handle = spawn(
-        RunnerDeps { smb: std::sync::Arc::new(smb), engine: std::sync::Arc::new(engine) },
+        RunnerDeps {
+            smb: std::sync::Arc::new(smb),
+            engine: std::sync::Arc::new(engine),
+        },
         opts(&work, &remote),
         tx,
     );
@@ -530,7 +651,10 @@ async fn e2e_retry_after_engine_failure_via_ui_makes_batch_clean() {
     // со строки 16 — статус-зона теперь всегда крупная: 40% от 30 = 12 рядов)
     // и жмём `r`.
     handle_mouse(&mut app, click_up(10, 19), SCREEN);
-    assert_eq!(app.selected_file().map(|file| file.name.as_str()), Some("b.wav"));
+    assert_eq!(
+        app.selected_file().map(|file| file.name.as_str()),
+        Some("b.wav")
+    );
     app.handle(&key(KeyCode::Char('r')));
     let retries = app.take_retry_requests();
     assert_eq!(retries, vec!["b.wav".to_string()], "retry запрошен из UI");
@@ -543,7 +667,11 @@ async fn e2e_retry_after_engine_failure_via_ui_makes_batch_clean() {
     let result = handle.finish().await.expect("итог серии");
     drain(&mut app, &mut rx).await;
 
-    assert_eq!((result.ok, result.failed), (2, 0), "retry замещает отказ (итог серии)");
+    assert_eq!(
+        (result.ok, result.failed),
+        (2, 0),
+        "retry замещает отказ (итог серии)"
+    );
     assert_eq!(exit_code(&result), 0);
     assert_eq!(result_status(&result, "b.wav"), &FileStatus::Ok);
     // Итог в App — ПОСЛЕДНИЙ батч (только b), а не объединённая серия.
@@ -572,16 +700,21 @@ async fn e2e_cancel_confirmed_through_quit_dialog_fails_run() {
     let mut app = App::new();
     let (tx, mut rx) = unbounded_channel();
     let handle = spawn(
-        RunnerDeps { smb: std::sync::Arc::new(smb), engine: std::sync::Arc::new(engine) },
+        RunnerDeps {
+            smb: std::sync::Arc::new(smb),
+            engine: std::sync::Arc::new(engine),
+        },
         opts(&work, &remote),
         tx,
     );
 
     // Ждём download первого файла (окно задержки get) и открываем quit-confirm.
     loop {
-        let event = tokio::time::timeout(RUN_TIMEOUT, rx.recv()).await.expect("завис").expect("закрыт");
-        let started_download =
-            matches!(&event, AppEvent::FileStage { name, stage: hexastem::tui::event::Stage::Download } if name == "a.wav");
+        let event = tokio::time::timeout(RUN_TIMEOUT, rx.recv())
+            .await
+            .expect("завис")
+            .expect("закрыт");
+        let started_download = matches!(&event, AppEvent::FileStage { name, stage: hexastem::tui::event::Stage::Download } if name == "a.wav");
         apply_event(&mut app, &event);
         if started_download {
             break;
@@ -605,10 +738,10 @@ async fn e2e_cancel_confirmed_through_quit_dialog_fails_run() {
 
     assert_eq!((result.ok, result.failed), (0, 2));
     assert_eq!(exit_code(&result), 1);
-    assert!(result
-        .results
-        .iter()
-        .all(|r| r.error.as_deref().is_some_and(|error| error.contains("cancelled"))));
+    assert!(result.results.iter().all(|r| r
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("cancelled"))));
     assert_eq!(app.state(), State::Finished);
     let text = render(&app);
     assert!(text.contains("ГОТ 0 · ОШБ 2 · ДУБЛ 0 · ПРОП 0"), "{text}");
@@ -633,7 +766,10 @@ async fn e2e_second_run_skips_converted_duplicate_and_fully_stemmed() {
     let engine1 = MockEngine::new(engine_events(&work, &["ok.wav"]));
     let (tx, mut rx) = unbounded_channel();
     let handle = spawn(
-        RunnerDeps { smb: std::sync::Arc::new(smb1), engine: std::sync::Arc::new(engine1) },
+        RunnerDeps {
+            smb: std::sync::Arc::new(smb1),
+            engine: std::sync::Arc::new(engine1),
+        },
         opts(&work, &remote),
         tx,
     );
@@ -651,14 +787,25 @@ async fn e2e_second_run_skips_converted_duplicate_and_fully_stemmed() {
         .map(|stem| MockSmb::entry(&format!("{stem}.{EXT}")))
         .collect();
     let smb2 = MockSmb::new()
-        .with_dir(&remote, &["CONVERTED_ok.wav", "DUPLICATE_d.wav", "resume.wav", "fresh.wav"])
+        .with_dir(
+            &remote,
+            &[
+                "CONVERTED_ok.wav",
+                "DUPLICATE_d.wav",
+                "resume.wav",
+                "fresh.wav",
+            ],
+        )
         .with_dir_entries(&stems_dir, stems)
         .with_existing_dir(&stems_dir);
     let engine2 = MockEngine::new(engine_events(&work, &["fresh.wav"]));
     let (tx, mut rx) = unbounded_channel();
     let engine2 = std::sync::Arc::new(engine2);
     let handle = spawn(
-        RunnerDeps { smb: std::sync::Arc::new(smb2), engine: engine2.clone() },
+        RunnerDeps {
+            smb: std::sync::Arc::new(smb2),
+            engine: engine2.clone(),
+        },
         opts(&work, &remote),
         tx,
     );
@@ -666,7 +813,10 @@ async fn e2e_second_run_skips_converted_duplicate_and_fully_stemmed() {
     // План второго прогона: только fresh.wav в работе, остальные — SKIP.
     let mut plan = None;
     while plan.is_none() {
-        let event = tokio::time::timeout(RUN_TIMEOUT, rx.recv()).await.expect("завис").expect("закрыт");
+        let event = tokio::time::timeout(RUN_TIMEOUT, rx.recv())
+            .await
+            .expect("завис")
+            .expect("закрыт");
         if let AppEvent::RunStarted { plan: summary } = &event {
             plan = Some(summary.clone());
         }
@@ -694,7 +844,10 @@ async fn e2e_second_run_skips_converted_duplicate_and_fully_stemmed() {
     let text = render(&app);
     assert!(text.contains("ГОТ 1 · ОШБ 0 · ДУБЛ 1 · ПРОП 2"), "{text}");
     assert!(text.contains("ПРОП"));
-    assert!(text.contains("дубль"), "prefix-дубль сеется DUP-строкой: {text}");
+    assert!(
+        text.contains("дубль"),
+        "prefix-дубль сеется DUP-строкой: {text}"
+    );
     assert!(text.contains("fresh.wav"));
     assert!(text.contains("CONVERTED_ok.wav"));
 
@@ -712,14 +865,28 @@ async fn e2e_validation_rejects_missing_remote_dir_and_stays_in_popup() {
     let mut app = App::new();
 
     let spec = start_from_popup(&mut app, &base.join("nope"), &work);
-    let error = validate_spec(&spec, hexastem::tui::i18n::Lang::Ru).expect_err("несуществующая директория — ошибка");
-    assert!(error.contains("No such file") || error.contains("no such file"), "{error}");
+    let error = validate_spec(&spec, hexastem::tui::i18n::Lang::Ru)
+        .expect_err("несуществующая директория — ошибка");
+    assert!(
+        error.contains("No such file") || error.contains("no such file"),
+        "{error}"
+    );
 
-    apply_event(&mut app, &AppEvent::ValidationFinished { spec, error: Some(error), wav_count: 0 });
+    apply_event(
+        &mut app,
+        &AppEvent::ValidationFinished {
+            spec,
+            error: Some(error),
+            wav_count: 0,
+        },
+    );
     assert_eq!(app.state(), State::Config, "прогон не стартовал");
     let text = render(&app);
     assert!(text.contains("Запуск прогона"), "попап открыт");
-    assert!(text.contains('✗'), "маркер ошибки валидации виден в попапе: {text}");
+    assert!(
+        text.contains('✗'),
+        "маркер ошибки валидации виден в попапе: {text}"
+    );
 
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -733,16 +900,26 @@ fn e2e_popup_fast_validation_requires_host_in_smb_mode() {
 
     app.handle(&key(KeyCode::Tab)); // Host → Share
     app.handle(&key(KeyCode::Tab)); // Share → RemoteDir
-    app.handle(&AppEvent::Paste { text: "/nas/records".to_string() });
+    app.handle(&AppEvent::Paste {
+        text: "/nas/records".to_string(),
+    });
     app.handle(&key(KeyCode::Tab)); // RemoteDir → LocalDir
-    app.handle(&AppEvent::Paste { text: "/tmp/work".to_string() });
+    app.handle(&AppEvent::Paste {
+        text: "/tmp/work".to_string(),
+    });
     app.handle(&key(KeyCode::Enter));
 
-    assert!(app.take_start_request().is_none(), "пустой хост — старт не запрошен");
+    assert!(
+        app.take_start_request().is_none(),
+        "пустой хост — старт не запрошен"
+    );
     assert_eq!(app.state(), State::Config);
     let text = render(&app);
     assert!(text.contains("укажите хост"), "{text}");
-    assert!(text.contains("Хост:*"), "в SMB-режиме хост обязателен: {text}");
+    assert!(
+        text.contains("Хост:*"),
+        "в SMB-режиме хост обязателен: {text}"
+    );
 }
 
 /// Локальный режим: Enter с пустой рабочей папкой привязывает ошибку к
@@ -755,28 +932,49 @@ fn e2e_empty_working_dir_is_red_then_validated_start_works() {
     let work = base.join("work");
     let mut app = App::new();
     app.handle(&key(KeyCode::Enter)); // Idle → Config
-    app.open_config(TuiSettings { local_mode: true, dedup: true, ..TuiSettings::default() });
+    app.open_config(TuiSettings {
+        local_mode: true,
+        dedup: true,
+        ..TuiSettings::default()
+    });
 
     // Исходная папка заполнена, рабочая пуста; Enter — быстрые проверки.
     app.handle(&key(KeyCode::Tab)); // Host → Share
     app.handle(&key(KeyCode::Tab)); // Share → RemoteDir
-    app.handle(&AppEvent::Paste { text: base.display().to_string() });
+    app.handle(&AppEvent::Paste {
+        text: base.display().to_string(),
+    });
     app.handle(&key(KeyCode::Enter));
 
-    assert!(app.take_start_request().is_none(), "ошибка — валидация не запрошена");
+    assert!(
+        app.take_start_request().is_none(),
+        "ошибка — валидация не запрошена"
+    );
     let terminal = render_term(&app);
     let text = buffer_text_of(&terminal);
     assert!(text.contains("✗ укажите рабочую папку"), "{text}");
-    assert!(text.contains("Рабочая папка:*"), "маркер обязательности: {text}");
-    assert!(!text.contains("Хост:*"), "локальный режим: хост не обязателен: {text}");
+    assert!(
+        text.contains("Рабочая папка:*"),
+        "маркер обязательности: {text}"
+    );
+    assert!(
+        !text.contains("Хост:*"),
+        "локальный режим: хост не обязателен: {text}"
+    );
     // Лейбл «Рабочая папка:*» красный: попап 68×12 в центре 140×30 —
     // inner.x = 37, строки полей с inner.y = 10, рабочая папка — 4-я (y=13).
     let label = terminal.backend().buffer()[(37, 13)].clone();
-    assert_eq!(label.fg, ratatui::style::Color::Red, "поле с ошибкой красным");
+    assert_eq!(
+        label.fg,
+        ratatui::style::Color::Red,
+        "поле с ошибкой красным"
+    );
 
     // Правка (заполнение рабочей) гасит подсветку поля.
     app.handle(&key(KeyCode::Tab)); // RemoteDir → LocalDir
-    app.handle(&AppEvent::Paste { text: work.display().to_string() });
+    app.handle(&AppEvent::Paste {
+        text: work.display().to_string(),
+    });
     assert_eq!(
         app.config().unwrap().validation.failed_field(),
         None,
@@ -785,8 +983,17 @@ fn e2e_empty_working_dir_is_red_then_validated_start_works() {
 
     // Enter — проверка √, старт вторым Enter.
     app.handle(&key(KeyCode::Enter));
-    let spec = app.take_start_request().expect("папки указаны — валидация запрошена");
-    apply_event(&mut app, &AppEvent::ValidationFinished { spec: spec.clone(), error: None, wav_count: 1 });
+    let spec = app
+        .take_start_request()
+        .expect("папки указаны — валидация запрошена");
+    apply_event(
+        &mut app,
+        &AppEvent::ValidationFinished {
+            spec: spec.clone(),
+            error: None,
+            wav_count: 1,
+        },
+    );
     let text = render(&app);
     assert!(text.contains("✓ директория доступна"), "статус √: {text}");
     app.handle(&key(KeyCode::Enter));
@@ -807,7 +1014,11 @@ fn e2e_idle_status_zone_reserved_at_running_coordinates() {
         hexastem::tui::widgets::status_zone_height(SCREEN.height),
     )
     .status;
-    assert_eq!(status, ratatui::layout::Rect::new(0, 4, 140, 12), "40% от 30 = 12 рядов");
+    assert_eq!(
+        status,
+        ratatui::layout::Rect::new(0, 4, 140, 12),
+        "40% от 30 = 12 рядов"
+    );
 
     let at = |x: u16, y: u16| terminal.backend().buffer()[(x, y)].symbol().to_string();
     let right = status.right() - 1;
@@ -823,7 +1034,10 @@ fn e2e_idle_status_zone_reserved_at_running_coordinates() {
     );
     let text = buffer_text_of(&terminal);
     assert!(text.contains("Текущий файл"), "заголовок зоны: {text}");
-    assert!(text.contains("ожидание прогона"), "подсказка простоя: {text}");
+    assert!(
+        text.contains("ожидание прогона"),
+        "подсказка простоя: {text}"
+    );
 }
 
 // --- сценарий 6: native-движок (нативные события протокола) -------------------
@@ -843,7 +1057,10 @@ async fn e2e_native_engine_events_drive_header_stems_and_clean_run() {
     let mut app = App::new();
     let (tx, mut rx) = unbounded_channel();
     let handle = spawn(
-        RunnerDeps { smb: std::sync::Arc::new(smb), engine: std::sync::Arc::new(engine) },
+        RunnerDeps {
+            smb: std::sync::Arc::new(smb),
+            engine: std::sync::Arc::new(engine),
+        },
         opts(&work, &remote),
         tx,
     );
@@ -866,8 +1083,14 @@ async fn e2e_native_engine_events_drive_header_stems_and_clean_run() {
     );
 
     // Счётчик стемов живой (6/6 из FileDone), итог батча — в сводке footer.
-    assert!(text.contains("6/6"), "счётчик стемов по native-FileDone: {text}");
-    assert!(text.contains("ГОТ 1 · ОШБ 0 · ДУБЛ 0 · ПРОП 0"), "сводка: {text}");
+    assert!(
+        text.contains("6/6"),
+        "счётчик стемов по native-FileDone: {text}"
+    );
+    assert!(
+        text.contains("ГОТ 1 · ОШБ 0 · ДУБЛ 0 · ПРОП 0"),
+        "сводка: {text}"
+    );
 
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -891,7 +1114,9 @@ fn e2e_devices_tab_autoscan_rescan_and_recommendation() {
     snapshot.cuda_libs_system = true;
     apply_event(
         &mut app,
-        &AppEvent::DevicesScanned { snapshot: Box::new(snapshot) },
+        &AppEvent::DevicesScanned {
+            snapshot: Box::new(snapshot),
+        },
     );
 
     // Панель: CPU, GPU, VRAM, драйвер+библиотеки и рекомендация (RU).
@@ -901,7 +1126,10 @@ fn e2e_devices_tab_autoscan_rescan_and_recommendation() {
     assert!(text.contains("VRAM: 12.0 ГБ"));
     assert!(text.contains("Драйвер CUDA: есть"));
     assert!(text.contains("CUDA-библиотеки: есть (системные)"));
-    assert!(!text.contains("предварительно"), "старой строки быть не должно");
+    assert!(
+        !text.contains("предварительно"),
+        "старой строки быть не должно"
+    );
     assert!(text.contains("Рекомендация: CUDA + fp32"), "{text}");
     assert!(text.contains("r — пересканировать устройства"));
     // Системных библиотек достаточно для показа «есть (системные)», но
@@ -978,31 +1206,50 @@ fn e2e_install_popup_decline_leaves_panel_unchanged() {
     app.handle(&key(KeyCode::Char('5')));
     apply_event(
         &mut app,
-        &AppEvent::DevicesScanned { snapshot: Box::new(device_snapshot_fixture()) },
+        &AppEvent::DevicesScanned {
+            snapshot: Box::new(device_snapshot_fixture()),
+        },
     );
     let before = render(&app);
 
     // i → Planning + запрос плана (drain'ится event loop'ом).
     app.handle(&key(KeyCode::Char('i')));
-    assert_eq!(*app.install_phase(), hexastem::tui::app::InstallPhase::Planning);
+    assert_eq!(
+        *app.install_phase(),
+        hexastem::tui::app::InstallPhase::Planning
+    );
     assert!(app.take_install_plan_request());
 
     // Планировщик вернул план (в живом цикле — fetch_cuda12_plan): попап.
     apply_event(
         &mut app,
-        &AppEvent::InstallPlanned { outcome: Ok(Box::new(install_plan_fixture())) },
+        &AppEvent::InstallPlanned {
+            outcome: Ok(Box::new(install_plan_fixture())),
+        },
     );
     let text = render(&app);
-    assert!(text.contains(" Установка CUDA-библиотек "), "попап поверх: {text}");
-    assert!(text.contains("cudart") && text.contains("1.4 МиБ"), "компонент и размер из плана");
+    assert!(
+        text.contains(" Установка CUDA-библиотек "),
+        "попап поверх: {text}"
+    );
+    assert!(
+        text.contains("cudart") && text.contains("1.4 МиБ"),
+        "компонент и размер из плана"
+    );
     assert!(text.contains("cublas") && text.contains("890 МиБ"));
     assert!(text.contains("curand") && text.contains("85 МиБ"));
     assert!(text.contains("cudnn") && text.contains("957 МиБ"));
-    assert!(text.contains("Всего") && text.contains("~1.9 ГиБ"), "сумма из плана");
+    assert!(
+        text.contains("Всего") && text.contains("~1.9 ГиБ"),
+        "сумма из плана"
+    );
     assert!(text.contains("Куда: "), "каталог установки");
     assert!(text.contains("lib/ + manifest.toml"));
     assert!(text.contains("hexastem скачает ~1.9 ГиБ с серверов NVIDIA"));
-    assert!(text.contains("Потребуется сеть"), "сеть — в абзаце дисклеймера");
+    assert!(
+        text.contains("Потребуется сеть"),
+        "сеть — в абзаце дисклеймера"
+    );
     assert!(text.contains("Enter — установить · Esc — отмена"));
 
     // Esc — отказ: фаза Idle, панель ровно та же, что до попапа.
@@ -1013,7 +1260,10 @@ fn e2e_install_popup_decline_leaves_panel_unchanged() {
 
     // Повторное i доступно (установка идемпотентна).
     app.handle(&key(KeyCode::Char('i')));
-    assert_eq!(*app.install_phase(), hexastem::tui::app::InstallPhase::Planning);
+    assert_eq!(
+        *app.install_phase(),
+        hexastem::tui::app::InstallPhase::Planning
+    );
 }
 
 /// Прогресс установки: события `InstallProgress` рисуют компонент, бар,
@@ -1024,17 +1274,23 @@ fn e2e_install_progress_renders_overall_and_component() {
     app.handle(&key(KeyCode::Char('5')));
     apply_event(
         &mut app,
-        &AppEvent::DevicesScanned { snapshot: Box::new(device_snapshot_fixture()) },
+        &AppEvent::DevicesScanned {
+            snapshot: Box::new(device_snapshot_fixture()),
+        },
     );
     app.handle(&key(KeyCode::Char('i')));
     apply_event(
         &mut app,
-        &AppEvent::InstallPlanned { outcome: Ok(Box::new(install_plan_fixture())) },
+        &AppEvent::InstallPlanned {
+            outcome: Ok(Box::new(install_plan_fixture())),
+        },
     );
     app.handle(&key(KeyCode::Enter));
     assert_eq!(
         *app.install_phase(),
-        hexastem::tui::app::InstallPhase::Running { total: install_plan_fixture().total_bytes() }
+        hexastem::tui::app::InstallPhase::Running {
+            total: install_plan_fixture().total_bytes()
+        }
     );
 
     // cudart закрыт, cublas на середине: общий % копится в App.
@@ -1055,7 +1311,10 @@ fn e2e_install_progress_renders_overall_and_component() {
         },
     );
     let text = render(&app);
-    assert!(text.contains("Установка: cublas"), "компонент в строке: {text}");
+    assert!(
+        text.contains("Установка: cublas"),
+        "компонент в строке: {text}"
+    );
     assert!(text.contains("50%"), "половина cublas");
     assert!(text.contains("всего 23%"), "cudart + половина cublas ≈ 23%");
     assert!(text.contains("█"), "бар рисуется");
@@ -1069,12 +1328,16 @@ fn e2e_install_done_shows_notice_then_installed_manifest_state() {
     app.handle(&key(KeyCode::Char('5')));
     apply_event(
         &mut app,
-        &AppEvent::DevicesScanned { snapshot: Box::new(device_snapshot_fixture()) },
+        &AppEvent::DevicesScanned {
+            snapshot: Box::new(device_snapshot_fixture()),
+        },
     );
     app.handle(&key(KeyCode::Char('i')));
     apply_event(
         &mut app,
-        &AppEvent::InstallPlanned { outcome: Ok(Box::new(install_plan_fixture())) },
+        &AppEvent::InstallPlanned {
+            outcome: Ok(Box::new(install_plan_fixture())),
+        },
     );
     app.handle(&key(KeyCode::Enter));
     apply_event(
@@ -1101,23 +1364,36 @@ fn e2e_install_done_shows_notice_then_installed_manifest_state() {
             name: "cuda_cudart".into(),
             version: "12.9.79".into(),
         },
-        hexastem::tui::devices::InstalledLib { name: "cublas".into(), version: "12.9.1.4".into() },
+        hexastem::tui::devices::InstalledLib {
+            name: "cublas".into(),
+            version: "12.9.1.4".into(),
+        },
         hexastem::tui::devices::InstalledLib {
             name: "curand".into(),
             version: "10.3.10.19".into(),
         },
-        hexastem::tui::devices::InstalledLib { name: "cudnn".into(), version: "9.10.2.21".into() },
+        hexastem::tui::devices::InstalledLib {
+            name: "cudnn".into(),
+            version: "9.10.2.21".into(),
+        },
     ]);
     apply_event(
         &mut app,
-        &AppEvent::DevicesScanned { snapshot: Box::new(snapshot) },
+        &AppEvent::DevicesScanned {
+            snapshot: Box::new(snapshot),
+        },
     );
     let text = render(&app);
     assert!(
-        text.contains("CUDA-библиотеки: установлены (cudart 12.9, cublas 12.9, curand 10.3, cudnn 9.10)"),
+        text.contains(
+            "CUDA-библиотеки: установлены (cudart 12.9, cublas 12.9, curand 10.3, cudnn 9.10)"
+        ),
         "зелёная строка из манифеста: {text}"
     );
-    assert!(!text.contains("i — установить"), "полный набор — предложения нет");
+    assert!(
+        !text.contains("i — установить"),
+        "полный набор — предложения нет"
+    );
 }
 
 /// Клавиша `i` без GPU — no-op (панель не предлагает установку).
@@ -1129,7 +1405,9 @@ fn e2e_install_key_without_gpu_is_unavailable() {
     snapshot.gpu = None;
     apply_event(
         &mut app,
-        &AppEvent::DevicesScanned { snapshot: Box::new(snapshot) },
+        &AppEvent::DevicesScanned {
+            snapshot: Box::new(snapshot),
+        },
     );
     let before = render(&app);
 

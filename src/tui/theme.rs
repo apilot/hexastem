@@ -65,19 +65,19 @@ pub static TERMINAL_DEFAULT: Theme = Theme {
 /// Catppuccin Mocha — <https://github.com/catppuccin/catppuccin>.
 pub static CATPPUCCIN_MOCHA: Theme = Theme {
     name: "catppuccin-mocha",
-    bg: Color::Rgb(0x1e, 0x1e, 0x2e),   // base
-    fg: Color::Rgb(0xcd, 0xd6, 0xf4),   // text
-    dim: Color::Rgb(0x6c, 0x70, 0x86),  // overlay0
-    hint: Color::Rgb(0x93, 0x99, 0xb2), // overlay1
-    accent: Color::Rgb(0x94, 0xe2, 0xd5), // teal
-    highlight: Color::Rgb(0xf9, 0xe2, 0xaf), // yellow
-    ok: Color::Rgb(0xa6, 0xe3, 0xa1),   // green
-    warn: Color::Rgb(0xfa, 0xb3, 0x87), // peach
-    err: Color::Rgb(0xf3, 0x8b, 0xa8),  // red
-    border: Color::Rgb(0x45, 0x47, 0x5a), // surface1
+    bg: Color::Rgb(0x1e, 0x1e, 0x2e),         // base
+    fg: Color::Rgb(0xcd, 0xd6, 0xf4),         // text
+    dim: Color::Rgb(0x6c, 0x70, 0x86),        // overlay0
+    hint: Color::Rgb(0x93, 0x99, 0xb2),       // overlay1
+    accent: Color::Rgb(0x94, 0xe2, 0xd5),     // teal
+    highlight: Color::Rgb(0xf9, 0xe2, 0xaf),  // yellow
+    ok: Color::Rgb(0xa6, 0xe3, 0xa1),         // green
+    warn: Color::Rgb(0xfa, 0xb3, 0x87),       // peach
+    err: Color::Rgb(0xf3, 0x8b, 0xa8),        // red
+    border: Color::Rgb(0x45, 0x47, 0x5a),     // surface1
     border_dim: Color::Rgb(0x31, 0x32, 0x44), // surface0
-    selection: Color::Rgb(0x89, 0xb4, 0xfa), // blue
-    dup: Color::Rgb(0xf5, 0xc2, 0xe7),  // pink
+    selection: Color::Rgb(0x89, 0xb4, 0xfa),  // blue
+    dup: Color::Rgb(0xf5, 0xc2, 0xe7),        // pink
 };
 
 /// Tokyo Night (night) — <https://github.com/folke/tokyonight.nvim>.
@@ -85,89 +85,89 @@ pub static TOKYO_NIGHT: Theme = Theme {
     name: "tokyo-night",
     bg: Color::Rgb(0x1a, 0x1b, 0x26),
     fg: Color::Rgb(0xc0, 0xca, 0xf5),
-    dim: Color::Rgb(0x56, 0x5f, 0x89),  // comment
-    hint: Color::Rgb(0xa9, 0xb1, 0xd6), // fg_dark
-    accent: Color::Rgb(0x7d, 0xcf, 0xff), // cyan
+    dim: Color::Rgb(0x56, 0x5f, 0x89),       // comment
+    hint: Color::Rgb(0xa9, 0xb1, 0xd6),      // fg_dark
+    accent: Color::Rgb(0x7d, 0xcf, 0xff),    // cyan
     highlight: Color::Rgb(0xe0, 0xaf, 0x68), // yellow
-    ok: Color::Rgb(0x9e, 0xce, 0x6a),   // green
-    warn: Color::Rgb(0xff, 0x9e, 0x64), // orange
-    err: Color::Rgb(0xf7, 0x76, 0x8e),  // red
+    ok: Color::Rgb(0x9e, 0xce, 0x6a),        // green
+    warn: Color::Rgb(0xff, 0x9e, 0x64),      // orange
+    err: Color::Rgb(0xf7, 0x76, 0x8e),       // red
     border: Color::Rgb(0x29, 0x2e, 0x42),
     border_dim: Color::Rgb(0x1f, 0x23, 0x35),
     selection: Color::Rgb(0x7a, 0xa2, 0xf7), // blue
-    dup: Color::Rgb(0xbb, 0x9a, 0xf7),  // purple
+    dup: Color::Rgb(0xbb, 0x9a, 0xf7),       // purple
 };
 
 /// Dracula — <https://draculatheme.com>.
 pub static DRACULA: Theme = Theme {
     name: "dracula",
-    bg: Color::Rgb(0x28, 0x2a, 0x36),   // background
-    fg: Color::Rgb(0xf8, 0xf8, 0xf2),   // foreground
-    dim: Color::Rgb(0x62, 0x72, 0xa4),  // comment
-    hint: Color::Rgb(0x62, 0x72, 0xa4), // comment
-    accent: Color::Rgb(0x8b, 0xe9, 0xfd), // cyan
-    highlight: Color::Rgb(0xf1, 0xfa, 0x8c), // yellow
-    ok: Color::Rgb(0x50, 0xfa, 0x7b),   // green
-    warn: Color::Rgb(0xff, 0xb8, 0x6c), // orange
-    err: Color::Rgb(0xff, 0x55, 0x55),  // red
-    border: Color::Rgb(0x44, 0x47, 0x5a), // selection (line)
+    bg: Color::Rgb(0x28, 0x2a, 0x36),         // background
+    fg: Color::Rgb(0xf8, 0xf8, 0xf2),         // foreground
+    dim: Color::Rgb(0x62, 0x72, 0xa4),        // comment
+    hint: Color::Rgb(0x62, 0x72, 0xa4),       // comment
+    accent: Color::Rgb(0x8b, 0xe9, 0xfd),     // cyan
+    highlight: Color::Rgb(0xf1, 0xfa, 0x8c),  // yellow
+    ok: Color::Rgb(0x50, 0xfa, 0x7b),         // green
+    warn: Color::Rgb(0xff, 0xb8, 0x6c),       // orange
+    err: Color::Rgb(0xff, 0x55, 0x55),        // red
+    border: Color::Rgb(0x44, 0x47, 0x5a),     // selection (line)
     border_dim: Color::Rgb(0x21, 0x22, 0x2c), // background darker
-    selection: Color::Rgb(0xbd, 0x93, 0xf9), // purple
-    dup: Color::Rgb(0xff, 0x79, 0xc6),  // pink
+    selection: Color::Rgb(0xbd, 0x93, 0xf9),  // purple
+    dup: Color::Rgb(0xff, 0x79, 0xc6),        // pink
 };
 
 /// Nord — <https://nordtheme.com>.
 pub static NORD: Theme = Theme {
     name: "nord",
-    bg: Color::Rgb(0x2e, 0x34, 0x40),   // nord0
-    fg: Color::Rgb(0xec, 0xef, 0xf4),   // nord6
-    dim: Color::Rgb(0x4c, 0x56, 0x6a),  // nord3
-    hint: Color::Rgb(0xd8, 0xde, 0xe9), // nord4
-    accent: Color::Rgb(0x88, 0xc0, 0xd0), // nord8 (frost)
-    highlight: Color::Rgb(0xeb, 0xcb, 0x8b), // nord13
-    ok: Color::Rgb(0xa3, 0xbe, 0x8c),   // nord14
-    warn: Color::Rgb(0xd0, 0x87, 0x70), // nord12
-    err: Color::Rgb(0xbf, 0x61, 0x6a),  // nord11
-    border: Color::Rgb(0x43, 0x4c, 0x5e), // nord1
+    bg: Color::Rgb(0x2e, 0x34, 0x40),         // nord0
+    fg: Color::Rgb(0xec, 0xef, 0xf4),         // nord6
+    dim: Color::Rgb(0x4c, 0x56, 0x6a),        // nord3
+    hint: Color::Rgb(0xd8, 0xde, 0xe9),       // nord4
+    accent: Color::Rgb(0x88, 0xc0, 0xd0),     // nord8 (frost)
+    highlight: Color::Rgb(0xeb, 0xcb, 0x8b),  // nord13
+    ok: Color::Rgb(0xa3, 0xbe, 0x8c),         // nord14
+    warn: Color::Rgb(0xd0, 0x87, 0x70),       // nord12
+    err: Color::Rgb(0xbf, 0x61, 0x6a),        // nord11
+    border: Color::Rgb(0x43, 0x4c, 0x5e),     // nord1
     border_dim: Color::Rgb(0x3b, 0x42, 0x52), // nord1 dark
-    selection: Color::Rgb(0x5e, 0x81, 0xac), // nord10
-    dup: Color::Rgb(0xb4, 0x8e, 0xad),  // nord15
+    selection: Color::Rgb(0x5e, 0x81, 0xac),  // nord10
+    dup: Color::Rgb(0xb4, 0x8e, 0xad),        // nord15
 };
 
 /// Gruvbox dark — <https://github.com/morhetz/gruvbox>.
 pub static GRUVBOX_DARK: Theme = Theme {
     name: "gruvbox-dark",
-    bg: Color::Rgb(0x28, 0x28, 0x28),   // bg0
-    fg: Color::Rgb(0xeb, 0xdb, 0xb2),   // fg1
-    dim: Color::Rgb(0x92, 0x83, 0x74),  // gray
-    hint: Color::Rgb(0xa8, 0x99, 0x84), // fg4
-    accent: Color::Rgb(0x8e, 0xc0, 0x7c), // aqua
-    highlight: Color::Rgb(0xfa, 0xbd, 0x2f), // yellow
-    ok: Color::Rgb(0xb8, 0xbb, 0x26),   // green
-    warn: Color::Rgb(0xfe, 0x80, 0x19), // orange
-    err: Color::Rgb(0xfb, 0x49, 0x34),  // red
-    border: Color::Rgb(0x50, 0x49, 0x45), // bg2
+    bg: Color::Rgb(0x28, 0x28, 0x28),         // bg0
+    fg: Color::Rgb(0xeb, 0xdb, 0xb2),         // fg1
+    dim: Color::Rgb(0x92, 0x83, 0x74),        // gray
+    hint: Color::Rgb(0xa8, 0x99, 0x84),       // fg4
+    accent: Color::Rgb(0x8e, 0xc0, 0x7c),     // aqua
+    highlight: Color::Rgb(0xfa, 0xbd, 0x2f),  // yellow
+    ok: Color::Rgb(0xb8, 0xbb, 0x26),         // green
+    warn: Color::Rgb(0xfe, 0x80, 0x19),       // orange
+    err: Color::Rgb(0xfb, 0x49, 0x34),        // red
+    border: Color::Rgb(0x50, 0x49, 0x45),     // bg2
     border_dim: Color::Rgb(0x3c, 0x38, 0x36), // bg1
-    selection: Color::Rgb(0x45, 0x85, 0x88), // blue
-    dup: Color::Rgb(0xd3, 0x86, 0x9b),  // purple
+    selection: Color::Rgb(0x45, 0x85, 0x88),  // blue
+    dup: Color::Rgb(0xd3, 0x86, 0x9b),        // purple
 };
 
 /// Solarized Dark — <https://ethanschoonover.com/solarized>.
 pub static SOLARIZED_DARK: Theme = Theme {
     name: "solarized-dark",
-    bg: Color::Rgb(0x00, 0x2b, 0x36),   // base03
-    fg: Color::Rgb(0x83, 0x94, 0x96),   // base00
-    dim: Color::Rgb(0x58, 0x6e, 0x75),  // base01
-    hint: Color::Rgb(0x65, 0x7b, 0x83), // base02
-    accent: Color::Rgb(0x2a, 0xa1, 0x98), // cyan
+    bg: Color::Rgb(0x00, 0x2b, 0x36),        // base03
+    fg: Color::Rgb(0x83, 0x94, 0x96),        // base00
+    dim: Color::Rgb(0x58, 0x6e, 0x75),       // base01
+    hint: Color::Rgb(0x65, 0x7b, 0x83),      // base02
+    accent: Color::Rgb(0x2a, 0xa1, 0x98),    // cyan
     highlight: Color::Rgb(0xb5, 0x89, 0x00), // yellow
-    ok: Color::Rgb(0x85, 0x99, 0x00),   // green
-    warn: Color::Rgb(0xcb, 0x4b, 0x16), // orange
-    err: Color::Rgb(0xdc, 0x32, 0x2f),  // red
-    border: Color::Rgb(0x07, 0x36, 0x42), // base02
+    ok: Color::Rgb(0x85, 0x99, 0x00),        // green
+    warn: Color::Rgb(0xcb, 0x4b, 0x16),      // orange
+    err: Color::Rgb(0xdc, 0x32, 0x2f),       // red
+    border: Color::Rgb(0x07, 0x36, 0x42),    // base02
     border_dim: Color::Rgb(0x07, 0x36, 0x42),
     selection: Color::Rgb(0x26, 0x8b, 0xd2), // blue
-    dup: Color::Rgb(0xd3, 0x36, 0x82),  // magenta
+    dup: Color::Rgb(0xd3, 0x36, 0x82),       // magenta
 };
 
 /// One Dark (Atom) — <https://github.com/atom/one-dark-syntax>.
@@ -175,53 +175,53 @@ pub static ONE_DARK: Theme = Theme {
     name: "one-dark",
     bg: Color::Rgb(0x28, 0x2c, 0x34),
     fg: Color::Rgb(0xab, 0xb2, 0xbf),
-    dim: Color::Rgb(0x5c, 0x63, 0x70),  // comment
-    hint: Color::Rgb(0x7f, 0x84, 0x8e), // fg darker
-    accent: Color::Rgb(0x56, 0xb6, 0xc2), // cyan
+    dim: Color::Rgb(0x5c, 0x63, 0x70),       // comment
+    hint: Color::Rgb(0x7f, 0x84, 0x8e),      // fg darker
+    accent: Color::Rgb(0x56, 0xb6, 0xc2),    // cyan
     highlight: Color::Rgb(0xe5, 0xc0, 0x7b), // yellow
-    ok: Color::Rgb(0x98, 0xc3, 0x79),   // green
-    warn: Color::Rgb(0xd1, 0x9a, 0x66), // orange
-    err: Color::Rgb(0xe0, 0x6c, 0x75),  // red
+    ok: Color::Rgb(0x98, 0xc3, 0x79),        // green
+    warn: Color::Rgb(0xd1, 0x9a, 0x66),      // orange
+    err: Color::Rgb(0xe0, 0x6c, 0x75),       // red
     border: Color::Rgb(0x3e, 0x44, 0x51),
     border_dim: Color::Rgb(0x21, 0x25, 0x2b),
     selection: Color::Rgb(0x61, 0xaf, 0xef), // blue
-    dup: Color::Rgb(0xc6, 0x78, 0xdd),  // purple
+    dup: Color::Rgb(0xc6, 0x78, 0xdd),       // purple
 };
 
 /// Rosé Pine (main) — <https://rosepinetheme.com>.
 pub static ROSE_PINE: Theme = Theme {
     name: "rose-pine",
-    bg: Color::Rgb(0x19, 0x17, 0x24),   // base
-    fg: Color::Rgb(0xe0, 0xde, 0xf4),   // text
-    dim: Color::Rgb(0x6e, 0x6a, 0x86),  // muted
-    hint: Color::Rgb(0x90, 0x8c, 0xaa), // subtle
-    accent: Color::Rgb(0x9c, 0xcf, 0xd8), // foam
-    highlight: Color::Rgb(0xeb, 0xbc, 0xba), // rose
-    ok: Color::Rgb(0x31, 0x74, 0x8f),   // pine
-    warn: Color::Rgb(0xf6, 0xc1, 0x77), // gold
-    err: Color::Rgb(0xeb, 0x6f, 0x92),  // love
-    border: Color::Rgb(0x26, 0x23, 0x3a), // overlay
+    bg: Color::Rgb(0x19, 0x17, 0x24),         // base
+    fg: Color::Rgb(0xe0, 0xde, 0xf4),         // text
+    dim: Color::Rgb(0x6e, 0x6a, 0x86),        // muted
+    hint: Color::Rgb(0x90, 0x8c, 0xaa),       // subtle
+    accent: Color::Rgb(0x9c, 0xcf, 0xd8),     // foam
+    highlight: Color::Rgb(0xeb, 0xbc, 0xba),  // rose
+    ok: Color::Rgb(0x31, 0x74, 0x8f),         // pine
+    warn: Color::Rgb(0xf6, 0xc1, 0x77),       // gold
+    err: Color::Rgb(0xeb, 0x6f, 0x92),        // love
+    border: Color::Rgb(0x26, 0x23, 0x3a),     // overlay
     border_dim: Color::Rgb(0x1f, 0x1d, 0x2e), // highlightMed
-    selection: Color::Rgb(0x9c, 0xcf, 0xd8), // foam
-    dup: Color::Rgb(0xc4, 0xa7, 0xe7),  // iris
+    selection: Color::Rgb(0x9c, 0xcf, 0xd8),  // foam
+    dup: Color::Rgb(0xc4, 0xa7, 0xe7),        // iris
 };
 
 /// Everforest (dark medium) — <https://github.com/sainnhe/everforest>.
 pub static EVERFOREST: Theme = Theme {
     name: "everforest",
-    bg: Color::Rgb(0x2d, 0x35, 0x3b),   // bg0
-    fg: Color::Rgb(0xd3, 0xc6, 0xaa),   // fg
-    dim: Color::Rgb(0x7a, 0x84, 0x78),  // grey0
-    hint: Color::Rgb(0x9d, 0xa9, 0xa0), // grey2
-    accent: Color::Rgb(0x83, 0xc0, 0x92), // aqua
-    highlight: Color::Rgb(0xdb, 0xbc, 0x7f), // yellow
-    ok: Color::Rgb(0xa7, 0xc0, 0x80),   // green
-    warn: Color::Rgb(0xe6, 0x98, 0x75), // orange
-    err: Color::Rgb(0xe6, 0x7e, 0x80),  // red
-    border: Color::Rgb(0x41, 0x4b, 0x50), // bg3
+    bg: Color::Rgb(0x2d, 0x35, 0x3b),         // bg0
+    fg: Color::Rgb(0xd3, 0xc6, 0xaa),         // fg
+    dim: Color::Rgb(0x7a, 0x84, 0x78),        // grey0
+    hint: Color::Rgb(0x9d, 0xa9, 0xa0),       // grey2
+    accent: Color::Rgb(0x83, 0xc0, 0x92),     // aqua
+    highlight: Color::Rgb(0xdb, 0xbc, 0x7f),  // yellow
+    ok: Color::Rgb(0xa7, 0xc0, 0x80),         // green
+    warn: Color::Rgb(0xe6, 0x98, 0x75),       // orange
+    err: Color::Rgb(0xe6, 0x7e, 0x80),        // red
+    border: Color::Rgb(0x41, 0x4b, 0x50),     // bg3
     border_dim: Color::Rgb(0x34, 0x3f, 0x44), // bg1
-    selection: Color::Rgb(0x7f, 0xbb, 0xb3), // blue
-    dup: Color::Rgb(0xd6, 0x99, 0xb6),  // purple
+    selection: Color::Rgb(0x7f, 0xbb, 0xb3),  // blue
+    dup: Color::Rgb(0xd6, 0x99, 0xb6),        // purple
 };
 
 /// Все темы в порядке цикла (клавиши `t`/`T`).
@@ -287,7 +287,10 @@ pub fn theme_from_kitty(src: &str) -> Option<Theme> {
             "foreground" => fg = parse_hex(value).or(fg),
             "background" => bg = parse_hex(value).or(bg),
             _ => {
-                if let Some(i @ 0..=15) = key.strip_prefix("color").and_then(|n| n.parse::<usize>().ok()) {
+                if let Some(i @ 0..=15) = key
+                    .strip_prefix("color")
+                    .and_then(|n| n.parse::<usize>().ok())
+                {
                     if let Some(c) = parse_hex(value) {
                         ansi[i] = Some(c);
                     }
@@ -419,19 +422,34 @@ mod tests {
         assert_eq!(ALL.len(), 10);
         for (i, t) in ALL.iter().enumerate() {
             assert!(!t.name.is_empty());
-            assert!(t.name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+            assert!(t
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-'));
             assert_eq!(index_of(t.name), Some(i), "index_of({})", t.name);
             assert_eq!(by_name(t.name).map(|x| x.name), Some(t.name));
         }
         let names: Vec<_> = ALL.iter().map(|t| t.name).collect();
-        assert_eq!(names.len(), names.iter().collect::<std::collections::HashSet<_>>().len());
+        assert_eq!(
+            names.len(),
+            names.iter().collect::<std::collections::HashSet<_>>().len()
+        );
     }
 
     #[test]
     fn every_theme_fills_semantic_slots() {
         for t in ALL {
             // Ролевые слоты всегда конкретные (Reset не имеет смысла).
-            for slot in [t.dim, t.hint, t.accent, t.highlight, t.ok, t.warn, t.err, t.dup] {
+            for slot in [
+                t.dim,
+                t.hint,
+                t.accent,
+                t.highlight,
+                t.ok,
+                t.warn,
+                t.err,
+                t.dup,
+            ] {
                 assert_ne!(slot, Color::Reset, "сброс в ролевом слоте {}", t.name);
             }
             // bg/fg/border/border_dim/selection — Reset только у terminal-default.
@@ -448,10 +466,16 @@ mod tests {
 
     #[test]
     fn resolve_initial_prefers_preset_and_falls_back() {
-        let settings = TuiSettings { theme: Some("nord".into()), ..TuiSettings::default() };
+        let settings = TuiSettings {
+            theme: Some("nord".into()),
+            ..TuiSettings::default()
+        };
         assert_eq!(resolve_initial(&settings), NORD);
 
-        let bogus = TuiSettings { theme: Some("no-such-theme".into()), ..TuiSettings::default() };
+        let bogus = TuiSettings {
+            theme: Some("no-such-theme".into()),
+            ..TuiSettings::default()
+        };
         assert_eq!(resolve_initial(&bogus), TERMINAL_DEFAULT);
     }
 
@@ -505,7 +529,8 @@ color15 #c0caf5
 
     #[test]
     fn kitty_parser_falls_back_to_base_ansi() {
-        let t = theme_from_kitty("foreground #ffffff\nbackground #000000\n").expect("минимальный fixture");
+        let t = theme_from_kitty("foreground #ffffff\nbackground #000000\n")
+            .expect("минимальный fixture");
         assert_eq!(t.ok, BASE_ANSI[2]);
         assert_eq!(t.err, BASE_ANSI[1]);
         assert_eq!(t.warn, BASE_ANSI[3]);
