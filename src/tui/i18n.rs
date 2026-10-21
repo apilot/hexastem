@@ -408,7 +408,7 @@ static RU: StrTable = StrTable {
 
     sysinstall_title: " Системная инсталляция ",
     sysinstall_family: |family| format!("Семейство: {family}"),
-    sysinstall_family_unknown: "Семейство: определить не удалось (нет /etc/os-release)",
+    sysinstall_family_unknown: "Семейство: неизвестный дистрибутив",
     sysinstall_commands_label: "Команды установки cuDNN 9 + cuBLAS 12:",
     sysinstall_unknown_hint: "Определите дистрибутив вручную и выберите его на странице:",
     sysinstall_inner_hint: "i — встроенная установка без sudo, в ~/.local/share",
@@ -647,7 +647,7 @@ static EN: StrTable = StrTable {
 
     sysinstall_title: " System installation ",
     sysinstall_family: |family| format!("Family: {family}"),
-    sysinstall_family_unknown: "Family: could not detect (no /etc/os-release)",
+    sysinstall_family_unknown: "Family: unknown distribution",
     sysinstall_commands_label: "cuDNN 9 + cuBLAS 12 install commands:",
     sysinstall_unknown_hint: "Identify your distribution manually and pick it on the page:",
     sysinstall_inner_hint: "i — built-in install without sudo, into ~/.local/share",

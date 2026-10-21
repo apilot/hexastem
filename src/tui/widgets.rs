@@ -1764,7 +1764,7 @@ pub fn render_install_confirm(
     .unwrap_or(0);
     let width = (content_w + POPUP_PADDING_TOTAL)
         .max(MIN_POPUP_WIDTH)
-        .min((area.width * 9 / 10) as usize)
+        .min(usize::from(area.width) * 9 / 10)
         .max(MIN_POPUP_WIDTH.min(area.width as usize))
         .min(area.width as usize);
 
@@ -1858,7 +1858,7 @@ pub fn render_system_install(
         .unwrap_or(0);
     let width = (content_w + POPUP_PADDING_TOTAL)
         .max(MIN_POPUP_WIDTH)
-        .min((area.width * 9 / 10) as usize)
+        .min(usize::from(area.width) * 9 / 10)
         .max(MIN_POPUP_WIDTH.min(area.width as usize))
         .min(area.width as usize);
 
@@ -3935,7 +3935,7 @@ mod tests {
         let text = buffer_text(&terminal);
 
         assert!(
-            text.contains("определить не удалось"),
+            text.contains("неизвестный дистрибутив"),
             "строка неизвестного семейства: {text}"
         );
         assert!(text.contains("cuda-downloads"), "ссылка на NVIDIA: {text}");

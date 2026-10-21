@@ -1618,6 +1618,10 @@ impl App {
     ///   попап с преффиллом Remote dir;
     /// — во время прогона — отказ (строка в журнале).
     fn on_paste(&mut self, text: &str) {
+        // Модальные состояния глотают и paste: иначе под попапом откроется Config.
+        if self.confirm_quit || self.install_active() || self.system_install_open {
+            return;
+        }
         if self.state == State::Running {
             let message = tr(self.lang).paste_rejected_log;
             self.push_log(message);
@@ -2814,6 +2818,23 @@ mod tests {
     }
 
     #[test]
+    fn paste_is_swallowed_while_system_install_popup_is_open() {
+        let mut app = App::new();
+        app.handle(&press(KeyCode::Char('5'))); // таб Devices
+        app.handle(&press(KeyCode::Char('o'))); // read-only попап системной установки
+        assert!(app.system_install_open());
+
+        app.handle(&AppEvent::Paste {
+            text: "/nas/music/inbox".to_string(),
+        });
+
+        // Paste не протекает под попапом: State::Idle, преффилл не создаётся.
+        assert_eq!(app.state(), State::Idle);
+        assert!(app.system_install_open());
+        assert!(app.take_paste_prefill().is_none());
+    }
+
+    #[test]
     fn x_key_clears_file_list_in_idle_and_finished() {
         let mut app = App::new();
         start_run(&mut app);
@@ -3158,6 +3179,33 @@ mod tests {
         app.handle(&press(KeyCode::Char('q')));
         assert!(!app.should_quit());
         assert_eq!(*app.install_phase(), InstallPhase::Planning);
+    }
+
+    #[test]
+    fn install_active_swallows_system_install_key() {
+        // Planning: 'o' НЕ открывает системный попап поверх установщика.
+        let mut app = App::new();
+        app.handle(&press(KeyCode::Char('5')));
+        inject_devices(&mut app);
+        app.handle(&press(KeyCode::Char('i')));
+        assert_eq!(*app.install_phase(), InstallPhase::Planning);
+
+        app.handle(&press(KeyCode::Char('o')));
+        assert!(!app.system_install_open());
+        assert_eq!(*app.install_phase(), InstallPhase::Planning);
+
+        // Confirm: 'o' тоже поглощается модальным попапом установщика.
+        open_confirm(&mut app);
+        assert_eq!(
+            *app.install_phase(),
+            InstallPhase::Confirm(install_plan_fixture())
+        );
+        app.handle(&press(KeyCode::Char('o')));
+        assert!(!app.system_install_open());
+        assert_eq!(
+            *app.install_phase(),
+            InstallPhase::Confirm(install_plan_fixture())
+        );
     }
 
     #[test]
