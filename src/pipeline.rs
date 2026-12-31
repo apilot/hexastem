@@ -102,6 +102,27 @@ pub trait SmbOps {
     fn get(&self, remote: &Path, local: &Path) -> Result<(), AppError>;
     /// Заливка локального файла на шару.
     fn put(&self, local: &Path, remote: &Path) -> Result<(), AppError>;
+    /// Публикация финализированного набора. Для SMB остаётся пофайловой;
+    /// LocalFs сначала готовит все файлы рядом с конечным каталогом.
+    fn put_stems(
+        &self,
+        uploads: &[(PathBuf, PathBuf)],
+        check: &dyn Fn() -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        let dir = uploads
+            .first()
+            .and_then(|(_, path)| path.parent())
+            .ok_or_else(|| AppError::Pipeline("нет каталога стемов".into()))?;
+        // smbclient put не создаёт промежуточные каталоги.
+        check()?;
+        self.create_dir(dir)
+            .map_err(|err| AppError::Pipeline(format!("create dir `{}`: {err}", dir.display())))?;
+        for (local, remote) in uploads {
+            check()?;
+            self.put(local, remote)?;
+        }
+        Ok(())
+    }
     /// Создание директории на шаре (идемпотентно: уже существующая = Ok).
     /// Обязателен перед первой заливкой: `put` промежуточные директории
     /// не создаёт.
@@ -443,6 +464,21 @@ impl<'a> Pipeline<'a> {
         files: &[PathBuf],
         done: &mut HashMap<String, FileResult>,
     ) -> Option<String> {
+        // После сбоя upload в рабочем каталоге может остаться готовый набор.
+        // Повтор не должен ни перезаписывать, ни удалять его.
+        let retry_dir = if files
+            .iter()
+            .filter_map(|p| p.file_stem())
+            .any(|name| self.local_dir.join(name).symlink_metadata().is_ok())
+        {
+            match crate::local_fs::unique_dir(&self.local_dir, "work") {
+                Ok(dir) => Some(dir),
+                Err(err) => return Some(err.to_string()),
+            }
+        } else {
+            None
+        };
+        let output_dir = retry_dir.as_deref().unwrap_or(&self.local_dir);
         let mut on_event = |event: EngineEvent| match event {
             // `[engine]`-строки печатает сам движок (stderr-sink):
             // CLI — в терминал, TUI — в общий канал событий (таб Log).
@@ -451,7 +487,7 @@ impl<'a> Pipeline<'a> {
             | EngineEvent::BatchDone { .. }
             | EngineEvent::Device { .. } => {}
             EngineEvent::FileDone { file, stems, .. } => {
-                let result = self.finalize_separated(&file, &stems);
+                let result = self.finalize_separated(&file, &stems, output_dir);
                 done.insert(file, result);
             }
             EngineEvent::FileError { file, error } => {
@@ -459,17 +495,24 @@ impl<'a> Pipeline<'a> {
                 done.insert(file, FileResult::failed(name, error, Duration::ZERO));
             }
         };
-        self.engine
-            .separate_batch(files, &self.local_dir, &mut on_event)
-            .err()
-            .map(|err| err.to_string())
+        let result = self.engine.separate_batch(files, output_dir, &mut on_event);
+        if let Some(dir) = retry_dir {
+            // Не удалять завершённые FLAC, если их не удалось отправить.
+            let _ = std::fs::remove_dir(dir);
+        }
+        result.err().map(|err| err.to_string())
     }
 
     /// Пост-обработка разделённого файла: upload → rename → cleanup.
-    fn finalize_separated(&self, local_file: &str, stems: &[String]) -> FileResult {
+    fn finalize_separated(
+        &self,
+        local_file: &str,
+        stems: &[String],
+        output_dir: &Path,
+    ) -> FileResult {
         let started = Instant::now();
         let name = file_name_of(local_file);
-        match self.upload_rename_cleanup(name, local_file, stems) {
+        match self.upload_rename_cleanup(name, local_file, stems, output_dir) {
             Ok(()) => FileResult {
                 name: name.to_string(),
                 status: FileStatus::Ok,
@@ -488,36 +531,46 @@ impl<'a> Pipeline<'a> {
         name: &str,
         local_file: &str,
         stems: &[String],
+        output_dir: &Path,
     ) -> Result<(), String> {
-        let stem_dir = self.remote_dir.join(stem_dir_name(name));
-        let uploads = stem_uploads(stems, &stem_dir)?;
-        // smbclient `put` не создаёт промежуточных директорий: без этого на
-        // реальном NAS каждая заливка падает с NT_STATUS_OBJECT_PATH_NOT_FOUND.
-        // Идемпотентно, строго до первой заливки; сбой → файл Failed, стеммы
-        // не заливаются, исходник не переименовывается.
-        self.smb
-            .create_dir(&stem_dir)
-            .map_err(|err| format!("create dir `{}`: {err}", stem_dir.display()))?;
-        for (local, remote) in uploads {
-            self.smb
-                .put(&local, &remote)
-                .map_err(|err| format!("upload `{}`: {err}", remote.display()))?;
+        let basename = stem_dir_name(name);
+        if matches!(basename, "" | "." | "..") {
+            return Err(format!("некорректное имя каталога стемов: {name}"));
         }
+        let stem_dir = self.remote_dir.join(basename);
+        let uploads = stem_uploads(stems, &stem_dir, &self.stem_ext)?;
+        let work = output_dir.join(stem_of(name));
+        // В отчёт на шару не добавляем абсолютный путь локальной машины.
+        let retained = |error: String| {
+            let relative = work
+                .strip_prefix(&self.local_dir)
+                .expect("output_dir внутри local_dir");
+            format!(
+                "{error}; FLAC сохранены в рабочем каталоге: `{}`",
+                relative.display()
+            )
+        };
+        self.smb
+            .put_stems(&uploads, &|| Ok(()))
+            .map_err(|err| retained(format!("upload `{}`: {err}", stem_dir.display())))?;
         let converted = self.remote_dir.join(converted_name(name));
         self.smb
             .rename(&self.remote_dir.join(name), &converted)
-            .map_err(|err| format!("rename `{name}`: {err}"))?;
-        self.cleanup_local(name, local_file);
+            .map_err(|err| retained(format!("rename `{name}`: {err}")))?;
+        Self::cleanup_local(&work, local_file, &uploads);
         Ok(())
     }
 
     /// Best-effort очистка: после успешной заливки и rename остатки лишь
     /// занимают диск и не могут испортить уже завершённый файл.
-    fn cleanup_local(&self, name: &str, local_file: &str) {
+    fn cleanup_local(dir: &Path, local_file: &str, uploads: &[(PathBuf, PathBuf)]) {
         let _ = std::fs::remove_file(local_file);
-        // Локальная раскладка — за движком (сырой stem, без trim):
-        // удаляем ровно то, что создал он.
-        let _ = std::fs::remove_dir_all(self.local_dir.join(stem_of(name)));
+        for (local, _) in uploads {
+            if local.parent() == Some(dir) {
+                let _ = std::fs::remove_file(local);
+            }
+        }
+        let _ = std::fs::remove_dir(dir);
     }
 }
 
@@ -712,17 +765,27 @@ fn resolve_duplicates(
     (pending, dup_indexes)
 }
 
-/// Пары (локальный стем → удалённый `<basename>/<имя>`); число стемов —
-/// инвариант: отклонение означает отказ ДО любых заливок.
+/// Пары (локальный стем → удалённый `<basename>/<имя>`). Проверяем весь
+/// набор до записи: шесть путей с повтором не являются шестью стемами.
 fn stem_uploads(
     stems: &[String],
     remote_stem_dir: &Path,
+    stem_ext: &str,
 ) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     if stems.len() != EXPECTED_STEM_COUNT {
         return Err(format!(
             "engine returned {} stems, expected {EXPECTED_STEM_COUNT}",
             stems.len()
         ));
+    }
+    for name in EXPECTED_STEMS {
+        let expected = format!("{name}.{stem_ext}");
+        if !stems
+            .iter()
+            .any(|stem| Path::new(stem).file_name() == Some(expected.as_ref()))
+        {
+            return Err(format!("engine did not return `{expected}`"));
+        }
     }
     stems
         .iter()
@@ -1063,7 +1126,7 @@ mod tests {
 
     fn pipeline<'a>(
         smb: &'a MockSmb,
-        engine: &'a MockEngine,
+        engine: &'a dyn EngineOps,
         remote: &str,
         local: &Path,
     ) -> Pipeline<'a> {
@@ -1326,6 +1389,62 @@ mod tests {
     }
 
     #[test]
+    fn retry_keeps_old_work_and_new_stems_of_failed_upload() {
+        struct WritingEngine;
+        impl EngineOps for WritingEngine {
+            fn separate_batch(
+                &self,
+                files: &[PathBuf],
+                output: &Path,
+                emit: &mut dyn FnMut(EngineEvent),
+            ) -> Result<(), AppError> {
+                for file in files {
+                    let stems = stem_paths(output, stem_of(file_name_of(&file.to_string_lossy())));
+                    for stem in &stems {
+                        fs::create_dir_all(Path::new(stem).parent().unwrap()).unwrap();
+                        fs::write(stem, b"new").unwrap();
+                    }
+                    emit(EngineEvent::FileDone {
+                        file: file.to_string_lossy().into_owned(),
+                        stems,
+                        seconds: 1.0,
+                    });
+                }
+                Ok(())
+            }
+        }
+        let local = temp_dir("mixed_retry");
+        fs::create_dir(local.join("a")).unwrap();
+        fs::write(local.join("a/bass.flac"), b"prior").unwrap();
+        let smb = MockSmb::new()
+            .with_dir("/remote", &["a.wav", "b.wav"])
+            .failing_put("/remote/b/other.flac");
+        let result = pipeline(&smb, &WritingEngine, "/remote", &local)
+            .run()
+            .unwrap();
+        assert_eq!((result.ok, result.failed), (1, 1));
+        assert_eq!(fs::read(local.join("a/bass.flac")).unwrap(), b"prior");
+        let failed_dir = fs::read_dir(&local)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path().join("b"))
+            .find(|path| path.is_dir())
+            .expect("сохранены стемы b");
+        let failed = result.results.iter().find(|r| r.name == "b.wav").unwrap();
+        let message = failed.error.as_deref().unwrap();
+        assert!(
+            message.contains(failed_dir.strip_prefix(&local).unwrap().to_str().unwrap()),
+            "{message}"
+        );
+        assert!(!message.contains(local.to_str().unwrap()), "{message}");
+        assert_eq!(
+            fs::read_dir(failed_dir).unwrap().count(),
+            EXPECTED_STEM_COUNT
+        );
+        let _ = fs::remove_dir_all(local);
+    }
+
+    #[test]
     fn failed_upload_prevents_rename_and_batch_continues() {
         let local = temp_dir("put_fail");
         let smb = MockSmb::new()
@@ -1448,6 +1567,13 @@ mod tests {
                 "/remote/CONVERTED_b.wav".to_string()
             )]
         );
+    }
+
+    #[test]
+    fn repeated_stem_cannot_complete_a_set() {
+        let mut stems = stem_paths(Path::new("work"), "song");
+        stems[1] = stems[0].clone();
+        assert!(stem_uploads(&stems, Path::new("out/song"), EXT).is_err());
     }
 
     #[test]

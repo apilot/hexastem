@@ -9,6 +9,8 @@
 //! `stft` (rustfft), `chunker` (нарезка/склейка).
 
 pub mod chunker;
+pub mod device;
+pub mod flac_stream;
 pub mod native;
 pub mod ort_session;
 pub mod resample;

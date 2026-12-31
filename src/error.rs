@@ -37,6 +37,10 @@ pub enum AppError {
     #[error("invalid configuration: {0}")]
     Config(String),
 
+    /// Общая библиотека не загружена: до выбора провайдера дело не дошло.
+    #[error("ONNX Runtime: {0}")]
+    OrtRuntime(String),
+
     /// Ошибка DSP-модуля нативного движка (формат аудио, математика, границы).
     #[error("dsp error: {0}")]
     Dsp(String),

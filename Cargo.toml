@@ -1,6 +1,6 @@
 [package]
 name = "hexastem"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.99"
 description = "Batch AI stem separation (6-stem BS-Roformer): native CUDA engine via ONNX Runtime, SMB pipeline, ratatui TUI"
@@ -45,6 +45,8 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 tar = "0.4"
 xz2 = "0.1"
 libloading = "0.9"
+# SHA-256 скачанного архива cudart до распаковки (уже используется rustls).
+ring = "0.17.14"
 
 [dev-dependencies]
 # Golden-тесты: чтение reference.npz (PyTorch-фикстуры из bs-roformer-sw-6stem-onnx)

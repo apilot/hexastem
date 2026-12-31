@@ -579,6 +579,25 @@ impl SmbOps for TeeSmb<'_> {
         })
     }
 
+    fn put_stems(
+        &self,
+        uploads: &[(PathBuf, PathBuf)],
+        check: &dyn Fn() -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        let Some((_, remote)) = uploads.first() else {
+            return Ok(());
+        };
+        let dir = remote.parent().unwrap_or(remote);
+        self.forward_op("put", dir, self.resolve_owner(dir), Stage::Upload, || {
+            self.inner.put_stems(uploads, &|| {
+                if self.ctrl.cancelled() {
+                    return Err(self.cancel_err("put", dir));
+                }
+                check()
+            })
+        })
+    }
+
     fn create_dir(&self, dir: &Path) -> Result<(), AppError> {
         let owner = self.resolve_owner(dir);
         self.forward_op("mkdir", dir, owner, Stage::Upload, || {
@@ -1556,19 +1575,71 @@ mod tests {
         let samples: Vec<f32> = (0..rate * 2)
             .map(|i| 0.6 * (i as f64 / f64::from(rate) * 220.0).sin() as f32)
             .collect();
-        let rig = Rig {
-            smb: Arc::new(
-                MockSmb::new()
-                    .with_dir("/nas", &["a.wav"])
-                    .with_body("/nas/a.wav", wav_fix::encode_wav(rate, 16, 1, &samples)),
-            ),
-            engine: Arc::new(MockEngine::new(engine_events(&dir, &["a.wav"]))),
-            opts: opts(&dir, 8),
+        let smb = Arc::new(
+            MockSmb::new()
+                .with_dir("/nas", &["a.wav"])
+                .with_body("/nas/a.wav", wav_fix::encode_wav(rate, 16, 1, &samples)),
+        );
+        let downloaded: SharedDownloads = Arc::new(Mutex::new(BTreeMap::new()));
+        let ctrl = Arc::new(Ctrl {
+            cancel: std::sync::atomic::AtomicBool::new(false),
+            shutdown: std::sync::atomic::AtomicBool::new(false),
+            pause_ms: std::sync::atomic::AtomicU64::new(0),
+            retries: Mutex::new(Vec::new()),
+        });
+        let (tx, mut rx) = unbounded_channel();
+        let tee = TeeSmb {
+            inner: &*smb,
+            remote_dir: PathBuf::from("/nas"),
+            envelope_columns: 8,
+            events: tx.clone(),
+            ctrl: ctrl.clone(),
+            runtime: tokio::runtime::Handle::current(),
+            envelope_paths: RefCell::default(),
+            downloaded,
         };
+        let local = dir.join("a.wav");
 
-        let (events, result) = run_full(&rig).await;
+        // Уровень TeeSmb без finalize: cleanup_local (pipeline) не вызывается,
+        // жизненный цикл файла — под контролем теста (гонка удаления вне
+        // скоупа этого теста).
+        tee.get(std::path::Path::new("/nas/a.wav"), &local)
+            .expect("download ok");
 
-        result.expect("batch ok");
+        // Задача огибающей читает файл асинхронно, а повторный get
+        // перезаписывает тот же путь: до повторного download принимаем
+        // события до первой огибающей включительно (общий таймаут на приём),
+        // иначе чтение попадает на усечённый файл и события не будет.
+        let mut events = Vec::new();
+        tokio::time::timeout(RUN_TIMEOUT, async {
+            while let Some(event) = rx.recv().await {
+                let is_envelope = matches!(event, AppEvent::Envelope { .. });
+                events.push(event);
+                if is_envelope {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("runner hung: first envelope not reported");
+
+        // Повторный download того же пути — дедуп: второй задачи нет.
+        tee.get(std::path::Path::new("/nas/a.wav"), &local)
+            .expect("re-download ok");
+
+        // Остальные события — до нормального закрытия канала: после drop tee
+        // и tx живых sender нет (задача огибающей завершилась выше), recv
+        // вернёт None. Каждый recv ограничен RUN_TIMEOUT от зависания.
+        drop(tee);
+        drop(tx);
+        loop {
+            match tokio::time::timeout(RUN_TIMEOUT, rx.recv()).await {
+                Ok(Some(event)) => events.push(event),
+                Ok(None) => break,
+                Err(_) => panic!("runner hung: envelope not reported"),
+            }
+        }
+
         let envelopes: Vec<&AppEvent> = events
             .iter()
             .filter(|event| matches!(event, AppEvent::Envelope { .. }))

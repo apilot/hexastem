@@ -32,27 +32,33 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use flacenc::bitsink::ByteSink;
-use flacenc::component::BitRepr;
-use flacenc::config;
-use flacenc::encode_with_fixed_block_size;
-use flacenc::error::{Verified, Verify};
-use flacenc::source::MemSource;
+use crate::engine::flac_stream::FlacStreamWriter;
 
-use crate::engine::chunker::{chunk_signal, merge_chunks};
+use crate::engine::chunker::num_chunks;
+use crate::engine::device::{self, DeviceChoice, DevicePlan};
 use crate::engine::ort_session::{Ep, OrtSession};
-use crate::engine::resample::resample_stereo;
+use crate::engine::resample::{expected_len, StereoResampler};
 use crate::engine::stft::Stft;
-use crate::engine::wav::read_stereo_f32;
+use crate::engine::wav::WavBlockReader;
 use crate::engine::{
-    CHUNK_SAMPLES, MODEL_SAMPLE_RATE, NUM_STEMS, SPEC_BINS, SPEC_FRAMES, STEM_NAMES,
+    CHUNK_SAMPLES, MODEL_SAMPLE_RATE, NUM_STEMS, OVERLAP_SAMPLES, SPEC_BINS, SPEC_FRAMES,
+    STEM_NAMES, STEP_SAMPLES,
 };
 use crate::error::AppError;
+use crate::local_fs::StagedDir;
 use crate::pipeline::{EngineEvent, EngineOps, StderrSink};
+
+// Только тесты: эталон прежнего пути (весь трек в памяти) для паритета.
+#[cfg(test)]
+use crate::engine::chunker::chunk_copy;
+#[cfg(test)]
+use crate::engine::resample::resample_stereo;
+#[cfg(test)]
+use crate::engine::wav::read_stereo_f32;
 
 /// Период est-тиков прогресса между чанками.
 const EST_TICK: Duration = Duration::from_millis(1000);
@@ -102,7 +108,7 @@ pub type BackendFactory = Arc<dyn Fn(&Path) -> Result<BuiltBackend, AppError> + 
 
 /// Короткая человекочитаемая причина недоступности CUDA для журнала:
 /// без ort-простыни и абсолютных путей машины (баннер читает человек).
-/// Полный текст сохраняется для финальной ошибки «умерли оба EP».
+/// Полный текст ошибки сохраняется для отчёта.
 fn short_cuda_reason(err: &AppError) -> String {
     let text = err.to_string();
     for (needle, reason) in [
@@ -113,7 +119,7 @@ fn short_cuda_reason(err: &AppError) -> String {
         // ORT отклонил CUDA EP на инициализации: в тексте имя типа провайдера
         // (`onnxruntime::CUDAExecutionProvider` / `CUDAExecution` — покрывает
         // оба написания). По существу: провайдер не смог инициализироваться
-        // (драйвер/библиотеки), сессия не собрана — остаётся CPU-фолбэк.
+        // (драйвер/библиотеки), сессия не собрана.
         (
             "CUDAExecution",
             "провайдер CUDA не инициализировался (драйвер/библиотеки)",
@@ -144,69 +150,89 @@ fn eprintln_sink() -> StderrSink {
     Arc::new(|line| eprintln!("{line}"))
 }
 
-/// Продакшн-сборка бэкенда: CUDA EP (device 0), при недоступности — ЯВНЫЙ
-/// fallback на CPU (диагностика через `sink`, не молча).
+/// Сборка бэкенда по плану: CUDA EP с номером из драйвера либо явный CPU. Фолбэка
+/// CUDA→CPU нет: Авто без рабочей CUDA — понятная ошибка, CPU — только
+/// явный выбор (диагностика через `sink`, не молча).
 ///
 /// # Errors
-/// [`AppError::Dsp`]: недоступны оба EP (обе ошибки — в тексте сообщения).
-fn build_backend(model_path: &Path, sink: &StderrSink) -> Result<BuiltBackend, AppError> {
-    match OrtSession::new(model_path, Ep::Cuda { device_id: 0 }, sink) {
-        // CUDA стартовал: имя GPU берём у nvidia-smi (честное имя в шапке
-        // TUI «Считает: …»); сбой/пустой вывод — заглушка "cuda".
-        Ok(session) => Ok(BuiltBackend {
-            backend: Arc::new(session),
-            device: query_gpu_name().unwrap_or_else(|| "cuda".to_string()),
-        }),
-        Err(cuda_err) => {
-            sink(&format!(
-                "[engine] CUDA EP недоступен: {}; fallback на CPU EP",
-                short_cuda_reason(&cuda_err)
-            ));
-            let session = OrtSession::new(model_path, Ep::Cpu, sink).map_err(|cpu_err| {
-                AppError::Dsp(format!(
-                    "model load failed: CUDA: {cuda_err}; CPU: {cpu_err}"
-                ))
-            })?;
-            Ok(BuiltBackend {
-                backend: Arc::new(session),
-                device: "cpu".to_string(),
-            })
+/// [`AppError::OrtRuntime`]: общая библиотека ORT; [`AppError::Dsp`]: сбой сессии.
+fn build_backend_with_plan(
+    plan: &DevicePlan,
+    model_path: &Path,
+    sink: &StderrSink,
+) -> Result<BuiltBackend, AppError> {
+    build_session(plan, sink, |ep| OrtSession::new(model_path, ep, sink))
+}
+
+fn build_session(
+    plan: &DevicePlan,
+    sink: &StderrSink,
+    create: impl FnOnce(Ep) -> Result<OrtSession, AppError>,
+) -> Result<BuiltBackend, AppError> {
+    let (ep, device) = match plan {
+        DevicePlan::Cpu => {
+            sink("[engine] устройство: CPU (явно выбран)");
+            (Ep::Cpu, "cpu".to_string())
         }
+        DevicePlan::Cuda { device_id, gpu } => (
+            Ep::Cuda {
+                device_id: *device_id,
+            },
+            format!("{} (GPU-{})", gpu.name, gpu.uuid),
+        ),
+    };
+    let session = create(ep).map_err(|err| match err {
+        AppError::OrtRuntime(_) => {
+            sink(&format!("[engine] {err}"));
+            err
+        }
+        _ if ep == Ep::Cpu => AppError::Dsp(format!("model load failed: CPU: {err}")),
+        _ => {
+            sink(&format!(
+                "[engine] CUDA недоступен: {}",
+                short_cuda_reason(&err)
+            ));
+            AppError::Dsp(format!("model load failed: CUDA: {err}"))
+        }
+    })?;
+    if matches!(ep, Ep::Cuda { .. }) {
+        sink(&format!("[engine] устройство: CUDA, {device}"));
     }
+    Ok(BuiltBackend {
+        backend: Arc::new(session),
+        device,
+    })
 }
 
-/// Продакшн-фабрика с приёмником диагностики: все `[engine]`-строки
-/// (фолбэк CUDA→CPU) идут в `sink`, не в stderr (TUI — канальный sink,
-/// чтобы не рвать alt-screen).
-pub fn default_backend_factory_with(sink: StderrSink) -> BackendFactory {
-    Arc::new(move |model_path| build_backend(model_path, &sink))
-}
-
-/// CLI-обёртка: та же сборка, диагностика — в stderr (обычный терминал).
+/// Разрешить выбор устройства в план по реальному перечислению карт.
 ///
 /// # Errors
-/// [`AppError::Dsp`]: недоступны оба EP (обе ошибки — в тексте сообщения).
+/// [`AppError::Dsp`]: выбранная карта отсутствует в `nvidia-smi`
+/// (явное сообщение, тихого CPU-фолбэка нет).
+pub fn plan_for(choice: &DeviceChoice) -> Result<DevicePlan, AppError> {
+    device::plan_for(choice, |_| {}).map_err(|reason| AppError::Dsp(format!("device: {reason}")))
+}
+
+/// Продакшн-фабрика с приёмником диагностики и выбором устройства:
+/// все `[engine]`-строки (выбор, недоступность карты, отказ EP) идут
+/// в `sink`, не в stderr (TUI — канальный sink, чтобы не рвать alt-screen).
+pub fn default_backend_factory_with(sink: StderrSink, choice: DeviceChoice) -> BackendFactory {
+    Arc::new(move |model_path| match plan_for(&choice) {
+        Ok(plan) => build_backend_with_plan(&plan, model_path, &sink),
+        Err(err) => {
+            sink(&format!("[engine] CUDA недоступен: {err}"));
+            Err(err)
+        }
+    })
+}
+
+/// CLI-обёртка: авто-выбор, диагностика — в stderr (обычный терминал).
+///
+/// # Errors
+/// [`AppError::Dsp`]: карта не выбрана или CUDA недоступна.
 pub fn default_backend_factory(model_path: &Path) -> Result<BuiltBackend, AppError> {
-    build_backend(model_path, &eprintln_sink())
-}
-
-/// Однократный запрос имени GPU (`nvidia-smi --query-gpu=name`): первая
-/// строка CSV без кавычек. Любой сбой (нет бинарника/вывода) — `None`;
-/// вызывающий код подставляет заглушку. Обёртка тонкая — без теста.
-fn query_gpu_name() -> Option<String> {
-    let output = std::process::Command::new("nvidia-smi")
-        .args(["--query-gpu=name", "--format=csv,noheader"])
-        .output()
-        .ok()?;
-    parse_gpu_name(&String::from_utf8_lossy(&output.stdout))
-}
-
-/// Имя GPU из вывода `nvidia-smi --format=csv,noheader`: первая строка,
-/// снятые кавычки CSV и обрамующие пробелы/переводы строк; пусто — `None`.
-fn parse_gpu_name(output: &str) -> Option<String> {
-    let line = output.lines().next()?.trim();
-    let name = line.trim_matches('"').trim();
-    (!name.is_empty()).then(|| name.to_string())
+    let plan = plan_for(&DeviceChoice::Auto)?;
+    build_backend_with_plan(&plan, model_path, &eprintln_sink())
 }
 
 // --- чистые функции конвейера ----------------------------------------------------
@@ -264,22 +290,289 @@ fn separate_chunk(
     Ok(stems)
 }
 
-/// Разделение одного (планарного, в частоте модели) сигнала: чанкер →
-/// инференс по чанкам → кроссфейд-склейка. Между чанками проверяется
-/// `cancel`; `on_chunk(chunks_done, chunk_secs)` зовётся после каждого
-/// чанка (прогресс/est-статистика).
+/// Планарный стерео-чанк: `[L, R]`, каждый канал — [`CHUNK_SAMPLES`] сэмплов.
+type StereoChunk = [Vec<f32>; 2];
+
+/// Очередная готовая порция стемов: `[NUM_STEMS]` планарных стерео-фрагментов
+/// равной длины — следующие по сигналу сэмплы каждого стема.
+type StemPortion = Vec<StereoChunk>;
+
+/// Источник для [`separate_signal_stream`] из планарного сигнала (частота
+/// модели): чанк `seg` с zero-pad через [`chunk_copy`]. Только тесты —
+/// эталон прежнего пути (весь трек в памяти) для паритета с [`WavChunkSource`].
+#[cfg(test)]
+fn planar_source(
+    channels: &[Vec<f32>; 2],
+) -> impl FnMut(usize) -> Result<StereoChunk, AppError> + '_ {
+    |seg| Ok([chunk_copy(&channels[0], seg), chunk_copy(&channels[1], seg)])
+}
+
+/// Кадров исходника за одно чтение WAV: окно источника ограничено чанком
+/// плюс блок чтения — независимо от длины трека.
+const SOURCE_BLOCK_FRAMES: usize = 16_384;
+
+/// Потоковый источник чанков для [`separate_signal_stream`] из [`WavBlockReader`]:
+/// читает WAV блоками по [`SOURCE_BLOCK_FRAMES`] кадров, ресемплит push/finish
+/// в частоту модели (44.1k — passthrough) и держит в памяти только скользящее
+/// окно — текущий чанк с хвостом [`OVERLAP_SAMPLES`] для следующего. Длина
+/// сигнала известна из заголовка до чтения данных ([`expected_len`]), поэтому
+/// число чанков, прогресс и `StemSink` — как у прежнего пути с ресемплом всего
+/// трека.
+struct WavChunkSource {
+    reader: WavBlockReader,
+    /// `None` — вход исчерпан, `finish()` ресемплера уже в окне.
+    resampler: Option<StereoResampler>,
+    /// Кадры частоты модели, начиная с `window_start`.
+    window: [Vec<f32>; 2],
+    window_start: usize,
+    num_samples: usize,
+}
+
+impl WavChunkSource {
+    fn new(reader: WavBlockReader) -> Result<Self, AppError> {
+        let resampler = StereoResampler::new(reader.sample_rate(), MODEL_SAMPLE_RATE)?;
+        let num_samples =
+            expected_len(reader.num_frames(), reader.sample_rate(), MODEL_SAMPLE_RATE);
+        Ok(Self {
+            resampler: Some(resampler),
+            num_samples,
+            window: [Vec::new(), Vec::new()],
+            window_start: 0,
+            reader,
+        })
+    }
+
+    /// Длина сигнала в частоте модели (кадров) — как у офлайн-ресемла.
+    fn num_samples(&self) -> usize {
+        self.num_samples
+    }
+
+    /// Чанк `seg`: [`CHUNK_SAMPLES`] кадров частоты модели с начала
+    /// `seg * STEP_SAMPLES`, недостающее — нули. Ошибка чтения WAV — наружу,
+    /// а не тишина вместо недочитанных данных.
+    fn chunk(&mut self, seg: usize) -> Result<StereoChunk, AppError> {
+        let start = seg * STEP_SAMPLES;
+        let end = (start + CHUNK_SAMPLES).min(self.num_samples);
+        self.fill_until(end)?;
+        let offset = start - self.window_start;
+        let len = end - start;
+        let mut chunk: StereoChunk = [vec![0.0; CHUNK_SAMPLES], vec![0.0; CHUNK_SAMPLES]];
+        for (out, window) in chunk.iter_mut().zip(&self.window) {
+            out[..len].copy_from_slice(&window[offset..offset + len]);
+        }
+        // До начала следующего чанка кадры больше не нужны; от этого начала
+        // остаётся OVERLAP хвоста текущего — он войдёт и в следующий чанк.
+        let release = ((seg + 1) * STEP_SAMPLES - self.window_start).min(self.window[0].len());
+        for window in &mut self.window {
+            window.drain(..release);
+        }
+        self.window_start += release;
+        Ok(chunk)
+    }
+
+    /// Дополняет окно кадрами частоты модели до `need` (или до конца файла).
+    fn fill_until(&mut self, need: usize) -> Result<(), AppError> {
+        while self.window_end() < need {
+            let Some(mut resampler) = self.resampler.take() else {
+                break; // вход исчерпан, `finish()` уже в окне
+            };
+            let block = self.reader.read_block(SOURCE_BLOCK_FRAMES)?;
+            let frames = if block.is_empty() {
+                resampler.finish()?
+            } else {
+                let planar = deinterleave(&block);
+                let frames = resampler.push(&planar[0], &planar[1])?;
+                self.resampler = Some(resampler);
+                frames
+            };
+            self.window[0].extend_from_slice(&frames[0]);
+            self.window[1].extend_from_slice(&frames[1]);
+        }
+        if self.window_end() < need {
+            return Err(AppError::Dsp(format!(
+                "`{}`: WAV короче заголовка: прочитано {} кадров, нужно {}",
+                self.reader.path().display(),
+                self.window_end(),
+                need
+            )));
+        }
+        Ok(())
+    }
+
+    fn window_end(&self) -> usize {
+        self.window_start + self.window[0].len()
+    }
+
+    /// Кадров в окне — тест памяти: пик не зависит от числа чанков.
+    #[cfg(test)]
+    fn buffered_frames(&self) -> usize {
+        self.window[0].len()
+    }
+}
+
+/// Потоковое разделение: чанк за чанк, без материализации всех чанков и их
+/// выходов (в памяти один чанк, его стемы и хвост [`OVERLAP_SAMPLES`]).
 ///
-/// Возвращает `[NUM_STEMS]` планарных стерео-каналов длины входа.
+/// На каждый сегмент `seg` по порядку: проверка `cancel` → `source(seg)` (один
+/// zero-pad чанк `[L, R]`) → инференс ([`separate_chunk`]) → overlap-add с
+/// хвостом предыдущего чанка → `sink` с готовой порцией (первые
+/// [`STEP_SAMPLES`] сэмплов чанка, у последнего — точный остаток сигнала) →
+/// `on_chunk(chunks_done, chunk_secs)`. Ошибка `sink` останавливает конвейер:
+/// следующий чанк у `source` не запрашивается.
+///
+/// # Errors
+/// [`AppError::Dsp`]: пустой сигнал, чанк `source` не дополнен до
+/// [`CHUNK_SAMPLES`], сбой инференса/STFT, ошибка `sink`; отмена —
+/// [`AppError::Dsp`] с текстом [`CANCELLED`].
+fn separate_signal_stream(
+    backend: &dyn InferenceBackend,
+    stft: &Stft,
+    num_samples: usize,
+    mut source: impl FnMut(usize) -> Result<StereoChunk, AppError>,
+    mut sink: impl FnMut(StemPortion) -> Result<(), AppError>,
+    cancel: &AtomicBool,
+    mut on_chunk: impl FnMut(usize, f64),
+) -> Result<(), AppError> {
+    if num_samples == 0 {
+        return Err(AppError::Dsp(
+            "separate_signal_stream: пустой сигнал".to_string(),
+        ));
+    }
+    let last = num_chunks(num_samples) - 1;
+    // Взвешенный (fadeOut) хвост предыдущего чанка — доклеивается fadeIn'ом следующего.
+    let mut tail: Option<Vec<StereoChunk>> = None;
+    for seg in 0..=last {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AppError::Dsp(CANCELLED.to_string()));
+        }
+        let started = Instant::now();
+        let chunk = source(seg)?;
+        if chunk.iter().any(|channel| channel.len() != CHUNK_SAMPLES) {
+            return Err(AppError::Dsp(format!(
+                "separate_signal_stream: чанк {seg} не дополнен до {CHUNK_SAMPLES} сэмплов"
+            )));
+        }
+        let stems = separate_chunk(backend, stft, &chunk[0], &chunk[1])?;
+        let (portion, next_tail) = overlap_add(&stems, tail.as_deref(), seg, last, num_samples)?;
+        sink(portion)?;
+        on_chunk(seg + 1, started.elapsed().as_secs_f64());
+        tail = next_tail;
+    }
+    Ok(())
+}
+
+/// Потоковый overlap-add одного чанка стемов — обёртка [`overlap_add_channel`]
+/// по всем стемам и каналам.
+///
+/// # Errors
+/// [`AppError::Dsp`]: длина канала стема не равна [`CHUNK_SAMPLES`].
+fn overlap_add(
+    stems: &[StereoChunk],
+    tail: Option<&[StereoChunk]>,
+    seg: usize,
+    last: usize,
+    num_samples: usize,
+) -> Result<(StemPortion, Option<Vec<StereoChunk>>), AppError> {
+    for (stem, pair) in stems.iter().enumerate() {
+        for channel in pair {
+            if channel.len() != CHUNK_SAMPLES {
+                return Err(AppError::Dsp(format!(
+                    "overlap_add: длина канала стема {stem} = {}, ожидается {CHUNK_SAMPLES}",
+                    channel.len()
+                )));
+            }
+        }
+    }
+    let tail = tail.unwrap_or(&[]);
+    let mut portion = Vec::with_capacity(stems.len());
+    let mut next_tail = Vec::with_capacity(stems.len());
+    for (stem, cur) in stems.iter().enumerate() {
+        let mut ready = [Vec::new(), Vec::new()];
+        let mut rest = [Vec::new(), Vec::new()];
+        for (ch, channel) in cur.iter().enumerate() {
+            let prev = tail.get(stem).map(|t| t[ch].as_slice()).unwrap_or(&[]);
+            let (r, t) = overlap_add_channel(channel, prev, seg, last, num_samples);
+            ready[ch] = r;
+            rest[ch] = t;
+        }
+        portion.push(ready);
+        next_tail.push(rest);
+    }
+    // Хвост нужен только не-последнему чанку (у последнего нет fadeOut).
+    Ok((portion, (seg < last).then_some(next_tail)))
+}
+
+/// Арифметика одного планарного канала — дословно [`crate::engine::chunker::merge_chunks`]
+/// (`out += sample·w` из нуля; ко взвешенному хвосту предыдущего чанка
+/// доклеивается fadeIn): `fadeIn = i/OVERLAP`,
+/// `fadeOut = 1 − (i − (CHUNK − OVERLAP))/OVERLAP`. Поэтому потоковая склейка
+/// бит-в-бит совпадает с эталонной.
+///
+/// Возвращает готовые сэмплы чанка (первые [`STEP_SAMPLES`], у последнего —
+/// точный остаток сигнала) и хвост [`OVERLAP_SAMPLES`] с весом fadeOut для
+/// следующего чанка (пустой у последнего).
+fn overlap_add_channel(
+    cur: &[f32],
+    tail: &[f32],
+    seg: usize,
+    last: usize,
+    num_samples: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    debug_assert_eq!(cur.len(), CHUNK_SAMPLES);
+    // Остаток сигнала от начала чанка ≥ 1: иначе чанка не было бы в num_chunks.
+    let ready_len = if seg < last {
+        STEP_SAMPLES
+    } else {
+        num_samples - seg * STEP_SAMPLES
+    };
+    debug_assert!((1..=CHUNK_SAMPLES).contains(&ready_len));
+    let mut ready = Vec::with_capacity(ready_len);
+    for (i, &sample) in cur.iter().take(ready_len).enumerate() {
+        let fading_in = seg > 0 && i < OVERLAP_SAMPLES;
+        let w = if fading_in {
+            i as f32 / OVERLAP_SAMPLES as f32 // fadeIn[j] = j / OVERLAP
+        } else {
+            1.0
+        };
+        let mut acc = if fading_in { tail[i] } else { 0.0 };
+        acc += sample * w;
+        ready.push(acc);
+    }
+    let tail = if seg < last {
+        // fadeOut[j] = 1 - j / OVERLAP, j = i - (CHUNK - OVERLAP)
+        (STEP_SAMPLES..CHUNK_SAMPLES)
+            .map(|i| {
+                let w =
+                    1.0 - (i - (CHUNK_SAMPLES - OVERLAP_SAMPLES)) as f32 / OVERLAP_SAMPLES as f32;
+                0.0 + cur[i] * w
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    (ready, tail)
+}
+
+/// Разделение одного (планарного, в частоте модели) сигнала: тот же контракт,
+/// что и раньше, но внутри — потоковый [`separate_signal_stream`].
+///
+/// Офлайн-эталон для тестов (бывший production): собирает готовые порции в
+/// полные стемы в памяти; production пишет через потоковый [`StemSink`].
+///
+/// Возвращает `[NUM_STEMS]` планарных стерео-каналов длины входа. Между
+/// чанками проверяется `cancel`; `on_chunk(chunks_done, chunk_secs)` зовётся
+/// после каждого чанка (прогресс/est-статистика).
 ///
 /// # Errors
 /// [`AppError::Dsp`]: расхождение длин каналов, пустой вход, сбой
 /// инференса/STFT; отмена — [`AppError::Dsp`] с текстом [`CANCELLED`].
+#[cfg(test)]
 fn separate_signal(
     backend: &dyn InferenceBackend,
     stft: &Stft,
     channels: &[Vec<f32>; 2],
     cancel: &AtomicBool,
-    mut on_chunk: impl FnMut(usize, f64),
+    on_chunk: impl FnMut(usize, f64),
 ) -> Result<Vec<[Vec<f32>; 2]>, AppError> {
     let num_samples = channels[0].len();
     if channels[1].len() != num_samples {
@@ -293,96 +586,155 @@ fn separate_signal(
         return Err(AppError::Dsp("separate_signal: пустой сигнал".to_string()));
     }
 
-    let chunks_l = chunk_signal(&channels[0]);
-    let chunks_r = chunk_signal(&channels[1]);
-    // Одинаковое число чанков следует из одинаковой длины каналов (chunker
-    // детерминирован); assert страхует от регрессии чанкера.
-    assert_eq!(
-        chunks_l.len(),
-        chunks_r.len(),
-        "chunker обязан резать каналы поровну"
-    );
-
-    // collected[stem][channel] — список чанков стема (для merge_chunks).
-    let mut collected: Vec<[Vec<Vec<f32>>; 2]> =
-        (0..NUM_STEMS).map(|_| [Vec::new(), Vec::new()]).collect();
-    for (chunk_l, chunk_r) in chunks_l.iter().zip(&chunks_r) {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(AppError::Dsp(CANCELLED.to_string()));
-        }
-        let started = Instant::now();
-        let stems = separate_chunk(backend, stft, chunk_l, chunk_r)?;
-        for (acc, stem) in collected.iter_mut().zip(&stems) {
-            acc[0].push(stem[0].clone());
-            acc[1].push(stem[1].clone());
-        }
-        on_chunk(collected[0][0].len(), started.elapsed().as_secs_f64());
-    }
-
-    collected
-        .into_iter()
-        .map(|pair| {
-            Ok([
-                merge_chunks(&pair[0], num_samples)?,
-                merge_chunks(&pair[1], num_samples)?,
-            ])
+    let mut stems: Vec<StereoChunk> = (0..NUM_STEMS)
+        .map(|_| {
+            [
+                Vec::with_capacity(num_samples),
+                Vec::with_capacity(num_samples),
+            ]
         })
-        .collect::<Result<Vec<_>, AppError>>()
-}
-/// Верифицированный конфиг энкодера flacenc — один на процесс (потокобезопасно).
-fn encoder_config() -> Result<&'static Verified<config::Encoder>, AppError> {
-    static CONFIG: OnceLock<Result<Verified<config::Encoder>, String>> = OnceLock::new();
-    CONFIG
-        .get_or_init(|| {
-            config::Encoder::default()
-                .into_verified()
-                .map_err(|(_, e)| e.to_string())
-        })
-        .as_ref()
-        .map_err(|msg| AppError::Dsp(format!("flac encoder config: {msg}")))
+        .collect();
+    let sink = |portion: StemPortion| {
+        // assert страхует от регрессии separate_chunk (число стемов фиксировано).
+        assert_eq!(
+            portion.len(),
+            NUM_STEMS,
+            "separate_chunk обязан вернуть NUM_STEMS стемов"
+        );
+        for (acc, part) in stems.iter_mut().zip(portion) {
+            acc[0].extend_from_slice(&part[0]);
+            acc[1].extend_from_slice(&part[1]);
+        }
+        Ok(())
+    };
+    separate_signal_stream(
+        backend,
+        stft,
+        num_samples,
+        // Источник — по одному padded чанку, без материализации всех чанков.
+        planar_source(channels),
+        sink,
+        cancel,
+        on_chunk,
+    )?;
+    Ok(stems)
 }
 
-/// Пишет один стем во FLAC 24-bit (стерео, частота источника).
-/// Квантование — как в `wav.rs` (клип [−1..1], масштаб к 2²³−1, round).
+/// Encodes both stem channels into a 24-bit FLAC file of exactly `num_frames`
+/// frames: a channel shorter than `num_frames` is padded with silence, and
+/// samples beyond `num_frames` are dropped. Test-only reference writer for
+/// the streamed output (production writes through [`StemSink`]).
+#[cfg(test)]
 fn write_stem_flac(
     path: &Path,
     sample_rate: u32,
     channels: &[Vec<f32>; 2],
     num_frames: usize,
 ) -> Result<(), AppError> {
-    let full_scale = 8_388_607.0_f32; // 2^23 − 1, паритет с WavBits::I24
-    let mut interleaved = Vec::with_capacity(num_frames * 2);
-    for frame in 0..num_frames {
-        for channel in channels {
-            let s = channel.get(frame).copied().unwrap_or(0.0);
-            interleaved.push((s.clamp(-1.0, 1.0) * full_scale).round() as i32);
+    const SILENCE: [f32; 4096] = [0.0; 4096];
+    let (left, right) = (&channels[0], &channels[1]);
+    let shared = left.len().min(right.len());
+    let (longer, shorter) = if left.len() < right.len() {
+        (right, left.len())
+    } else {
+        (left, right.len())
+    };
+    let mut writer = FlacStreamWriter::new(path, sample_rate, num_frames)?;
+    writer.push(&left[..shared], &right[..shared])?;
+    for tail in longer[shorter..].chunks(SILENCE.len()) {
+        writer.push(tail, &SILENCE[..tail.len()])?;
+    }
+    writer.finish()
+}
+
+/// Потоковый приёмник стемов — production sink для [`separate_signal_stream`]:
+/// по [`FlacStreamWriter`] на стем (24-bit, ровно `num_frames` кадров:
+/// излишек обрезан, недостающее — тишина) и, если частота источника отлична
+/// от частоты модели, по [`StereoResampler`] на стем. Каждая порция сразу
+/// уходит в файлы: в памяти только буферы писателей и pending ресемплеров.
+struct StemSink {
+    writers: Vec<FlacStreamWriter>,
+    /// `None` — частота источника совпадает с частотой модели (без ресемплера).
+    resamplers: Option<Vec<StereoResampler>>,
+}
+
+impl StemSink {
+    /// Создаёт писатели в приватном каталоге текущей попытки.
+    ///
+    /// # Errors
+    /// [`AppError::Io`]: каталог или файл не создаются; [`AppError::Dsp`]:
+    /// инициализация FLAC или ресемплера (частота вне 44100/48000).
+    fn new(dir: &Path, source_rate: u32, num_frames: usize) -> Result<Self, AppError> {
+        let paths = stem_output_paths(dir);
+        let writers = paths
+            .iter()
+            .map(|path| FlacStreamWriter::new(path, source_rate, num_frames))
+            .collect::<Result<_, _>>()?;
+        let resamplers = if source_rate == MODEL_SAMPLE_RATE {
+            None
+        } else {
+            Some(
+                paths
+                    .iter()
+                    .map(|_| StereoResampler::new(MODEL_SAMPLE_RATE, source_rate))
+                    .collect::<Result<_, _>>()?,
+            )
+        };
+        Ok(Self {
+            writers,
+            resamplers,
+        })
+    }
+
+    /// Записывает очередную порцию (по фрагменту на стем, в частоте модели):
+    /// 44.1k — напрямую в FLAC, иначе через ресемплер стема.
+    fn push(&mut self, portion: StemPortion) -> Result<(), AppError> {
+        match self.resamplers.as_mut() {
+            None => self.write(portion),
+            Some(resamplers) => {
+                let resampled = resamplers
+                    .iter_mut()
+                    .zip(portion)
+                    .map(|(resampler, part)| resampler.push(&part[0], &part[1]))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.write(resampled)
+            }
         }
     }
-    let vcfg = encoder_config()?;
-    let source = MemSource::from_samples(&interleaved, 2, 24, sample_rate as usize);
-    let stream = encode_with_fixed_block_size(vcfg, source, vcfg.block_size)
-        .map_err(|e| AppError::Dsp(format!("flac encode `{}`: {e}", path.display())))?;
-    let mut sink = ByteSink::new();
-    stream
-        .write(&mut sink)
-        .map_err(|e| AppError::Dsp(format!("flac write `{}`: {e}", path.display())))?;
-    fs::write(path, sink.as_slice()).map_err(|source| AppError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    Ok(())
+
+    /// Хвосты ресемплеров и финализация каждого писателя (заголовок, MD5):
+    /// `Ok` — только после успешного `finish` всех файлов.
+    fn finish(mut self) -> Result<(), AppError> {
+        if let Some(resamplers) = self.resamplers.take() {
+            for (resampler, writer) in resamplers.into_iter().zip(&mut self.writers) {
+                let tail = resampler.finish()?;
+                writer.push(&tail[0], &tail[1])?;
+            }
+        }
+        self.writers
+            .into_iter()
+            .try_for_each(FlacStreamWriter::finish)
+    }
+
+    fn write(&mut self, portion: StemPortion) -> Result<(), AppError> {
+        assert_eq!(
+            portion.len(),
+            self.writers.len(),
+            "separate_signal_stream обязан выдать по фрагменту на каждый стем"
+        );
+        for (writer, part) in self.writers.iter_mut().zip(portion) {
+            writer.push(&part[0], &part[1])?;
+        }
+        Ok(())
+    }
 }
 
 /// Локальные пути стемов файла — раскладка
 /// `<output_dir>/<file_stem>/<stem>.flac` (сырой stem, без trim).
-fn stem_output_paths(output_dir: &Path, file: &Path) -> Vec<PathBuf> {
-    let stem = file
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "output".to_string());
+fn stem_output_paths(dir: &Path) -> Vec<PathBuf> {
     STEM_NAMES
         .iter()
-        .map(|name| output_dir.join(&stem).join(format!("{name}.flac")))
+        .map(|name| dir.join(format!("{name}.flac")))
         .collect()
 }
 
@@ -454,14 +806,19 @@ impl ChunkState {
 
 // --- движок ------------------------------------------------------------------------
 
+enum BackendSource {
+    Choice(DeviceChoice),
+    Planned(DevicePlan),
+    Custom(BackendFactory),
+}
+
 /// Нативный движок разделения ([`EngineOps`]): DSP-конвейер крейта + ONNX
 /// через [`InferenceBackend`]. Одна сессия на батч («model hot»), ретрай
 /// per-file 1+1, мягкая отмена по [`AtomicBool`].
 pub struct NativeEngine {
     /// Путь к ONNX-модели (граф bs_roformer_sw_6stem_fp32).
     model_path: PathBuf,
-    /// Фабрика бэкенда (продакшн — CUDA→CPU, тесты — моки).
-    factory: BackendFactory,
+    source: BackendSource,
     /// Флаг мягкой отмены (взводится `kill_current_engine`).
     cancelled: Arc<AtomicBool>,
     /// Приёмник `[engine]`-строк (диагностика ретраев). По умолчанию
@@ -478,32 +835,48 @@ impl std::fmt::Debug for NativeEngine {
 }
 
 impl NativeEngine {
-    /// Движок из пути к ONNX-модели (фабрика — продакшн CUDA→CPU,
-    /// её диагностика — в тот же sink, что и строки ретраев).
-    pub fn new(model_path: &Path) -> Self {
-        let on_stderr: StderrSink = eprintln_sink();
+    /// Движок из пути к ONNX-модели и выбора устройства (фабрика —
+    /// продакшн, её диагностика — в тот же sink, что и строки ретраев).
+    pub fn new(model_path: &Path, device: DeviceChoice) -> Self {
+        Self::with_source(model_path, BackendSource::Choice(device))
+    }
+
+    /// CLI и TUI передают уже объявленный план, без повторного замера VRAM.
+    pub fn from_plan(model_path: &Path, plan: DevicePlan) -> Self {
+        Self::with_source(model_path, BackendSource::Planned(plan))
+    }
+
+    fn with_source(model_path: &Path, source: BackendSource) -> Self {
         Self {
             model_path: model_path.to_path_buf(),
-            factory: default_backend_factory_with(Arc::clone(&on_stderr)),
+            source,
             cancelled: Arc::new(AtomicBool::new(false)),
-            on_stderr,
+            on_stderr: eprintln_sink(),
+        }
+    }
+
+    fn build_backend(&self) -> Result<BuiltBackend, AppError> {
+        match &self.source {
+            BackendSource::Choice(choice) => default_backend_factory_with(
+                Arc::clone(&self.on_stderr),
+                choice.clone(),
+            )(&self.model_path),
+            BackendSource::Planned(plan) => {
+                build_backend_with_plan(plan, &self.model_path, &self.on_stderr)
+            }
+            BackendSource::Custom(factory) => factory(&self.model_path),
         }
     }
 
     /// Builder: подмена фабрики бэкенда (тесты — моки без GPU).
     pub fn with_backend_factory(mut self, factory: BackendFactory) -> Self {
-        self.factory = factory;
+        self.source = BackendSource::Custom(factory);
         self
     }
 
     /// Builder: приёмник `[engine]`-строк (диагностика в TUI/CLI).
-    /// Пересоздаёт и дефолтную фабрику с новым sink — фолбэк CUDA→CPU
-    /// идёт туда же, куда и ретраи (один приёмник на весь движок).
-    /// Комбинировать с [`Self::with_backend_factory`] нельзя (фабрика
-    /// будет перезаписана канальным sink'ом).
     pub fn on_stderr(mut self, sink: Box<dyn Fn(&str) + Send + Sync>) -> Self {
         self.on_stderr = Arc::from(sink);
-        self.factory = default_backend_factory_with(Arc::clone(&self.on_stderr));
         self
     }
 }
@@ -527,7 +900,7 @@ impl EngineOps for NativeEngine {
         let first = files[0].to_string_lossy().into_owned();
         on_event(progress(&first, "load", 0.0, false));
 
-        let built = match (self.factory)(&self.model_path) {
+        let built = match self.build_backend() {
             Ok(built) => built,
             Err(err) => {
                 // Сбой загрузки модели отказывает все файлы батча.
@@ -623,6 +996,26 @@ impl NativeEngine {
         output_dir: &Path,
         on_event: &mut dyn FnMut(EngineEvent),
     ) -> (bool, String) {
+        let Some(stem) = file.file_stem() else {
+            return (false, format!("некорректное имя WAV: {path}"));
+        };
+        let target = output_dir.join(stem);
+        match target.symlink_metadata() {
+            Ok(meta)
+                if meta.is_dir()
+                    && fs::read_dir(&target).is_ok_and(|mut dir| dir.next().is_none()) => {}
+            Ok(_) => {
+                return (
+                    false,
+                    format!(
+                        "рабочий путь `{}` занят; выбери пустой рабочий каталог",
+                        target.display()
+                    ),
+                )
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return (false, format!("{}: {e}", target.display())),
+        }
         let mut last_error = "unknown error".to_string();
         for attempt in 1..=ATTEMPTS_PER_FILE {
             if self.cancelled.load(Ordering::Relaxed) {
@@ -634,7 +1027,7 @@ impl NativeEngine {
                 file,
                 files_done,
                 total_files,
-                output_dir,
+                &target,
                 on_event,
             ) {
                 Ok((stems, seconds)) => {
@@ -658,7 +1051,8 @@ impl NativeEngine {
     }
 
     /// Полный конвейер одного файла (одна попытка): WAV → ресемпл → чанк-луп
-    /// (воркер-поток + est-тикер) → ресемпл обратно → 6 FLAC 24-bit.
+    /// (воркер-поток + est-тикер) с потоковой записью 6 FLAC 24-bit (ресемпл
+    /// обратно — по стему в sink, без накопления выходов).
     /// Возвращает (пути стемов, секунды попытки).
     // 8 аргументов — плоский контекст файл+прогресс+колбэк; спрямлять нечего.
     #[allow(clippy::too_many_arguments)]
@@ -669,35 +1063,38 @@ impl NativeEngine {
         file: &Path,
         files_done: usize,
         total_files: usize,
-        output_dir: &Path,
+        target: &Path,
         on_event: &mut dyn FnMut(EngineEvent),
     ) -> Result<(Vec<String>, f64), AppError> {
         let started = Instant::now();
-        // 1. Чтение; не-WAV/битый файл — внятная Dsp-ошибка (реальные записи — WAV).
-        let (source_rate, frames) = read_stereo_f32(file).map_err(|err| match err {
+        // 1. Открытие WAV; не-WAV/битый заголовок — внятная Dsp-ошибка (реальные
+        //    записи — WAV). Данные дальше читаются блоками — весь трек в памяти
+        //    не лежит.
+        let reader = WavBlockReader::open(file).map_err(|err| match err {
             AppError::Dsp(msg) => AppError::Dsp(format!(
                 "{msg} (native-движок поддерживает только WAV: PCM 16/24/32 бит или float32)"
             )),
             other => other,
         })?;
-        let num_frames = frames.len();
-        let planar = deinterleave(&frames);
-
-        // 2. Ресемпл в частоту модели (44.1k — passthrough).
-        let down: [Vec<f32>; 2] = if source_rate == MODEL_SAMPLE_RATE {
-            planar
-        } else {
-            into_pair(resample_stereo(&planar, source_rate, MODEL_SAMPLE_RATE)?)
-        };
+        let source_rate = reader.sample_rate();
+        let num_frames = reader.num_frames();
+        // 2. Ресемпл в частоту модели (44.1k — passthrough) — потоково, по блокам.
+        let source = WavChunkSource::new(reader)?;
 
         // 3. Чанк-луп в воркер-потоке; главный поток тикает прогресс
         // (on_event не Send — события эмитятся только из вызывающего потока).
-        let chunks_total = chunk_signal(&down[0]).len();
-        let state = Arc::new(Mutex::new(ChunkState::new(chunks_total)));
-        let stems_model_rate = run_with_progress(
+        // Стемы пишутся в FLAC по ходу (44.1k — напрямую, иначе через ресемплер
+        // на стем), длина — ровно num_frames исходника; выходы не копятся.
+        let stage = StagedDir::new(target.parent().expect("путь построен из каталога и имени"))?;
+        let sink = StemSink::new(stage.path(), source_rate, num_frames)?;
+        let state = Arc::new(Mutex::new(ChunkState::new(num_chunks(
+            source.num_samples(),
+        ))));
+        run_with_progress(
             backend,
             stft,
-            &down,
+            source,
+            sink,
             &self.cancelled,
             state,
             files_done,
@@ -706,35 +1103,14 @@ impl NativeEngine {
             on_event,
         )?;
 
-        // 4. Стемы обратно в частоту источника (44.1k — passthrough), длина —
-        // ровно по исходнику (хвост накачки ресемплера обрезается).
-        let stems: Vec<[Vec<f32>; 2]> = if source_rate == MODEL_SAMPLE_RATE {
-            stems_model_rate
-        } else {
-            stems_model_rate
-                .into_iter()
-                .map(|pair| {
-                    let up = into_pair(resample_stereo(&pair, MODEL_SAMPLE_RATE, source_rate)?);
-                    let [left, right] = up;
-                    Ok([trim_to(left, num_frames), trim_to(right, num_frames)])
-                })
-                .collect::<Result<Vec<_>, AppError>>()?
-        };
-
-        // 5. Запись 6 FLAC 24-bit: <output_dir>/<file_stem>/<stem>.flac.
-        let paths = stem_output_paths(output_dir, file);
-        for (path, stem) in paths.iter().zip(&stems) {
-            if let Some(dir) = path.parent() {
-                fs::create_dir_all(dir).map_err(|source| AppError::Io {
-                    path: dir.to_path_buf(),
-                    source,
-                })?;
-            }
-            write_stem_flac(path, source_rate, stem, num_frames)?;
+        // Последняя граница отмены — после finish всех шести, до rename.
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(AppError::Dsp(CANCELLED.into()));
         }
+        stage.publish(target)?;
         let seconds = (started.elapsed().as_secs_f64() * 100.0).round() / 100.0;
         Ok((
-            paths
+            stem_output_paths(target)
                 .iter()
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect(),
@@ -743,31 +1119,45 @@ impl NativeEngine {
     }
 }
 
-/// Чанк-луп в воркер-потоке + тикер прогресса в главном потоке.
-/// Возвращает стемы в частоте модели (или ошибку воркера).
+/// Чанк-луп в воркер-потоке + тикер прогресса в главном потоке: `source` читает
+/// WAV блоками и подаёт чанки частоты модели по одному, готовые порции стемов
+/// сразу уходят в `sink` (FLAC по ходу, без накопления выходов), после
+/// последнего чанка — `sink.finish()`. `Ok` — только если и конвейер, и `finish`
+/// успешны.
 #[allow(clippy::too_many_arguments)]
 fn run_with_progress(
     backend: &Arc<dyn InferenceBackend>,
     stft: &Stft,
-    channels: &[Vec<f32>; 2],
+    mut source: WavChunkSource,
+    mut sink: StemSink,
     cancel: &AtomicBool,
     state: Arc<Mutex<ChunkState>>,
     files_done: usize,
     total_files: usize,
     file: &str,
     on_event: &mut dyn FnMut(EngineEvent),
-) -> Result<Vec<[Vec<f32>; 2]>, AppError> {
+) -> Result<(), AppError> {
     let (tx, rx) = std::sync::mpsc::channel();
     let worker_state = Arc::clone(&state);
     // `move` обязателен: tx уходит воркеру — при его панике channel рвётся
     // (Disconnected), а тикер не зацикливается на живом sender'е.
     thread::scope(|scope| {
         scope.spawn(move || {
-            let result = separate_signal(backend, stft, channels, cancel, |_chunks_done, secs| {
-                if let Ok(mut snapshot) = worker_state.lock() {
-                    snapshot.record_chunk(secs);
-                }
-            });
+            let result = separate_signal_stream(
+                backend,
+                stft,
+                source.num_samples(),
+                |seg| source.chunk(seg),
+                |portion| sink.push(portion),
+                cancel,
+                |_chunks_done, secs| {
+                    if let Ok(mut snapshot) = worker_state.lock() {
+                        snapshot.record_chunk(secs);
+                    }
+                },
+            );
+            // FileDone (выше по стеку) — только после finish всех писателей.
+            let result = result.and_then(|()| sink.finish());
             let _ = tx.send(result);
         });
         let mut emitted_chunks = 0usize;
@@ -808,6 +1198,8 @@ fn run_with_progress(
 }
 
 /// `Vec<Vec<f32>>` (длина 2) → `[Vec<f32>; 2]` (контракт resample_stereo).
+/// Только тесты: офлайн-эталон прежнего пути.
+#[cfg(test)]
 fn into_pair(mut channels: Vec<Vec<f32>>) -> [Vec<f32>; 2] {
     assert!(
         channels.len() == 2,
@@ -818,24 +1210,14 @@ fn into_pair(mut channels: Vec<Vec<f32>>) -> [Vec<f32>; 2] {
     [left, right]
 }
 
-/// Обрезка хвоста ресемплера до длины исходника (паника исключена:
-/// `ceil(ceil(n·147/160)·160/147) ≥ n` — ceil растёт монотонно).
-fn trim_to(mut samples: Vec<f32>, num_frames: usize) -> Vec<f32> {
-    assert!(
-        samples.len() >= num_frames,
-        "ресемпл вернул {} кадров < {num_frames}",
-        samples.len()
-    );
-    samples.truncate(num_frames);
-    samples
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
+    use crate::engine::chunker::{chunk_signal, merge_chunks};
     use crate::engine::STEP_SAMPLES;
+    use std::cell::Cell;
 
     /// Детерминированный LCG-сигнал (без rand-крейта).
     fn lcg_signal(n: usize, seed: u64) -> Vec<f32> {
@@ -955,33 +1337,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_gpu_name_takes_first_stripped_line() {
-        assert_eq!(
-            parse_gpu_name("NVIDIA GeForce RTX 3060\n"),
-            Some("NVIDIA GeForce RTX 3060".into())
-        );
-        assert_eq!(
-            parse_gpu_name("NVIDIA GeForce RTX 3060\r\n"),
-            Some("NVIDIA GeForce RTX 3060".into())
-        );
-        // CSV может брать строки в кавычки — снимаем их.
-        assert_eq!(
-            parse_gpu_name("\"NVIDIA GeForce RTX 3060\"\n"),
-            Some("NVIDIA GeForce RTX 3060".into())
-        );
-        // Многострочный вывод (несколько GPU) — только первая строка.
-        assert_eq!(parse_gpu_name("RTX A\nRTX B\n"), Some("RTX A".into()));
-    }
-
-    #[test]
-    fn parse_gpu_name_empty_output_is_none() {
-        assert_eq!(parse_gpu_name(""), None, "пустой вывод");
-        assert_eq!(parse_gpu_name("\n"), None, "одна пустая строка");
-        assert_eq!(parse_gpu_name("   \n"), None, "пробельная строка");
-        assert_eq!(parse_gpu_name("\"\"\n"), None, "пустая строка в кавычках");
-    }
-
-    #[test]
     fn short_cuda_reason_missing_library() {
         let err = AppError::Dsp(
             "ort: /onnxruntime_src/.../provider_bridge_ort.cc:2043 [ONNXRuntimeError] : 1 : FAIL : \
@@ -1063,37 +1418,146 @@ mod tests {
     }
 
     #[test]
-    fn default_backend_factory_with_routes_fallback_line_to_sink() {
-        // Фейковая модель: CUDA-EP отклоняется → строка фолбэка обязана
-        // попасть в коллектор, а не в eprintln (рвёт alt-screen TUI).
+    fn auto_cuda_failure_is_error_without_cpu_fallback() {
+        // Отказ EP проверяется независимо от наличия ORT и CUDA на машине.
         let lines = line_collector();
         let collector = Arc::clone(&lines);
         let sink: StderrSink = Arc::new(move |line: &str| {
             collector.lock().expect("sink mutex").push(line.to_string());
         });
-        let factory = default_backend_factory_with(sink);
-        let fake = std::env::temp_dir().join("hexastem_no_such_model.onnx");
-        let built = factory(&fake);
-        assert!(built.is_err(), "фейковая модель: оба EP обязаны отказать");
+        let plan = DevicePlan::Cuda {
+            device_id: 1,
+            gpu: device::GpuEntry {
+                index: 0,
+                name: "Test".into(),
+                uuid: "test".into(),
+                free_mib: Some(8192),
+            },
+        };
+        let Err(err) = build_session(&plan, &sink, |ep| {
+            assert_eq!(ep, Ep::Cuda { device_id: 1 });
+            Err(AppError::Dsp("CUDAExecutionProvider: test failure".into()))
+        }) else {
+            panic!("CUDA обязан отказать");
+        };
+        let text = err.to_string();
+        assert!(
+            text.contains("model load failed: CUDA"),
+            "ошибка CUDA: {text}"
+        );
+        assert!(!text.contains("; CPU"), "CPU EP не вызывался: {text}");
         let got = lines.lock().expect("sink mutex");
         assert!(
-            got.iter().any(|l| l.contains("fallback на CPU EP")),
-            "строка фолбэка — в sink, реально: {got:?}"
+            got.iter().any(|l| l.contains("CUDA недоступен")),
+            "диагностика отказа — в sink, реально: {got:?}"
+        );
+        assert!(
+            !got.iter().any(|l| l.contains("fallback на CPU EP")),
+            "строки фолбэка больше нет: {got:?}"
+        );
+    }
+
+    #[test]
+    fn explicit_cpu_plan_labels_device_cpu_without_cuda() {
+        // Явный CPU: устройство помечено cpu, CUDA-путей нет ни в ошибке,
+        // ни в sink-диагностике.
+        let lines = line_collector();
+        let collector = Arc::clone(&lines);
+        let sink: StderrSink = Arc::new(move |line: &str| {
+            collector.lock().expect("sink mutex").push(line.to_string());
+        });
+        let plan = DevicePlan::Cpu;
+        let Err(err) = build_session(&plan, &sink, |ep| {
+            assert_eq!(ep, Ep::Cpu);
+            Err(AppError::Dsp("invalid model".into()))
+        }) else {
+            panic!("CPU обязан отказать");
+        };
+        let text = err.to_string();
+        assert!(
+            text.contains("model load failed: CPU"),
+            "ошибка CPU: {text}"
+        );
+        assert!(!text.contains("CUDA"), "без упоминания CUDA: {text}");
+        let got = lines.lock().expect("sink mutex");
+        assert!(
+            got.iter().any(|l| l.contains("устройство: CPU")),
+            "диагностика CPU — в sink, реально: {got:?}"
+        );
+    }
+
+    #[test]
+    fn missing_ort_preserves_full_path_and_is_not_reported_as_cuda_failure() {
+        let lines = line_collector();
+        let collector = Arc::clone(&lines);
+        let sink: StderrSink = Arc::new(move |line| collector.lock().unwrap().push(line.into()));
+        let detail =
+            "ORT_DYLIB_PATH указывает не на файл: /opt/missing/very-long-path/libonnxruntime.so";
+        let plan = DevicePlan::Cuda {
+            device_id: 0,
+            gpu: device::GpuEntry {
+                index: 0,
+                name: "RTX".into(),
+                uuid: "test".into(),
+                free_mib: Some(4096),
+            },
+        };
+        for choice in [plan, DevicePlan::Cpu] {
+            let Err(err) =
+                build_session(&choice, &sink, |_| Err(AppError::OrtRuntime(detail.into())))
+            else {
+                panic!("ожидалась ошибка ORT");
+            };
+            assert!(err.to_string().contains(detail));
+            assert!(!err.to_string().contains("CUDA"));
+        }
+        let logs = lines.lock().unwrap();
+        assert_eq!(logs.iter().filter(|line| line.contains(detail)).count(), 2);
+        assert!(!logs.iter().any(|line| line.contains("CUDA недоступен")));
+    }
+
+    #[test]
+    fn factory_with_missing_gpu_choice_fails_explicitly() {
+        // Недоступный сохранённый UUID: фабрика отказывает до ORT с явным
+        // сообщением (перечисление недоступно — фиктивный UUID не найдётся
+        // ни на одной машине), диагностика — в sink, тихого CPU нет.
+        let lines = line_collector();
+        let collector = Arc::clone(&lines);
+        let sink: StderrSink = Arc::new(move |line: &str| {
+            collector.lock().expect("sink mutex").push(line.to_string());
+        });
+        let factory = default_backend_factory_with(
+            sink,
+            DeviceChoice::Cuda {
+                uuid: "hexastem-fake-dead-beef".to_string(),
+            },
+        );
+        let fake = std::env::temp_dir().join("hexastem_no_such_model.onnx");
+        let Err(err) = factory(&fake) else {
+            panic!("карта вне перечисления — явная ошибка");
+        };
+        assert!(err.to_string().contains("недоступна"), "{err}");
+        let got = lines.lock().expect("sink mutex");
+        assert!(
+            got.iter().any(|l| l.contains("device:")),
+            "диагностика выбора — в sink, реально: {got:?}"
         );
     }
 
     #[test]
     fn on_stderr_builder_rewires_factory_diagnostics() {
         // Builder on_stderr перепривязывает и дефолтную фабрику: прогон
-        // с несуществующей моделью отказывает файлы, а диагностика
-        // фолбэка фабрики идёт в sink движка.
+        // с несуществующей моделью отказывает файлы, а диагностика отказа
+        // CUDA идёт в sink движка (CPU-фолбэка нет).
         let lines = line_collector();
         let collector = Arc::clone(&lines);
-        let engine = NativeEngine::new(Path::new("/hexastem/definitely_missing.onnx")).on_stderr(
-            Box::new(move |line: &str| {
-                collector.lock().expect("sink mutex").push(line.to_string());
-            }),
-        );
+        let engine = NativeEngine::new(
+            Path::new("/hexastem/definitely_missing.onnx"),
+            DeviceChoice::Auto,
+        )
+        .on_stderr(Box::new(move |line: &str| {
+            collector.lock().expect("sink mutex").push(line.to_string());
+        }));
         let out = std::env::temp_dir().join(format!("hexastem_sink_out_{}", std::process::id()));
         let mut events = Vec::new();
         let result =
@@ -1108,14 +1572,19 @@ mod tests {
         );
         let got = lines.lock().expect("sink mutex");
         assert!(
-            got.iter().any(|l| l.contains("fallback на CPU EP")),
-            "фолбэк-строка фабрики — в sink движка, реально: {got:?}"
+            got.iter()
+                .any(|l| l.contains("CUDA недоступен") || l.contains("ONNX Runtime:")),
+            "диагностика отказа фабрики — в sink движка, реально: {got:?}"
+        );
+        assert!(
+            !got.iter().any(|l| l.contains("fallback на CPU EP")),
+            "CPU-фолбэка нет: {got:?}"
         );
     }
 
     #[test]
     fn stem_output_paths_follow_expected_layout() {
-        let paths = stem_output_paths(Path::new("/tmp/out"), Path::new("/work/song.wav"));
+        let paths = stem_output_paths(Path::new("/tmp/out/song"));
         let actual: Vec<String> = paths
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
@@ -1360,6 +1829,343 @@ mod tests {
         assert_eq!(backend.call_count(), 1);
     }
 
+    // --- TDD baseline (03 память/звук): эталон границ overlap-add ---------------
+    // Фиксирует прежнее поведение ДО рефакторинга на потоковую обработку:
+    // separate_signal == per-chunk separate_chunk + merge_chunks (веса и порядок
+    // сложения по позиции обязаны совпасть бит-в-бит), поочерёдность чанков,
+    // точная длина выхода. После рефакторинга тест адаптируется под потоковый
+    // sink-API с тем же эталоном.
+
+    /// Детерминированный ответ, зависящий от содержимого чанка: разные чанки
+    /// дают разные стемы (склейка реально кроссфейдит, а не склеивает тишину).
+    /// Лейаут входа/выхода — как у боевого бэкенда: канал-major `[L|R]` на входе,
+    /// `(stem*2+channel)*SPEC_LEN`-слайсы на выходе.
+    fn linear_response(spec_real: &[f32], spec_imag: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        let mut out_r = Vec::with_capacity(OUT_LEN);
+        let mut out_i = Vec::with_capacity(OUT_LEN);
+        let per_ch = SPEC_LEN;
+        for stem in 0..NUM_STEMS {
+            for channel in 0..2 {
+                let base = channel * per_ch;
+                for (k, &v) in spec_real[base..base + per_ch].iter().enumerate() {
+                    out_r.push(v * 0.5 + 0.125 + stem as f32 * 0.001 + k as f32 * 1e-9);
+                }
+                for &v in &spec_imag[base..base + per_ch] {
+                    out_i.push(v * 0.5 - 0.125 + stem as f32 * 0.001);
+                }
+            }
+        }
+        (out_r, out_i)
+    }
+
+    #[test]
+    fn separate_signal_matches_per_chunk_merge_at_boundaries() {
+        let stft = Stft::new();
+        let cancel = AtomicBool::new(false);
+        // 2.5 чанка: обе внутренние границы перекрытия (STEP, CHUNK-OVERLAP) внутри сигнала.
+        let n = CHUNK_SAMPLES + STEP_SAMPLES + 60_000;
+        let channels = [lcg_signal(n, 0x2026_0330), lcg_signal(n, 0x2026_0331)];
+        let backend = Arc::new(MockBackend::responding(linear_response));
+
+        let mut chunk_times = Vec::new();
+        let stems = separate_signal(&*backend, &stft, &channels, &cancel, |_, secs| {
+            chunk_times.push(secs);
+        })
+        .expect("separate_signal ok");
+
+        // Поочерёдность: ровно один вызов бэкенда на чанк, в порядке сегментов.
+        let total = chunk_signal(&channels[0]).len();
+        assert_eq!(backend.call_count(), total, "вызов бэкенда на каждый чанк");
+        assert_eq!(chunk_times.len(), total, "on_chunk на каждый чанк");
+
+        // Точная длина выхода для каждого стема и канала.
+        for stem in &stems {
+            assert_eq!(stem[0].len(), n, "длина выхода == длине входа");
+            assert_eq!(stem[1].len(), n, "длина выхода == длине входа");
+        }
+
+        // Эталон: те же чанки через отдельные вызовы separate_chunk + merge_chunks.
+        let chunks_l = chunk_signal(&channels[0]);
+        let chunks_r = chunk_signal(&channels[1]);
+        let mut per_stem: Vec<[Vec<Vec<f32>>; 2]> =
+            (0..NUM_STEMS).map(|_| [Vec::new(), Vec::new()]).collect();
+        for (chunk_l, chunk_r) in chunks_l.iter().zip(&chunks_r) {
+            for (stem, pair) in separate_chunk(&*backend, &stft, chunk_l, chunk_r)
+                .expect("separate_chunk ok")
+                .into_iter()
+                .enumerate()
+            {
+                let [left, right] = pair;
+                per_stem[stem][0].push(left);
+                per_stem[stem][1].push(right);
+            }
+        }
+        for (stem, acc) in per_stem.into_iter().enumerate() {
+            let expect_l = merge_chunks(&acc[0], n).expect("merge ok");
+            let expect_r = merge_chunks(&acc[1], n).expect("merge ok");
+            assert_eq!(
+                stems[stem][0], expect_l,
+                "стем {stem} L: склейка на границах расходится с merge_chunks"
+            );
+            assert_eq!(
+                stems[stem][1], expect_r,
+                "стем {stem} R: склейка на границах расходится с merge_chunks"
+            );
+        }
+    }
+
+    // --- 03c: потоковый separate_signal_stream (память O(чанк), без collected) ----
+
+    #[test]
+    fn overlap_add_stream_matches_merge_chunks_bitwise() {
+        // Потоковый overlap_add по сегментам (хвост OVERLAP уходит в следующий
+        // чанк) обязан бит-в-бит совпасть с эталонной склейкой merge_chunks.
+        for n in [
+            1usize,
+            1_000,
+            STEP_SAMPLES,
+            CHUNK_SAMPLES,
+            CHUNK_SAMPLES + 1,               // остаток 1 (< OVERLAP)
+            CHUNK_SAMPLES + OVERLAP_SAMPLES, // остаток == OVERLAP (только fadeIn)
+            CHUNK_SAMPLES + STEP_SAMPLES,    // остаток == STEP
+            CHUNK_SAMPLES + STEP_SAMPLES + 60_000,
+            3 * STEP_SAMPLES + OVERLAP_SAMPLES, // последний чанк ровно полный
+        ] {
+            let total = num_chunks(n);
+            let last = total - 1;
+            let stems: Vec<Vec<StereoChunk>> = (0..total)
+                .map(|seg| {
+                    (0..NUM_STEMS)
+                        .map(|stem| {
+                            let base = 0x2026_03C0 + seg as u64 * 100 + stem as u64 * 2;
+                            [
+                                lcg_signal(CHUNK_SAMPLES, base),
+                                lcg_signal(CHUNK_SAMPLES, base + 1),
+                            ]
+                        })
+                        .collect()
+                })
+                .collect();
+            let mut got = vec![Vec::<f32>::new(); NUM_STEMS * 2];
+            let mut tail: Option<Vec<StereoChunk>> = None;
+            for (seg, chunk) in stems.iter().enumerate() {
+                let (portion, next) =
+                    overlap_add(chunk, tail.as_deref(), seg, last, n).expect("overlap_add ok");
+                let expect_len = if seg < last {
+                    STEP_SAMPLES
+                } else {
+                    n - seg * STEP_SAMPLES
+                };
+                for pair in &portion {
+                    assert_eq!(pair[0].len(), expect_len, "n={n}, seg={seg}");
+                    assert_eq!(pair[1].len(), expect_len, "n={n}, seg={seg}");
+                }
+                for (stem, pair) in portion.iter().enumerate() {
+                    got[stem * 2].extend_from_slice(&pair[0]);
+                    got[stem * 2 + 1].extend_from_slice(&pair[1]);
+                }
+                match (&next, seg < last) {
+                    (Some(t), true) => {
+                        assert!(
+                            t.iter()
+                                .all(|p| p[0].len() == OVERLAP_SAMPLES
+                                    && p[1].len() == OVERLAP_SAMPLES),
+                            "n={n}, seg={seg}: хвост — ровно OVERLAP"
+                        )
+                    }
+                    (None, false) => {}
+                    (_, _) => panic!("n={n}, seg={seg}: хвост есть только у не-последних чанков"),
+                }
+                tail = next;
+            }
+            for stem in 0..NUM_STEMS {
+                for ch in 0..2 {
+                    let chunks: Vec<Vec<f32>> =
+                        stems.iter().map(|seg| seg[stem][ch].clone()).collect();
+                    let expect = merge_chunks(&chunks, n).expect("merge ok");
+                    for (i, (a, b)) in got[stem * 2 + ch].iter().zip(&expect).enumerate() {
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
+                            "n={n}, stem={stem}, ch={ch}, pos={i}"
+                        );
+                    }
+                    assert_eq!(got[stem * 2 + ch].len(), n, "n={n}: точная длина");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn separate_signal_stream_interleaves_source_sink_and_on_chunk_per_chunk() {
+        let stft = Stft::new();
+        let cancel = AtomicBool::new(false);
+        // 3 чанка, последний неполный: остаток 104_100 сэмплов.
+        let n = CHUNK_SAMPLES + STEP_SAMPLES + 60_000;
+        let channels = [lcg_signal(n, 0x2026_03C0), lcg_signal(n, 0x2026_03C1)];
+        let backend = Arc::new(MockBackend::zeros());
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let note = {
+            let log = Arc::clone(&log);
+            move |tag: String| log.lock().expect("log lock").push(tag)
+        };
+        separate_signal_stream(
+            &*backend,
+            &stft,
+            n,
+            |seg| {
+                note(format!("source {seg}"));
+                Ok([chunk_copy(&channels[0], seg), chunk_copy(&channels[1], seg)])
+            },
+            |portion| {
+                let len = portion[0][0].len();
+                assert_eq!(portion.len(), NUM_STEMS, "порция — все стемы");
+                assert!(
+                    portion
+                        .iter()
+                        .all(|pair| pair[0].len() == len && pair[1].len() == len),
+                    "каналы порции равной длины"
+                );
+                note(format!("sink {len}"));
+                Ok(())
+            },
+            &cancel,
+            |done, _| note(format!("chunk {done}")),
+        )
+        .expect("stream ok");
+
+        let rem = n - 2 * STEP_SAMPLES;
+        let mut expected = Vec::new();
+        for seg in 0..3 {
+            expected.push(format!("source {seg}"));
+            expected.push(format!("sink {}", if seg < 2 { STEP_SAMPLES } else { rem }));
+            expected.push(format!("chunk {}", seg + 1));
+        }
+        assert_eq!(
+            *log.lock().expect("log lock"),
+            expected,
+            "порядок вызовов по кадрам"
+        );
+        assert_eq!(backend.call_count(), 3, "один инференс на чанк");
+    }
+
+    #[test]
+    fn separate_signal_stream_stops_on_sink_error() {
+        let stft = Stft::new();
+        let cancel = AtomicBool::new(false);
+        let n = CHUNK_SAMPLES + STEP_SAMPLES + 60_000; // 3 чанка
+        let mono = lcg_signal(n, 0x2026_03C2);
+        let backend = Arc::new(MockBackend::zeros());
+        let source_calls = Cell::new(0usize);
+        let sink_calls = Cell::new(0usize);
+        let chunks_done = Cell::new(0usize);
+        let err = separate_signal_stream(
+            &*backend,
+            &stft,
+            n,
+            |seg| {
+                assert_eq!(seg, source_calls.get(), "источник — по порядку сегментов");
+                source_calls.set(seg + 1);
+                Ok([chunk_copy(&mono, seg), chunk_copy(&mono, seg)])
+            },
+            |_| {
+                sink_calls.set(sink_calls.get() + 1);
+                if sink_calls.get() == 2 {
+                    Err(AppError::Dsp("sink forced failure".to_string()))
+                } else {
+                    Ok(())
+                }
+            },
+            &cancel,
+            |done, _| chunks_done.set(done),
+        )
+        .expect_err("ошибка sink останавливает конвейер");
+        assert!(
+            matches!(err, AppError::Dsp(ref msg) if msg == "sink forced failure"),
+            "ошибка sink пробрасывается как есть: {err:?}"
+        );
+        assert_eq!(
+            source_calls.get(),
+            2,
+            "после ошибки sink новый чанк не запрашивается"
+        );
+        assert_eq!(sink_calls.get(), 2);
+        assert_eq!(
+            chunks_done.get(),
+            1,
+            "on_chunk — только для принятых sink'ом чанков"
+        );
+        assert_eq!(backend.call_count(), 2);
+    }
+
+    #[test]
+    fn separate_signal_stream_cancel_stops_before_next_source() {
+        let stft = Stft::new();
+        let cancel = AtomicBool::new(false);
+        let n = CHUNK_SAMPLES + 1; // ровно 2 чанка
+        let mono = lcg_signal(n, 3);
+        let source_calls = Cell::new(0usize);
+        let chunks_done = Cell::new(0usize);
+        // Отмена взводится в sink первого чанка → второй источник не запрашивается.
+        let result = separate_signal_stream(
+            &MockBackend::zeros(),
+            &stft,
+            n,
+            |seg| {
+                source_calls.set(source_calls.get() + 1);
+                Ok([chunk_copy(&mono, seg), chunk_copy(&mono, seg)])
+            },
+            |_| {
+                cancel.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            &cancel,
+            |done, _| chunks_done.set(done),
+        );
+        assert!(
+            matches!(result, Err(AppError::Dsp(ref msg)) if msg.contains("cancelled")),
+            "текст отмены — в ошибке: {result:?}"
+        );
+        assert_eq!(
+            source_calls.get(),
+            1,
+            "после отмены новый чанк не запрашивается"
+        );
+        assert_eq!(chunks_done.get(), 1);
+    }
+
+    #[test]
+    fn separate_signal_stream_rejects_empty_input_and_undersized_chunk() {
+        let stft = Stft::new();
+        let cancel = AtomicBool::new(false);
+        let backend = MockBackend::zeros();
+        let err = separate_signal_stream(
+            &backend,
+            &stft,
+            0,
+            |_| -> Result<StereoChunk, AppError> { panic!("source на пустом входе") },
+            |_| -> Result<(), AppError> { panic!("sink на пустом входе") },
+            &cancel,
+            |_, _| panic!("on_chunk на пустом входе"),
+        )
+        .expect_err("пустой вход");
+        assert!(matches!(err, AppError::Dsp(_)));
+
+        // Чанк без zero-pad до CHUNK_SAMPLES — ошибка до инференса.
+        let err = separate_signal_stream(
+            &backend,
+            &stft,
+            10,
+            |_| Ok([vec![0.0; 10], vec![0.0; 10]]),
+            |_| -> Result<(), AppError> { panic!("sink до ошибки длины") },
+            &cancel,
+            |_, _| (),
+        )
+        .expect_err("чанк без pad");
+        assert!(matches!(err, AppError::Dsp(_)));
+        assert_eq!(backend.call_count(), 0, "инференс не запускается");
+    }
+
     // --- FLAC-запись ----------------------------------------------------------------
 
     #[test]
@@ -1395,7 +2201,7 @@ mod tests {
         fs::create_dir_all(&dir).expect("tmp dir");
         let path = dir.join("bass.flac");
         // Канал R короче num_frames: отсутствующий хвост — тишина (страховка
-        // от расхождения длин; в основном пути длины выровнены trim_to).
+        // от расхождения длин; в основном пути длину держит FlacStreamWriter).
         // 40 кадров: короткие блоки < 16 сэмплов клаксон не читает.
         write_stem_flac(&path, 44_100, &[vec![0.5; 40], vec![-0.5; 33]], 40).expect("write");
         let mut reader = claxon::FlacReader::open(&path).expect("читаемый FLAC");
@@ -1432,7 +2238,11 @@ mod tests {
 
     /// Синус-стерео `seconds` секунд (LR противофазой — ненулевой RMS).
     fn sine_stereo(rate: u32, seconds: f32, freq: f64) -> Vec<f32> {
-        let n = (rate as f32 * seconds) as usize;
+        sine_frames(rate, (rate as f32 * seconds) as usize, freq)
+    }
+
+    /// Синус ровно `n` кадров (точная длина — для сверки streaminfo).
+    fn sine_frames(rate: u32, n: usize, freq: f64) -> Vec<f32> {
         (0..n)
             .map(|i| (0.4 * (std::f64::consts::TAU * freq * i as f64 / rate as f64).sin()) as f32)
             .collect()
@@ -1460,7 +2270,7 @@ mod tests {
         let wav = dir.join("song.wav");
         write_wav(&wav, 44_100, &sine_stereo(44_100, 0.5, 220.0));
 
-        let engine = NativeEngine::new(Path::new("/unused.onnx"))
+        let engine = NativeEngine::new(Path::new("/unused.onnx"), DeviceChoice::Auto)
             .with_backend_factory(factory_of(Arc::new(MockBackend::zeros())));
         let events = collect_events(&engine, std::slice::from_ref(&wav), &dir);
 
@@ -1530,8 +2340,9 @@ mod tests {
         let wav = dir.join("take.wav");
         write_wav(&wav, 48_000, &sine_stereo(48_000, 0.5, 330.0));
 
-        let engine = NativeEngine::new(Path::new("/unused.onnx"))
-            .with_backend_factory(factory_of(Arc::new(MockBackend::zeros())));
+        let backend = Arc::new(MockBackend::zeros());
+        let engine = NativeEngine::new(Path::new("/unused.onnx"), DeviceChoice::Auto)
+            .with_backend_factory(factory_of(backend.clone()));
         let events = collect_events(&engine, std::slice::from_ref(&wav), &dir);
         let Some(stems) = events.iter().find_map(|e| match e {
             EngineEvent::FileDone { stems, .. } => Some(stems.clone()),
@@ -1551,11 +2362,158 @@ mod tests {
 
         // Ресемпл туда-обратно действительно был: бэкенд получил чанк в 44.1k
         // (24_000·147/160 = 22_050 сэмплов — один чанк).
-        let backend = Arc::new(MockBackend::zeros());
-        let engine2 = NativeEngine::new(Path::new("/unused.onnx"))
-            .with_backend_factory(factory_of(Arc::clone(&backend) as Arc<dyn InferenceBackend>));
-        let _ = collect_events(&engine2, &[wav], &dir);
         assert_eq!(backend.call_count(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- NativeEngine: потоковая запись (production sink) против офлайн-эталона ---
+
+    /// Офлайн-эталон FLAC-стема (бывший production): полный стем в памяти →
+    /// ресемпл назад (44.1k — passthrough) → [`write_stem_flac`] с обрезкой
+    /// до `num_frames`.
+    fn offline_stem_flac(path: &Path, source_rate: u32, stem: &[Vec<f32>; 2], num_frames: usize) {
+        let stem = if source_rate == MODEL_SAMPLE_RATE {
+            [stem[0].clone(), stem[1].clone()]
+        } else {
+            into_pair(resample_stereo(stem, MODEL_SAMPLE_RATE, source_rate).expect("upsample"))
+        };
+        write_stem_flac(path, source_rate, &stem, num_frames).expect("offline flac");
+    }
+
+    /// Production-путь (потоковый sink) против офлайн-эталона для WAV ровно
+    /// из `n` кадров в `rate`: сценарий обязан пересекать границу чанков
+    /// (2 чанка), каждый из 6 FLAC — байт-в-байт с эталоном, streaminfo =
+    /// (rate источника, 24 bit, ровно n кадров).
+    fn assert_streamed_flacs_match_offline(tag: &str, rate: u32, n: usize) {
+        let dir = temp_dir(tag);
+        let wav = dir.join("song.wav");
+        write_wav(&wav, rate, &sine_frames(rate, n, 220.0));
+
+        let engine = NativeEngine::new(Path::new("/unused.onnx"), DeviceChoice::Auto)
+            .with_backend_factory(factory_of(Arc::new(MockBackend::responding(
+                linear_response,
+            ))));
+        let events = collect_events(&engine, std::slice::from_ref(&wav), &dir);
+        let Some(stems) = events.iter().find_map(|e| match e {
+            EngineEvent::FileDone { stems, .. } => Some(stems.clone()),
+            _ => None,
+        }) else {
+            panic!("нет file_done: {events:?}");
+        };
+        assert_eq!(stems.len(), NUM_STEMS, "по стему на имя");
+
+        // Офлайн-эталон из того же WAV (тот же вход, что прочитал движок).
+        let (wav_rate, frames) = read_stereo_f32(&wav).expect("fixture wav");
+        assert_eq!(wav_rate, rate);
+        let planar = deinterleave(&frames);
+        let down: [Vec<f32>; 2] = if rate == MODEL_SAMPLE_RATE {
+            planar
+        } else {
+            into_pair(resample_stereo(&planar, rate, MODEL_SAMPLE_RATE).expect("down"))
+        };
+        assert_eq!(
+            num_chunks(down[0].len()),
+            2,
+            "сценарий пересекает границу чанков"
+        );
+        let stft = Stft::new();
+        let backend = Arc::new(MockBackend::responding(linear_response));
+        let offline = separate_signal(&*backend, &stft, &down, &AtomicBool::new(false), |_, _| {})
+            .expect("offline separate");
+
+        for (stem, (produced, reference)) in stems.iter().zip(&offline).enumerate() {
+            let reference_path = dir.join(format!("offline_{stem}.flac"));
+            offline_stem_flac(&reference_path, rate, reference, n);
+            assert_eq!(
+                fs::read(produced).expect("produced flac"),
+                fs::read(&reference_path).expect("reference flac"),
+                "стем {stem}: потоковый FLAC байт-в-байт с офлайн"
+            );
+            let info = claxon::FlacReader::open(produced)
+                .expect("flac")
+                .streaminfo();
+            assert_eq!(
+                (info.sample_rate, info.bits_per_sample),
+                (rate, 24),
+                "частота источника, 24-bit"
+            );
+            assert_eq!(info.samples, Some(n as u64), "ровно n кадров");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engine_stream_two_chunks_44100_matches_offline_flac_bitwise() {
+        // 2 чанка + 7 кадров: граница чанков (STEP) и точный остаток во втором.
+        assert_streamed_flacs_match_offline("stream44k", 44_100, 2 * STEP_SAMPLES + 7);
+    }
+
+    #[test]
+    fn engine_stream_two_chunks_48000_exact_length_and_parity_with_offline() {
+        // 287_999 = 160·1799 + 159: офлайн-ресемпл даёт 288_000 кадров — хвост
+        // в 1 кадр обрезается писателем; даунсэмпл → 264_600 = 2 чанка.
+        assert_streamed_flacs_match_offline("stream48k", 48_000, 287_999);
+    }
+
+    #[test]
+    fn existing_work_stem_is_never_truncated_or_mixed_with_new_stems() {
+        let dir = temp_dir("occupied");
+        let wav = dir.join("song.wav");
+        write_wav(&wav, 44_100, &sine_stereo(44_100, 0.1, 220.0));
+        let target = dir.join("song");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("bass.flac"), b"original bass").unwrap();
+        let backend = Arc::new(MockBackend::zeros());
+        let engine = NativeEngine::new(Path::new("/unused.onnx"), DeviceChoice::Auto)
+            .with_backend_factory(factory_of(backend.clone()));
+        let events = collect_events(&engine, &[wav], &dir);
+        assert_eq!(backend.call_count(), 0);
+        assert_eq!(
+            fs::read(target.join("bass.flac")).unwrap(),
+            b"original bass"
+        );
+        assert_eq!(fs::read_dir(target).unwrap().count(), 1);
+        assert_eq!(
+            events.last(),
+            Some(&EngineEvent::BatchDone { ok: 0, failed: 1 })
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engine_sink_failure_is_file_error_without_file_done() {
+        let dir = temp_dir("sink_err");
+        let wav = dir.join("song.wav");
+        write_wav(&wav, 44_100, &sine_stereo(44_100, 0.1, 220.0));
+        // Каталог на месте первого стема: писатель не создаётся — ошибка sink'а.
+        fs::create_dir_all(dir.join("song").join("bass.flac")).expect("blocker");
+
+        let backend = Arc::new(MockBackend::zeros());
+        let engine = NativeEngine::new(Path::new("/unused.onnx"), DeviceChoice::Auto)
+            .with_backend_factory(factory_of(Arc::clone(&backend) as Arc<dyn InferenceBackend>));
+        let events = collect_events(&engine, std::slice::from_ref(&wav), &dir);
+
+        assert!(
+            events
+                .iter()
+                .all(|e| !matches!(e, EngineEvent::FileDone { .. })),
+            "file_done только после finish всех писателей: {events:?}"
+        );
+        assert!(
+            matches!(
+                events
+                    .iter()
+                    .find(|e| matches!(e, EngineEvent::FileError { .. })),
+                Some(EngineEvent::FileError { .. })
+            ),
+            "ошибка sink'а пробрасывается: {events:?}"
+        );
+        assert_eq!(backend.call_count(), 0, "писатели создаются до инференса");
+        assert_eq!(
+            events.last(),
+            Some(&EngineEvent::BatchDone { ok: 0, failed: 1 }),
+            "{events:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1566,10 +2524,11 @@ mod tests {
         write_wav(&wav, 44_100, &sine_stereo(44_100, 0.2, 110.0));
 
         let backend = Arc::new(MockBackend::zeros().failing_after(0));
-        let engine = NativeEngine::new(Path::new("/unused.onnx"))
+        let engine = NativeEngine::new(Path::new("/unused.onnx"), DeviceChoice::Auto)
             .with_backend_factory(factory_of(Arc::clone(&backend) as Arc<dyn InferenceBackend>));
         let events = collect_events(&engine, &[wav], &dir);
 
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "остался только WAV");
         assert_eq!(backend.call_count(), 2, "1 проба + 1 ретрай");
         assert!(matches!(
             events.iter().find(|e| matches!(e, EngineEvent::FileError { .. })),
@@ -1593,8 +2552,8 @@ mod tests {
             MockBackend::responding(|_, _| (vec![0.0f32; OUT_LEN], vec![0.0f32; OUT_LEN]))
                 .failing_after(1),
         );
-        let engine =
-            NativeEngine::new(Path::new("/unused.onnx")).with_backend_factory(factory_of(backend));
+        let engine = NativeEngine::new(Path::new("/unused.onnx"), DeviceChoice::Auto)
+            .with_backend_factory(factory_of(backend));
         let events = collect_events(&engine, &[wav], &dir);
         assert!(
             events
@@ -1616,7 +2575,7 @@ mod tests {
         write_wav(&wav, 44_100, &sine_stereo(44_100, 0.2, 110.0));
 
         let backend = Arc::new(MockBackend::zeros());
-        let engine = NativeEngine::new(Path::new("/unused.onnx"))
+        let engine = NativeEngine::new(Path::new("/unused.onnx"), DeviceChoice::Auto)
             .with_backend_factory(factory_of(Arc::clone(&backend) as Arc<dyn InferenceBackend>));
         engine.kill_current_engine();
         let events = collect_events(&engine, &[wav, dir.join("y.wav")], &dir);
@@ -1646,7 +2605,7 @@ mod tests {
         // не стартует, ретрай не выполняется.
         write_wav(&wav, 44_100, &sine_stereo(44_100, 5.0, 110.0));
 
-        let engine = NativeEngine::new(Path::new("/unused.onnx"));
+        let engine = NativeEngine::new(Path::new("/unused.onnx"), DeviceChoice::Auto);
         let engine_flag = engine.cancel_flag(); // флаг самого движка
         let backend = Arc::new(MockBackend::responding(move |_, _| {
             engine_flag.store(true, Ordering::SeqCst);
@@ -1672,6 +2631,29 @@ mod tests {
     }
 
     #[test]
+    fn cancel_during_last_chunk_does_not_publish_stems() {
+        let dir = temp_dir("cancel_last");
+        let wav = dir.join("song.wav");
+        write_wav(&wav, 44_100, &sine_stereo(44_100, 0.1, 110.0));
+        let engine = NativeEngine::new(Path::new("/unused.onnx"), DeviceChoice::Auto);
+        let flag = engine.cancel_flag();
+        let backend = MockBackend::responding(move |_, _| {
+            flag.store(true, Ordering::SeqCst);
+            (vec![0.0; OUT_LEN], vec![0.0; OUT_LEN])
+        });
+        let engine = engine.with_backend_factory(factory_of(Arc::new(backend)));
+        let events = collect_events(&engine, &[wav], &dir);
+        assert!(events.iter().any(
+            |e| matches!(e, EngineEvent::FileError { error, .. } if error.contains("cancelled"))
+        ));
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::FileDone { .. })));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "остался только WAV");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn engine_model_load_failure_fails_whole_batch() {
         let dir = temp_dir("loadfail");
         let wav = dir.join("a.wav");
@@ -1679,7 +2661,8 @@ mod tests {
 
         let factory: BackendFactory =
             Arc::new(|_| Err(AppError::Dsp("ORT_DYLIB_PATH не задан".to_string())));
-        let engine = NativeEngine::new(Path::new("/unused.onnx")).with_backend_factory(factory);
+        let engine = NativeEngine::new(Path::new("/unused.onnx"), DeviceChoice::Auto)
+            .with_backend_factory(factory);
         let events = collect_events(&engine, &[wav, dir.join("b.wav")], &dir);
 
         let errors: Vec<&EngineEvent> = events
@@ -1707,7 +2690,7 @@ mod tests {
         let file = dir.join("notes.wav");
         fs::write(&file, b"definitely not a wav file....").expect("fixture");
 
-        let engine = NativeEngine::new(Path::new("/unused.onnx"))
+        let engine = NativeEngine::new(Path::new("/unused.onnx"), DeviceChoice::Auto)
             .with_backend_factory(factory_of(Arc::new(MockBackend::zeros())));
         let events = collect_events(&engine, &[file], &dir);
         assert!(
@@ -1722,7 +2705,7 @@ mod tests {
 
     #[test]
     fn engine_empty_batch_is_noop() {
-        let engine = NativeEngine::new(Path::new("/unused.onnx"))
+        let engine = NativeEngine::new(Path::new("/unused.onnx"), DeviceChoice::Auto)
             .with_backend_factory(factory_of(Arc::new(MockBackend::zeros())));
         let mut events = Vec::new();
         let result = engine.separate_batch(&[], Path::new("/tmp"), &mut |event| events.push(event));
@@ -1746,8 +2729,8 @@ mod tests {
             }
             (vec![0.0f32; OUT_LEN], vec![0.0f32; OUT_LEN])
         }));
-        let engine =
-            NativeEngine::new(Path::new("/unused.onnx")).with_backend_factory(factory_of(backend));
+        let engine = NativeEngine::new(Path::new("/unused.onnx"), DeviceChoice::Auto)
+            .with_backend_factory(factory_of(backend));
         let events = collect_events(&engine, &[wav], &dir);
         let separate: Vec<(f64, bool)> = events
             .iter()
@@ -1772,5 +2755,113 @@ mod tests {
             "после первого чанка из двух — точные 50%: {separate:?}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- WavChunkSource: потоковый источник WAV против прежнего пути (весь трек в down) ---
+
+    /// Эталон — прежний путь целиком: WAV → планар → офлайн-ресемпл в частоту модели.
+    fn offline_down(wav: &Path, rate: u32) -> [Vec<f32>; 2] {
+        let (_, frames) = read_stereo_f32(wav).expect("fixture wav");
+        let planar = deinterleave(&frames);
+        if rate == MODEL_SAMPLE_RATE {
+            planar
+        } else {
+            into_pair(resample_stereo(&planar, rate, MODEL_SAMPLE_RATE).expect("down"))
+        }
+    }
+
+    /// Все чанки источника — байт-в-байт с `planar_source` прежнего пути,
+    /// хвост последнего — нули, пик буфера ограничен чанком + блок чтения
+    /// при любом числе чанков.
+    fn assert_wav_source_matches_offline(tag: &str, rate: u32, n: usize) {
+        let dir = temp_dir(tag);
+        let wav = dir.join("song.wav");
+        write_wav(&wav, rate, &sine_frames(rate, n, 220.0));
+
+        let down = offline_down(&wav, rate);
+        let total = num_chunks(down[0].len());
+        let mut legacy = planar_source(&down);
+        let mut source =
+            WavChunkSource::new(WavBlockReader::open(&wav).expect("open wav")).expect("source");
+        assert_eq!(
+            source.num_samples(),
+            down[0].len(),
+            "длина — как у офлайн-ресемла"
+        );
+
+        let mut peak = 0usize;
+        let mut last_chunk = None;
+        for seg in 0..total {
+            // Пик буфера — после дозаполнения окна до конца чанка, до среза старых кадров.
+            let need = (seg * STEP_SAMPLES + CHUNK_SAMPLES).min(source.num_samples());
+            source.fill_until(need).expect("fill window");
+            peak = peak.max(source.buffered_frames());
+            let streamed = source.chunk(seg).expect("chunk");
+            assert_eq!(
+                streamed,
+                legacy(seg).expect("legacy chunk"),
+                "чанк {seg} = прежний путь"
+            );
+            last_chunk = Some(streamed);
+        }
+        let last_chunk = last_chunk.expect("хотя бы один чанк");
+        let real = source.num_samples() - (total - 1) * STEP_SAMPLES;
+        assert!(
+            last_chunk[0][real..]
+                .iter()
+                .chain(&last_chunk[1][real..])
+                .all(|&s| s == 0.0),
+            "за пределами сигнала — нули"
+        );
+        assert!(
+            peak <= CHUNK_SAMPLES + 2 * SOURCE_BLOCK_FRAMES,
+            "буфер не растёт с длиной трека: пик {peak}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wav_source_44100_matches_offline_at_chunk_boundaries() {
+        // Ровно чанк; чанк+1 (1 кадр + zero-pad); 2 чанка + 7; 3 чанка, третий неполный.
+        let sizes = [
+            CHUNK_SAMPLES,
+            CHUNK_SAMPLES + 1,
+            2 * STEP_SAMPLES + 7,
+            2 * STEP_SAMPLES + OVERLAP_SAMPLES + 5,
+        ];
+        for n in sizes {
+            assert_wav_source_matches_offline(&format!("src44k{n}"), 44_100, n);
+        }
+    }
+
+    #[test]
+    fn wav_source_48000_matches_offline_at_chunk_boundaries() {
+        // Даунсэмпл: 24_000 → 22_050 (1 чанк); 287_999 → 264_600 (2 чанка,
+        // граница ceil вниз); 480_001 → 441_001 (3 чанка, в последнем 1 кадр).
+        let sizes = [24_000, 287_999, 480_001];
+        for n in sizes {
+            assert_wav_source_matches_offline(&format!("src48k{n}"), 48_000, n);
+        }
+    }
+
+    #[test]
+    fn wav_source_truncated_wav_is_error_not_zero_padded_chunk() {
+        let dir = temp_dir("src_trunc");
+        let wav = dir.join("song.wav");
+        write_wav(&wav, 44_100, &sine_frames(44_100, 1_000, 220.0));
+        // Заголовок обещает 1_000 кадров, в файле — 300: ошибка чтения,
+        // а не тишина вместо отсутствующих данных.
+        let bytes = fs::read(&wav).expect("fixture bytes");
+        fs::write(&wav, &bytes[..44 + 300 * 4]).expect("truncated fixture");
+        let mut source =
+            WavChunkSource::new(WavBlockReader::open(&wav).expect("open wav")).expect("source");
+        let err = source
+            .chunk(0)
+            .expect_err("обрезанный WAV — ошибка источника");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            matches!(err, AppError::Dsp(_) | AppError::Io { .. }),
+            "{err:?}"
+        );
     }
 }

@@ -14,9 +14,18 @@ pub const DEFAULT_ONNX_MODEL: &str = concat!(
     "/.models/onnx/bs_roformer_sw_6stem_fp32.onnx"
 );
 
-/// Дефолт ONNX-модели как путь: единая точка для TUI.
+/// Дефолт ONNX-модели как путь: единая точка для TUI и CLI. Модель ищется
+/// рядом с исполняемым файлом (установка/крейт), не в cwd; не нашли —
+/// крейто-относительный путь из сборки (легаси-поведение `cargo run`).
 pub fn default_onnx_model() -> PathBuf {
-    PathBuf::from(DEFAULT_ONNX_MODEL)
+    default_onnx_model_with(crate::paths::exe_dir().as_deref())
+}
+
+/// Чистая версия [`default_onnx_model`] с инъекцией каталога exe.
+pub fn default_onnx_model_with(exe_dir: Option<&std::path::Path>) -> PathBuf {
+    exe_dir
+        .and_then(|dir| crate::paths::find_exe_relative(dir, crate::paths::MODEL_REL))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_ONNX_MODEL))
 }
 
 /// Настройки одного прогона пайплайна.
@@ -43,9 +52,10 @@ pub struct Config {
     #[arg(long, default_value = "flac")]
     pub output_format: String,
 
-    /// ONNX-модель движка.
-    #[arg(long, default_value = DEFAULT_ONNX_MODEL)]
-    pub onnx_model: PathBuf,
+    /// ONNX-модель движка (по умолчанию — рядом с исполняемым файлом/крейтом;
+    /// без флага значение резолвится при старте прогона, не в clap).
+    #[arg(long)]
+    pub onnx_model: Option<PathBuf>,
 
     /// Файл SMB-креденшелов для smbclient (-A); опционально.
     #[arg(long)]
@@ -60,6 +70,13 @@ pub struct Config {
     /// с одинаковым контентом обрабатываются один раз, см. README).
     #[arg(long)]
     pub no_dedup: bool,
+
+    /// Устройство вычислений: `auto` (максимум свободной VRAM среди видимых CUDA-карт),
+    /// `cpu` (только явно) или `gpu:<UUID>` — UUID из
+    /// `nvidia-smi --query-gpu=uuid` (стабильная идентификация карты,
+    /// не зависящая от порядка CUDA).
+    #[arg(long, default_value = "auto")]
+    pub device: String,
 }
 
 #[cfg(test)]
@@ -87,6 +104,20 @@ mod tests {
 
         assert_eq!(cfg.output_format, "flac");
         assert_eq!(cfg.smb_creds_file, None);
+        assert_eq!(cfg.device, "auto", "устройство по умолчанию — авто");
+    }
+
+    #[test]
+    fn device_flag_accepts_auto_cpu_and_gpu_uuid() {
+        for (value, expected) in [
+            ("cpu", "cpu"),
+            ("auto", "auto"),
+            ("gpu:abcd-1234", "gpu:abcd-1234"),
+        ] {
+            let cfg = Config::try_parse_from([base_args(), vec!["--device", value]].concat())
+                .unwrap_or_else(|err| panic!("valid args with --device {value}: {err}"));
+            assert_eq!(cfg.device, expected);
+        }
     }
 
     #[test]
@@ -123,12 +154,11 @@ mod tests {
     }
 
     #[test]
-    fn onnx_model_default_is_crate_relative() {
+    fn onnx_model_is_none_without_flag() {
         let cfg = Config::try_parse_from(base_args()).expect("valid args");
-        assert!(
-            cfg.onnx_model.starts_with(env!("CARGO_MANIFEST_DIR")),
-            "дефолт ONNX-модели — относительно крейта: {}",
-            cfg.onnx_model.display()
+        assert_eq!(
+            cfg.onnx_model, None,
+            "дефолт резолвится при запуске (exe-relative), не в clap"
         );
     }
 
@@ -141,7 +171,7 @@ mod tests {
                 .collect::<Vec<_>>(),
         )
         .expect("valid args with --onnx-model");
-        assert_eq!(cfg.onnx_model, PathBuf::from("/opt/model.onnx"));
+        assert_eq!(cfg.onnx_model, Some(PathBuf::from("/opt/model.onnx")));
     }
 
     #[test]
@@ -152,5 +182,19 @@ mod tests {
             "единая точка дефолта ONNX: {}",
             model.display()
         );
+    }
+
+    #[test]
+    fn default_onnx_model_prefers_exe_relative_resource() {
+        let root = std::env::temp_dir().join(format!("hexastem_cfg_{}_model", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let file = root.join(crate::paths::MODEL_REL);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"onnx").unwrap();
+
+        let model = default_onnx_model_with(Some(&root));
+
+        assert_eq!(model, file);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

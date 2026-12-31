@@ -38,7 +38,7 @@ use crate::tui::widgets::{accent, border, dim, error, filled, hint};
 const LABEL_WIDTH: usize = 17;
 /// Размер попапа (обрезается по размеру терминала).
 const POPUP_WIDTH: u16 = 68;
-const POPUP_HEIGHT: u16 = 12;
+const POPUP_HEIGHT: u16 = 13;
 
 /// Значение текстового поля (снимок из [`crate::tui::app::TextField`]).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -60,6 +60,8 @@ pub struct PopupView {
     pub dedup: bool,
     /// Локальная папка вместо SMB.
     pub local_mode: bool,
+    /// Выбранное устройство: `auto` | `cpu` | `GPU-<uuid>` (цикл пробелом).
+    pub device: String,
     /// Активный элемент попапа.
     pub focus: Focus,
     /// Статус валидации.
@@ -166,6 +168,12 @@ fn field_rows(inner: Rect, view: &PopupView, t: &Theme, tr: &StrTable) -> Vec<Li
             value_width,
             t,
         ),
+        device_row(
+            tr.label_device,
+            &view.device,
+            view.focus == Focus::Device,
+            t,
+        ),
         toggle_row(
             tr.label_dedup,
             view.dedup,
@@ -252,6 +260,20 @@ fn toggle_row(
     ])
 }
 
+/// Строка выбора устройства: значение циклится (`auto`/`cpu`/`GPU-<uuid>`);
+/// сфокусированное — реверс (как текстовое поле, но без курсора).
+fn device_row(label: &str, value: &str, focused: bool, t: &Theme) -> Line<'static> {
+    let value_style = if focused {
+        Style::new().add_modifier(Modifier::REVERSED)
+    } else {
+        Style::new()
+    };
+    Line::from(vec![
+        Span::styled(format!("{label:<LABEL_WIDTH$}"), dim(t)),
+        Span::styled(value.to_string(), value_style),
+    ])
+}
+
 /// Строка статуса валидации: после успешного листинга — факт (сколько .wav
 /// найдено); ноль — жёлтый варнинг (старт не блокируется, но путь под вопросом).
 fn status_row(validation: &ValidationStatus, t: &Theme, tr: &StrTable) -> Line<'static> {
@@ -292,7 +314,7 @@ fn cursor_position(inner: Rect, view: &PopupView) -> Option<Position> {
         Focus::Share => (&view.share, 1),
         Focus::RemoteDir => (&view.remote_dir, 2),
         Focus::LocalDir => (&view.local_dir, 3),
-        Focus::Dedup | Focus::LocalMode => return None,
+        Focus::Device | Focus::Dedup | Focus::LocalMode => return None,
     };
     let value_width = inner.width as usize - LABEL_WIDTH;
     let (_, cursor_col) = visible_value(field, value_width);
@@ -362,6 +384,7 @@ mod tests {
             local_dir: field("/tmp/work"),
             dedup: true,
             local_mode: false,
+            device: "auto".to_string(),
             focus: Focus::RemoteDir,
             validation: ValidationStatus::Idle,
             hint: None,
@@ -373,7 +396,7 @@ mod tests {
     #[test]
     fn popup_area_is_centered_and_capped() {
         let area = popup_area(Rect::new(0, 0, 100, 30));
-        assert_eq!(area, Rect::new(16, 9, POPUP_WIDTH, POPUP_HEIGHT));
+        assert_eq!(area, Rect::new(16, 8, POPUP_WIDTH, POPUP_HEIGHT));
 
         let small = popup_area(Rect::new(0, 0, 40, 10));
         assert_eq!((small.width, small.height), (40, 10), "не больше экрана");
@@ -472,14 +495,14 @@ mod tests {
     #[test]
     fn focused_field_is_reversed_and_unfocused_are_not() {
         let terminal = render_popup_frame(100, 30, &view());
-        // Remote dir — 3-я строка контента: inner.y = 10 (попап с y=9) + 2.
+        // Remote dir — 3-я строка контента: inner.y = 9 (попап с y=8) + 2.
         let remote_value_x = (16 + LABEL_WIDTH + 1) as u16;
-        let remote_cell = terminal.backend().buffer()[(remote_value_x, 12)].clone();
+        let remote_cell = terminal.backend().buffer()[(remote_value_x, 11)].clone();
         assert!(
             remote_cell.modifier.contains(Modifier::REVERSED),
             "фокус подсвечен"
         );
-        let host_cell = terminal.backend().buffer()[(remote_value_x, 10)].clone();
+        let host_cell = terminal.backend().buffer()[(remote_value_x, 9)].clone();
         assert!(
             !host_cell.modifier.contains(Modifier::REVERSED),
             "не-фокус без реверса"
@@ -531,17 +554,17 @@ mod tests {
             field: Some(FieldError::RemoteDir),
         };
         let terminal = render_popup_frame(100, 30, &failed);
-        // Remote dir — 3-я строка контента: inner.y = 10 (попап с y=9) + 2.
+        // Remote dir — 3-я строка контента: inner.y = 9 (попап с y=8) + 2.
         let remote_value_x = (16 + LABEL_WIDTH + 1) as u16;
-        let label_cell = terminal.backend().buffer()[(17, 12)].clone();
+        let label_cell = terminal.backend().buffer()[(17, 11)].clone();
         assert_eq!(label_cell.fg, t().err, "лейбл «Исходная папка:*» красный");
-        let value_cell = terminal.backend().buffer()[(remote_value_x, 12)].clone();
+        let value_cell = terminal.backend().buffer()[(remote_value_x, 11)].clone();
         assert_eq!(value_cell.fg, t().err, "значение поля красное");
         assert!(
             !value_cell.modifier.contains(Modifier::REVERSED),
             "ошибка важнее реверса фокуса"
         );
-        let host_cell = terminal.backend().buffer()[(remote_value_x, 10)].clone();
+        let host_cell = terminal.backend().buffer()[(remote_value_x, 9)].clone();
         assert_ne!(host_cell.fg, t().err, "соседнее поле не красится");
     }
 
@@ -553,7 +576,7 @@ mod tests {
         let position = terminal.backend_mut().get_cursor_position().unwrap();
         // inner.x = 17, значение с колонки 17+17 (LABEL_WIDTH с маркером
         // обязательности), курсор в конце "/recordings" (+11).
-        assert_eq!(position, Position { x: 45, y: 12 });
+        assert_eq!(position, Position { x: 45, y: 11 });
 
         // Фокус на переключателе — курсор не рисуется.
         let mut toggles = view();

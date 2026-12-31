@@ -31,6 +31,9 @@ pub struct TuiSettings {
     pub dedup: bool,
     /// Локальная папка вместо SMB (remote читается с диска).
     pub local_mode: bool,
+    /// Выбранное устройство: `auto` | `cpu` | `GPU-<uuid>` (старые пресеты
+    /// без ключа — `auto`, см. `Default`).
+    pub device: String,
     /// Язык интерфейса: `ru` | `en` (см. `i18n::Lang`).
     pub lang: String,
     /// Тема оформления: ASCII-имя из `theme::ALL` (`None` — авто-детект kitty).
@@ -46,6 +49,7 @@ impl Default for TuiSettings {
             local_dir: String::new(),
             dedup: true,
             local_mode: false,
+            device: "auto".to_string(),
             lang: crate::tui::i18n::Lang::default().label().to_string(),
             theme: None,
         }
@@ -115,6 +119,7 @@ mod tests {
             local_dir: "/tmp/work".into(),
             dedup: false,
             local_mode: true,
+            device: "auto".to_string(),
             lang: "en".into(),
             theme: Some("nord".into()),
         }

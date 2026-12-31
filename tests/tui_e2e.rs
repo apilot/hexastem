@@ -31,7 +31,7 @@ const RUN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Ширина с запасом: спарклайн GPU (20 колонок) + VRAM-бар видны в шапке целиком.
 const SCREEN: ratatui::layout::Rect = ratatui::layout::Rect::new(0, 0, 140, 30);
 /// Мок-вывод `nvidia-smi --query-gpu=... --format=csv,noheader,nounits`.
-const NVIDIA_SMI_SAMPLE: &str = "NVIDIA GeForce RTX 4090, 63, 2100, 24564\n";
+const NVIDIA_SMI_SAMPLE: &str = "NVIDIA GeForce RTX 4090, GPU-aaaa-1111, 63, 2100, 24564\n";
 
 // --- утилиты теста -----------------------------------------------------------
 
@@ -961,9 +961,9 @@ fn e2e_empty_working_dir_is_red_then_validated_start_works() {
         !text.contains("Хост:*"),
         "локальный режим: хост не обязателен: {text}"
     );
-    // Лейбл «Рабочая папка:*» красный: попап 68×12 в центре 140×30 —
-    // inner.x = 37, строки полей с inner.y = 10, рабочая папка — 4-я (y=13).
-    let label = terminal.backend().buffer()[(37, 13)].clone();
+    // Лейбл «Рабочая папка:*» красный: попап 68×13 в центре 140×30 —
+    // inner.x = 37, строки полей с inner.y = 9, рабочая папка — 4-я (y=12).
+    let label = terminal.backend().buffer()[(37, 12)].clone();
     assert_eq!(
         label.fg,
         ratatui::style::Color::Red,
@@ -1182,9 +1182,11 @@ fn device_snapshot_fixture() -> hexastem::tui::devices::DeviceSnapshot {
 /// План установки из тестовых редист-JSON (как в src/install.rs): размеры
 /// компонентов и суммы в попапе — из плана, не хардкод.
 fn install_plan_fixture() -> hexastem::install::InstallPlan {
-    const CUDA_JSON: &str = r#"{
+    const CUDA128_JSON: &str = r#"{
         "cuda_cudart": { "version": "12.9.79",
-            "linux-x86_64": { "relative_path": "a/cudart.tar.xz", "size": "1500000" } },
+            "linux-x86_64": { "relative_path": "a/cudart.tar.xz", "size": "1500000" } }
+    }"#;
+    const CUDA126_JSON: &str = r#"{
         "cublas": { "version": "12.9.1.4",
             "linux-x86_64": { "relative_path": "a/cublas.tar.xz", "size": "933502976" } },
         "libcurand": { "version": "10.3.10.19",
@@ -1195,7 +1197,8 @@ fn install_plan_fixture() -> hexastem::install::InstallPlan {
             "linux-x86_64": { "cuda12": {
                 "relative_path": "a/cudnn.tar.xz", "size": "1003149584" } } }
     }"#;
-    hexastem::install::build_cuda12_plan(CUDA_JSON, CUDNN_JSON).expect("тестовый план")
+    hexastem::install::build_cuda12_plan(CUDA128_JSON, CUDA126_JSON, CUDNN_JSON)
+        .expect("тестовый план")
 }
 
 /// Полный e2e-флоу `i`: попап с составом/объёмом → Esc (отказ) → панель без

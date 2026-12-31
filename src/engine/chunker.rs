@@ -84,6 +84,33 @@ pub fn merge_chunks(chunks: &[Vec<f32>], num_samples: usize) -> Result<Vec<f32>,
     Ok(out)
 }
 
+/// Число чанков для сигнала длины `len` — та же формула, что в [`chunk_signal`]
+/// (потоковому конвейеру нужен счётчик до материализации чанков).
+pub fn num_chunks(len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    1.max(len.saturating_sub(OVERLAP_SAMPLES).div_ceil(STEP_SAMPLES))
+}
+
+/// Копия чанка `seg` с zero-pad хвоста — эквивалент `chunk_signal(samples)[seg]`,
+/// но без материализации всех чанков сразу (потоковый конвейер: по одному чанку).
+///
+/// # Panics
+/// В debug-сборке — если `seg >= num_chunks(samples.len())`.
+pub fn chunk_copy(samples: &[f32], seg: usize) -> Vec<f32> {
+    debug_assert!(
+        seg < num_chunks(samples.len()),
+        "chunk_copy: seg {seg} вне диапазона (len {})",
+        samples.len()
+    );
+    let start = seg * STEP_SAMPLES;
+    let len = CHUNK_SAMPLES.min(samples.len().saturating_sub(start));
+    let mut chunk = vec![0.0f32; CHUNK_SAMPLES];
+    chunk[..len].copy_from_slice(&samples[start..start + len]);
+    chunk
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,5 +226,41 @@ mod tests {
             matches!(err, AppError::Dsp(_)),
             "ожидалась Dsp-ошибка: {err:?}"
         );
+    }
+
+    #[test]
+    fn num_chunks_matches_chunk_signal_for_various_lengths() {
+        for (label, len) in [
+            ("пустой", 0usize),
+            ("меньше чанка", STEP_SAMPLES),
+            ("ровно чанк", CHUNK_SAMPLES),
+            ("чанк+1", CHUNK_SAMPLES + 1),
+            ("чанк+шаг", CHUNK_SAMPLES + STEP_SAMPLES),
+            ("2.5 чанка", CHUNK_SAMPLES + STEP_SAMPLES + 60_000),
+            ("5 чанков", 5 * STEP_SAMPLES + 1000),
+        ] {
+            assert_eq!(
+                num_chunks(len),
+                chunk_signal(&vec![0.0f32; len]).len(),
+                "num_chunks({len}) [{label}] расходится с chunk_signal"
+            );
+        }
+    }
+
+    #[test]
+    fn chunk_copy_equals_chunk_signal_segments() {
+        // Потоковый chunk_copy обязан быть бит-в-бит равен соответствующему
+        // сегменту chunk_signal (включая zero-pad хвоста последнего чанка).
+        let n = CHUNK_SAMPLES + STEP_SAMPLES + 60_000;
+        let samples = lcg_signal(n, 0x2026_0330);
+        let chunks = chunk_signal(&samples);
+        for (seg, chunk) in chunks.iter().enumerate() {
+            assert_eq!(
+                chunk_copy(&samples, seg).as_slice(),
+                chunk.as_slice(),
+                "чанк {seg} отличается"
+            );
+        }
+        assert_eq!(chunks.len(), num_chunks(n));
     }
 }

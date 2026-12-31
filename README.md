@@ -13,9 +13,10 @@ HexaStem is job management end to end: batch planning with resume, duplicate
 detection, per-file progress, reports, and exit codes — plus a terminal UI on
 top of the same engine.
 
-The separation engine is a single **native** one: inference entirely in Rust
-via ONNX Runtime (NVIDIA GPU through CUDA, with an automatic CPU fallback),
-writing 24-bit FLAC.
+The native Rust engine runs inference through ONNX Runtime and writes six
+24-bit FLAC files. **Since 0.2, Auto selects an NVIDIA GPU and never falls
+back to CPU.** On a CPU-only machine, pass `--device cpu` or select `cpu`
+in the TUI. See [Model & hardware](#model--hardware) before your first run.
 
 | Configure & run (TUI) | Live progress | Batch summary |
 |---|---|---|
@@ -111,15 +112,14 @@ cargo build --release   # binaries: target/release/hexastem, hexastem_tui
 cargo test              # unit + e2e tests (mocked: no network, no GPU)
 ```
 
-Requirements: Rust stable ≥ 1.99, `smbclient` on the system. An NVIDIA GPU
-with CUDA is needed for speed (ONNX Runtime inference); CPU works too —
-slowly.
+Building requires Rust stable ≥ 1.99. Install `smbclient` for SMB shares;
+local runs do not need it.
 
 ## Usage
 
 ```bash
 hexastem --host <host> --share <share> --remote-dir <dir-on-share> \
-         --local-dir <work-dir> [--onnx-model <file>] \
+         --local-dir <work-dir> [--device auto|cpu|GPU-<UUID>] [--onnx-model <file>] \
          [--output-format flac] [--smb-creds-file <file>] [--local]
 ```
 
@@ -129,7 +129,8 @@ hexastem --host <host> --share <share> --remote-dir <dir-on-share> \
 | `--share` | — | Share name |
 | `--remote-dir` | — | Directory with recordings on the share |
 | `--local-dir` | — | Local working directory (download/upload) |
-| `--onnx-model` | `<crate>/.models/onnx/bs_roformer_sw_6stem_fp32.onnx` | Engine ONNX model |
+| `--device` | `auto` | GPU with the most free VRAM, `GPU-<UUID>` for a specific card, or `cpu` |
+| `--onnx-model` | `.models/onnx/bs_roformer_sw_6stem_fp32.onnx` | Model path (see below) |
 | `--output-format` | `flac` | Stem format (the engine writes FLAC only) |
 | `--smb-creds-file` | — | smbclient auth file (`username=`, `password=`); otherwise `SMB_USER`/`SMB_PASS` from the environment |
 | `--local` | off | Local folder instead of SMB (`remote-dir` is read from disk) — debugging and smoke runs without network |
@@ -177,25 +178,52 @@ automatically; otherwise `terminal-default` (adapts to any terminal) is used.
 
 ## Model & hardware
 
-The default model is `.models/onnx/bs_roformer_sw_6stem_fp32.onnx` inside
-the crate — [BS-Roformer SW, 6 stems, fp32](https://huggingface.co/elicwhite/bs-roformer-sw-6stem-onnx)
-(~700 MB). The path is overridden with `--onnx-model`.
+Neither the [BS-Roformer SW six-stem fp32 model](https://huggingface.co/elicwhite/bs-roformer-sw-6stem-onnx)
+nor ONNX Runtime (ORT ≥ 1.31) is bundled. Both are required even on CPU.
+For CUDA, use the GPU build of ORT and keep its provider libraries together.
+Place these files next to the executable in the following layout:
 
-The ONNX Runtime shared library can be swapped via `ORT_DYLIB_PATH`
-(1.31.0 or newer recommended); otherwise the system/linked runtime is used.
+```text
+.models/onnx/bs_roformer_sw_6stem_fp32.onnx
+.models/ort/libonnxruntime.so
+```
 
-Backend selection: the CUDA execution provider is attempted first; if
-CUDA libraries are missing or the device is unsupported, HexaStem logs a
-short human-readable reason and falls back to CPU EP automatically.
+The CLI and TUI also check the installation root for `bin/` layouts or the
+crate root for `target/release` and `target/debug`. The working directory
+does not determine these paths. Explicit `--onnx-model` and `ORT_DYLIB_PATH`
+values take precedence; incorrect paths cause an error.
 
-| Backend | 10 s stereo clip (BS-Roformer SW fp32) |
-|---|---|
-| NVIDIA GPU (CUDA) | real-time factor < 1 |
-| CPU | real-time factor ~2.5–4 |
+### Choosing a device
 
-Known limitation: GPUs with 4 GB VRAM (e.g. GTX 1050 Ti) run out of memory
-during full fp32 inference — a CPU fallback keeps the run alive. Hardware-aware
-model selection (smaller models for modest GPUs) is planned.
+- `--device auto` takes one snapshot at startup and selects the CUDA-visible
+  card with the most known free VRAM. Ties go to the lower CUDA ordinal.
+  This respects `CUDA_VISIBLE_DEVICES` but does not guarantee that the model
+  fits. A 4 GB card may run out of memory.
+- To pin a card, run `nvidia-smi --query-gpu=name,uuid,memory.free --format=csv`
+  and pass the full `GPU-…` value to `--device`, not the row number.
+- If GPU selection or CUDA initialization fails, check CLI stderr or the TUI
+  log for the reason. Use `--device cpu` to run without CUDA.
+
+In the TUI, use ←/→ or Space on the device field in the run dialog.
+On the Devices tab, `r` rescans, `i` offers to install CUDA 12 libraries
+under `$XDG_DATA_HOME/hexastem/cuda12` (default `~/.local/share/hexastem/cuda12`),
+and `o` shows system installation commands. The installer checks the SHA-256
+of the cudart 12.8.90 archive before extraction. It does not install the
+NVIDIA driver, ORT or the model.
+
+## Long WAV files and local output
+
+The engine reads overlapping four-second windows at a three-second stride
+and streams the six outputs to disk. A 1 h 55 min stereo WAV at 44.1 kHz
+on an RTX 3060 Laptop took 33 min 22 s with a peak RSS of 1.88 GiB and
+3,524 MiB of GPU memory. These are measurements from one run, not limits.
+
+With `--local`, use separate input and work directories. Successful runs
+rename the input WAV to `CONVERTED_…`. When completing a partial output
+directory, existing stems must match byte for byte. Only missing files are
+added; this requires hard link support. On a conflict, inspect the error
+report for the retained working files before retrying. SMB uploads are
+per file and do not provide the same no-overwrite guarantee.
 
 ## Layout
 
@@ -209,7 +237,7 @@ src/pipeline.rs  — batch plan (resume/CONVERTED_*/DUPLICATE_*), DI traits
                    SmbOps/EngineOps, download→dedup→separate→upload→rename loop
 src/engine/      — native engine: DSP chain (wav → resample → chunker →
                    stft → ONNX inference → iSTFT → crossfade → FLAC 24-bit),
-                   CUDA→CPU fallback, progress event protocol
+                   device selection, progress event protocol
 src/report.rs    — markdown report (+ «Deduplication» section) + console
                    summary + exit code
 src/tui/         — hexastem_tui binary (ratatui): run popup, progress, log,

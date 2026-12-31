@@ -114,6 +114,9 @@ pub struct RunSpec {
     pub dedup: bool,
     /// Локальная папка вместо SMB: бэкенд — [`crate::local_fs::LocalFs`].
     pub local_mode: bool,
+    /// Выбранное устройство: `auto` | `cpu` | `GPU-<uuid>` (то же множество,
+    /// что у CLI `--device`; уходит в движок и пресет).
+    pub device: String,
 }
 
 /// Событие, обрабатываемое event loop'ом приложения.
@@ -319,6 +322,7 @@ mod tests {
             local_dir: PathBuf::from("/tmp/w"),
             dedup: false,
             local_mode: true,
+            device: "auto".to_string(),
         };
 
         assert_eq!(spec, spec.clone());
@@ -326,6 +330,7 @@ mod tests {
             &spec,
             RunSpec {
                 local_mode: true,
+                device: _,
                 dedup: false,
                 ..
             }

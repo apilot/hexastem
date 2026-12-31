@@ -1,4 +1,5 @@
-//! WAV I/O для нативного движка: чтение в планарное стерео f32, запись PCM 16/24.
+//! WAV I/O для нативного движка: чтение в планарное стерео f32 (целиком или
+//! блоками), запись PCM 16/24.
 //!
 //! Чтение ([read_stereo_f32]) — стриминговое, итератором сэмплов `hound`
 //! (файл не грузится сырыми байтами, как и в `dedup.rs`). Поддержка:
@@ -7,13 +8,17 @@
 //! максимум знакового диапазона (−32768 → −1.0, 32767 → +0.99997), как в
 //! `decode_samples` из `dedup.rs`; float проходит как есть, без клипа.
 //!
+//! Поблочное чтение ([`WavBlockReader`]) — тот же декодер: частота и длина
+//! из заголовка, кадры выдаются блоками ограниченного размера (память не
+//! зависит от длины трека); ошибка чтения — не тихая обрезка.
+//!
 //! Запись ([write_stereo_f32]) — PCM int 16/24: сэмплы клипуются к [−1..1],
 //! масштабируются к максимуму положительного диапазона (32767 / 8 388 607)
 //! и округляются к ближайшему целому (`f32::round`, половинки — от нуля);
 //! −1.0 даёт −32767, минимум диапазона недостижим (асимметрия как в
 //! фиксурах `dedup.rs`) — зато +1.0 попадает ровно в потолок без клипа.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
 
@@ -50,8 +55,21 @@ impl WavBits {
 /// Поддержка: PCM int 16/24/32 бит, IEEE float 32; mono → дубликат в оба
 /// канала, прочее число каналов и разрядность — [`AppError::Dsp`].
 /// Неполный хвостовой фрейм битого файла отбрасывается (как в `dedup.rs`).
+/// Весь трек в памяти — для коротких файлов; длинные читать блоками через
+/// [`WavBlockReader`] (тот же декодер).
 pub fn read_stereo_f32(path: &Path) -> Result<(u32, Vec<[f32; 2]>), AppError> {
-    let mut reader = WavReader::open(path).map_err(|e| wav_err(path, e))?;
+    let reader = open_checked(path)?;
+    let sample_rate = reader.spec().sample_rate;
+    let frames = stereo_frames(reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| wav_err(path, e))?;
+    Ok((sample_rate, frames))
+}
+
+/// Открывает WAV и проверяет формат: mono/stereo, PCM int 16/24/32 или
+/// IEEE float 32; прочее — [`AppError::Dsp`].
+fn open_checked(path: &Path) -> Result<WavReader<std::io::BufReader<std::fs::File>>, AppError> {
+    let reader = WavReader::open(path).map_err(|e| wav_err(path, e))?;
     let spec = reader.spec();
     if !matches!(spec.channels, 1 | 2) {
         return Err(AppError::Dsp(format!(
@@ -67,42 +85,122 @@ pub fn read_stereo_f32(path: &Path) -> Result<(u32, Vec<[f32; 2]>), AppError> {
             spec.bits_per_sample
         )));
     }
-    let frames = match spec.sample_format {
-        // 24-бит читается как i32 со знаковым расширением (API hound).
-        SampleFormat::Int => collect_frames(
-            reader.samples::<i32>(),
-            spec.channels,
-            int_to_f32(spec.bits_per_sample),
-        ),
-        SampleFormat::Float => collect_frames(reader.samples::<f32>(), spec.channels, |v| v),
-    }
-    .map_err(|e| wav_err(path, e))?;
-    Ok((spec.sample_rate, frames))
+    Ok(reader)
 }
 
-/// Сборка чередующихся сэмплов в фреймы [L, R]; mono дублируется в оба канала.
-fn collect_frames<S>(
-    samples: impl Iterator<Item = hound::Result<S>>,
-    channels: u16,
-    to_f32: impl Fn(S) -> f32,
-) -> Result<Vec<[f32; 2]>, hound::Error> {
-    let mut frames = Vec::new();
-    let mut pending = [0.0_f32; 2];
-    let mut filled = 0_usize;
-    for sample in samples {
-        pending[filled] = to_f32(sample?);
-        filled += 1;
-        if filled == channels as usize {
-            // Mono дублируется в оба канала явно: pending переиспользуется,
-            // и без этого R остался бы от прошлого фрейма.
-            if channels == 1 {
-                pending[1] = pending[0];
-            }
-            frames.push(pending);
-            filled = 0;
+/// Итератор фреймов [L, R] (уже в −1..1) из открытого читателя — единый
+/// декодер для [`read_stereo_f32`] и [`WavBlockReader`], поэтому поблочное
+/// чтение совпадает с чтением целиком.
+fn stereo_frames(
+    reader: WavReader<std::io::BufReader<std::fs::File>>,
+) -> Box<dyn Iterator<Item = hound::Result<[f32; 2]>> + Send> {
+    let spec = reader.spec();
+    let channels = spec.channels;
+    // 24-бит читается как i32 со знаковым расширением (API hound).
+    let samples: Box<dyn Iterator<Item = hound::Result<f32>> + Send> = match spec.sample_format {
+        SampleFormat::Int => {
+            let to_f32 = int_to_f32(spec.bits_per_sample);
+            Box::new(reader.into_samples::<i32>().map(move |s| s.map(&to_f32)))
         }
+        SampleFormat::Float => Box::new(reader.into_samples::<f32>()),
+    };
+    Box::new(StereoFrames {
+        samples,
+        channels,
+        pending: [0.0; 2],
+        filled: 0,
+    })
+}
+
+/// Потоковый читатель WAV блоками ограниченного размера: частота и длина —
+/// из заголовка, кадры декодируются тем же итератором, что и в
+/// [`read_stereo_f32`]. Память — один блок, независимо от длины трека.
+pub struct WavBlockReader {
+    path: PathBuf,
+    sample_rate: u32,
+    num_frames: usize,
+    frames: Box<dyn Iterator<Item = hound::Result<[f32; 2]>> + Send>,
+}
+
+impl WavBlockReader {
+    /// Открывает WAV; проверки формата — как у [`read_stereo_f32`].
+    pub fn open(path: &Path) -> Result<Self, AppError> {
+        let reader = open_checked(path)?;
+        let spec = reader.spec();
+        Ok(Self {
+            path: path.to_path_buf(),
+            sample_rate: spec.sample_rate,
+            num_frames: reader.duration() as usize,
+            frames: stereo_frames(reader),
+        })
     }
-    Ok(frames)
+
+    /// Путь файла — для сообщений об ошибках.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Частота дискретизации из заголовка.
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Число кадров по заголовку; файл может оказаться короче — тогда
+    /// чтение вернёт ошибку, а не тишину.
+    pub fn num_frames(&self) -> usize {
+        self.num_frames
+    }
+
+    /// Следующие кадры — не более `max_frames`; пустой `Vec` — конец файла.
+    /// Ошибка I/O или формата — [`AppError`], не тихая обрезка.
+    pub fn read_block(&mut self, max_frames: usize) -> Result<Vec<[f32; 2]>, AppError> {
+        self.frames
+            .by_ref()
+            .take(max_frames)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| wav_err(&self.path, e))
+    }
+}
+
+/// Сборка чередующихся сэмплов (уже f32) в фреймы [L, R]; mono дублируется
+/// в оба канала. Конец итератора посреди фрейма — неполный фрейм
+/// отбрасывается (как в `dedup.rs`); ошибка чтения проходит наружу `Err`-ом,
+/// чтобы обрезанный файл не превратился в тишину.
+struct StereoFrames<I> {
+    samples: I,
+    channels: u16,
+    pending: [f32; 2],
+    filled: usize,
+}
+
+impl<I> Iterator for StereoFrames<I>
+where
+    I: Iterator<Item = hound::Result<f32>>,
+{
+    type Item = hound::Result<[f32; 2]>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let channels = usize::from(self.channels);
+        while self.filled < channels {
+            // `?` — конец файла посреди фрейма: неполный фрейм отбрасывается.
+            let sample = self.samples.next()?;
+            self.pending[self.filled] = match sample {
+                Ok(v) => v,
+                Err(e) => {
+                    self.filled = 0;
+                    return Some(Err(e)); // обрезанные данные — ошибка, не тишина
+                }
+            };
+            self.filled += 1;
+        }
+        self.filled = 0;
+        // Mono дублируется в оба канала явно: pending переиспользуется,
+        // и без этого R остался бы от прошлого фрейма.
+        if self.channels == 1 {
+            self.pending[1] = self.pending[0];
+        }
+        Some(Ok(self.pending))
+    }
 }
 
 /// Нормировка целого сэмплa 16/24/32 бит в −1..1 делением на 2^(бит−1):
@@ -393,5 +491,77 @@ mod tests {
         let err = read_stereo_f32(&path).expect_err("4 канала должны дать ошибку");
         cleanup(&path);
         assert!(matches!(err, AppError::Dsp(_)), "{err:?}");
+    }
+
+    // --- потоковое чтение блоками (WavBlockReader) ---------------------------------
+
+    /// Блоки читаются по ≤ `block` кадров до EOF (пустой блок) и в сумме —
+    /// ровно то, что читает `read_stereo_f32` целиком (тот же декодер).
+    fn assert_block_reader_matches(path: &Path, block: usize, rate: u32, num_frames: usize) {
+        let (_, whole) = read_stereo_f32(path).expect("read whole");
+        let mut reader = WavBlockReader::open(path).expect("open");
+        assert_eq!(reader.sample_rate(), rate, "частота из заголовка");
+        assert_eq!(reader.num_frames(), num_frames, "длина из заголовка");
+
+        let mut frames = Vec::new();
+        loop {
+            let part = reader.read_block(block).expect("block");
+            assert!(part.len() <= block, "блок не длиннее запрошенного");
+            if part.is_empty() {
+                break; // EOF — пустой блок
+            }
+            frames.extend_from_slice(&part);
+        }
+        assert_eq!(frames, whole, "поблочное чтение = чтение целиком");
+    }
+
+    #[test]
+    fn block_reader_int16_matches_whole_read_across_boundaries() {
+        // 1000 сэмплов = 500 полных фреймов: hound не финализирует файл с сэмплами,
+        // не кратными каналам (UnfinishedSample). 7 не делит 500 — 71 полный блок
+        // и неполный последний из 3 кадров: конец файла попадает в середину блока.
+        let path = temp_wav("blk16");
+        let samples: Vec<i32> = (0..1000).map(|i| (i * 37 % 40_000) - 20_000).collect();
+        write_int_wav(&path, 2, 16, &samples);
+        assert_block_reader_matches(&path, 7, 44_100, 500);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn block_reader_float32_and_mono24_match_whole_read() {
+        // 60 сэмплов = 30 кадров; блок 4, а не 3: 7 полных блоков и неполный
+        // последний из 2 кадров — 3 делило бы 30 нацело, без неполного блока.
+        let float = temp_wav("blkf32");
+        let raw: Vec<f32> = (0..60).map(|i| i as f32 / 60.0 - 0.5).collect();
+        write_float_wav(&float, 2, &raw);
+        assert_block_reader_matches(&float, 4, 48_000, 30);
+        cleanup(&float);
+
+        let mono = temp_wav("blkmono24");
+        let raw: Vec<i32> = (0..17).collect();
+        write_int_wav(&mono, 1, 24, &raw);
+        assert_block_reader_matches(&mono, 1, 44_100, 17);
+        cleanup(&mono);
+    }
+
+    #[test]
+    fn block_reader_truncated_data_is_an_error_not_silent_end() {
+        let full = temp_wav("blktrunc_full");
+        write_int_wav(&full, 2, 16, &[0_i32; 40]);
+        let bytes = fs::read(&full).expect("fixture bytes");
+        let path = temp_wav("blktrunc");
+        // Заголовок цел (44 байта, 20 кадров), данных — 5 кадров из 20.
+        fs::write(&path, &bytes[..44 + 5 * 4]).expect("truncated fixture");
+        let mut reader = WavBlockReader::open(&path).expect("заголовок цел");
+        assert_eq!(reader.num_frames(), 20, "длина — из заголовка");
+        let err = reader
+            .read_block(100)
+            .expect_err("обрезанные данные — ошибка, не тихий конец");
+        cleanup(&path);
+        cleanup(&full);
+        assert!(
+            matches!(err, AppError::Dsp(_) | AppError::Io { .. }),
+            "{err:?}"
+        );
     }
 }

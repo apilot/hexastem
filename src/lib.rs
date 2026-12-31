@@ -10,6 +10,7 @@ pub mod envelope;
 pub mod error;
 pub mod install;
 pub mod local_fs;
+pub mod paths;
 pub mod pipeline;
 pub mod report;
 pub mod smb;

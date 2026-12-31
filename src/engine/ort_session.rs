@@ -4,8 +4,8 @@
 //! строится с `with_disable_cpu_fallback`, и любая ошибка провайдера/графа
 //! возвращает `Err` — решение о фолбэке (и логирование) остаётся за вызывающим.
 //!
-//! Загрузка: `load-dynamic` требует `ORT_DYLIB_PATH` — проверяется до любого
-//! вызова ort, иначе ort паникует на первом обращении к API (нет dylib).
+//! До первого обращения к ort проверяется общая библиотека: явный
+//! `ORT_DYLIB_PATH` либо установка рядом с исполняемым файлом.
 //!
 //! Окружение: OrtEnv в процессе ровно один — [`ORT_ENV`] создаёт его при
 //! первом `OrtSession::new` и переиспользует (ошибка init тоже кэшируется).
@@ -119,11 +119,25 @@ use ort::environment::Environment;
 static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
 
 /// Единое окружение ort для всего процесса (аргумент `Session::builder`).
-fn ort_env() -> Result<&'static Environment, AppError> {
+/// Инициализируется с ЯВНЫМ путём dylib (результат [`dylib_path`]) —
+/// не через `ort::init()`, который молча читает окружение сам: так
+/// exe-относительная резолюция остаётся единственным источником пути.
+fn ort_env(dylib: &Path) -> Result<&'static Environment, AppError> {
     ORT_ENV
-        .get_or_init(|| ort::init().build().map_err(|e| format!("ort init: {e}")))
+        .get_or_init(|| {
+            // rc.14: init_from возвращает Result — ошибка загрузки dylib.
+            ort::init_from(dylib)
+                .map_err(|e| format!("ort init: {e}"))?
+                .build()
+                .map_err(|e| format!("ort init: {e}"))
+        })
         .as_ref()
-        .map_err(|msg| AppError::Dsp(msg.clone()))
+        .map_err(|msg| {
+            AppError::OrtRuntime(format!(
+                "{}: {msg}; проверь ORT_DYLIB_PATH",
+                dylib.display()
+            ))
+        })
 }
 
 /// Выключатель preload ([`maybe_preload_installed_cuda`]): только точное
@@ -337,20 +351,30 @@ impl OrtSession {
     /// (TUI: канальный журнал, не терминал; CLI: eprintln-дефолт).
     ///
     /// # Errors
-    /// [`AppError::Dsp`]: `ORT_DYLIB_PATH` не задан/файл не найден, сбой
-    /// инициализации ort, сбой регистрации EP или загрузки модели
+    /// [`AppError::OrtRuntime`]: библиотека не найдена или не инициализирована.
+    /// [`AppError::Dsp`]: сбой регистрации EP или загрузки модели
     /// (для CUDA — ошибка НЕ маскируется фолбэком на CPU).
     pub fn new(model_path: &Path, ep: Ep, sink: &StderrSink) -> Result<Self, AppError> {
-        // До ort::init: без dylib ort паникует лениво при первом вызове API.
-        let dylib = dylib_path(std::env::var("ORT_DYLIB_PATH").ok().as_deref())?;
+        // До init: без dylib ort паникует лениво при первом вызове API.
+        let override_path = std::env::var("ORT_DYLIB_PATH").ok();
+        let (dylib, explicit) =
+            dylib_path(override_path.as_deref(), crate::paths::exe_dir().as_deref())?;
         if !dylib.is_file() {
-            return Err(AppError::Dsp(format!(
-                "ORT_DYLIB_PATH указывает не на файл: {}",
-                dylib.display()
-            )));
+            return Err(if explicit {
+                AppError::OrtRuntime(format!(
+                    "ORT_DYLIB_PATH указывает не на файл: {}",
+                    dylib.display()
+                ))
+            } else {
+                AppError::OrtRuntime(format!(
+                    "{} не найден рядом с исполняемым файлом: задай ORT_DYLIB_PATH \
+                     (dylib ONNX Runtime нужна и для CPU, и для CUDA EP)",
+                    crate::paths::ORT_REL
+                ))
+            });
         }
 
-        let env = ort_env()?;
+        let env = ort_env(&dylib)?;
 
         let builder = match ep {
             Ep::Cuda { device_id } => {
@@ -457,14 +481,21 @@ fn ort_err<R>(e: ort::Error<R>) -> AppError {
     AppError::Dsp(format!("ort: {e}"))
 }
 
-/// Чистая проверка `ORT_DYLIB_PATH`: None/пустая строка — ошибка
-/// (ort при пустом значении тихо ищет дефолтное имя и паникует позже).
-fn dylib_path(env: Option<&str>) -> Result<PathBuf, AppError> {
-    match env {
-        Some(path) if !path.is_empty() => Ok(PathBuf::from(path)),
-        _ => Err(AppError::Dsp(
-            "ORT_DYLIB_PATH не задан: укажи путь к libonnxruntime.so \
-             (сборка ort с load-dynamic требует dylib ONNX Runtime ≥ 1.31)"
+/// Чистая резолюция dylib ONNX Runtime. Непустой явный `ORT_DYLIB_PATH`
+/// имеет приоритет (путь возвращается как есть — существование файла
+/// проверяет вызывающий); иначе ищем `libonnxruntime.so` рядом с
+/// исполняемым файлом (установка/крейт), а не в текущем каталоге.
+/// Пустая строка = не задано (ort при пустом значении тихо ищет дефолтное
+/// имя и паникует позже). Второй элемент — признак явного override.
+fn dylib_path(explicit: Option<&str>, exe_dir: Option<&Path>) -> Result<(PathBuf, bool), AppError> {
+    if let Some(path) = explicit.filter(|p| !p.is_empty()) {
+        return Ok((PathBuf::from(path), true));
+    }
+    match exe_dir.and_then(|dir| crate::paths::find_exe_relative(dir, crate::paths::ORT_REL)) {
+        Some(path) => Ok((path, false)),
+        None => Err(AppError::OrtRuntime(
+            "libonnxruntime.so не найден рядом с исполняемым файлом: задай \
+             ORT_DYLIB_PATH (dylib ONNX Runtime ≥ 1.31 нужна и для CPU, и для CUDA EP)"
                 .to_string(),
         )),
     }
@@ -496,23 +527,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dylib_path_none_is_dsp_error_with_hint() {
-        let err = dylib_path(None).unwrap_err();
-        assert!(matches!(err, AppError::Dsp(_)));
-        assert!(err.to_string().contains("ORT_DYLIB_PATH"));
+    fn dylib_path_without_override_or_exe_dir_is_error_with_hint_no_fallback_wording() {
+        let err = dylib_path(None, None).unwrap_err();
+        assert!(matches!(err, AppError::OrtRuntime(_)));
+        let msg = err.to_string();
+        assert!(msg.contains("ORT_DYLIB_PATH"), "{msg}");
+        assert!(
+            !msg.to_lowercase().contains("fallback"),
+            "нехватка ORT — не CUDA-fallback: {msg}"
+        );
     }
 
     #[test]
-    fn dylib_path_empty_string_is_dsp_error() {
+    fn dylib_path_empty_override_behaves_as_unset() {
         // ort трактует пустую строку как «не задано» — повторяем поведение.
-        let err = dylib_path(Some("")).unwrap_err();
-        assert!(matches!(err, AppError::Dsp(_)));
+        let err = dylib_path(Some(""), None).unwrap_err();
+        assert!(matches!(err, AppError::OrtRuntime(_)));
     }
 
     #[test]
-    fn dylib_path_some_value_is_kept() {
-        let path = dylib_path(Some("/opt/ort/libonnxruntime.so")).unwrap();
+    fn dylib_path_explicit_override_is_kept_and_flagged() {
+        let (path, explicit) = dylib_path(Some("/opt/ort/libonnxruntime.so"), None).unwrap();
         assert_eq!(path, PathBuf::from("/opt/ort/libonnxruntime.so"));
+        assert!(explicit);
+    }
+
+    #[test]
+    fn dylib_path_resolves_exe_relative_resource() {
+        let root = std::env::temp_dir().join(format!("hexastem_dy_{}_res", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let file = root.join(crate::paths::ORT_REL);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"ort").unwrap();
+
+        let (path, explicit) = dylib_path(None, Some(&root)).unwrap();
+
+        assert!(!explicit);
+        assert_eq!(path, file);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn dylib_path_walks_up_from_bin_dir() {
+        let root = std::env::temp_dir().join(format!("hexastem_dy_{}_bin", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let file = root.join(crate::paths::ORT_REL);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"ort").unwrap();
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+
+        let (path, _) = dylib_path(None, Some(&bin)).unwrap();
+
+        assert_eq!(path, file);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

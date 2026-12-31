@@ -127,7 +127,7 @@ fn cuda_native_engine_e2e_48k_ten_seconds_writes_six_live_stems() {
     let frames = samples.len() as u64;
     eprintln!("fixture: {frames} frames @ {rate} Hz");
 
-    let engine = NativeEngine::new(&model);
+    let engine = NativeEngine::new(&model, hexastem::engine::device::DeviceChoice::Auto);
     let mut events = Vec::new();
     let started = Instant::now();
     engine

@@ -387,10 +387,11 @@ mod tests {
             remote_dir: PathBuf::from("kirtan"),
             local_dir: PathBuf::from("/tmp/work"),
             output_format: "flac".into(),
-            onnx_model: PathBuf::from("/opt/onnx/model.onnx"),
+            onnx_model: Some(PathBuf::from("/opt/onnx/model.onnx")),
             smb_creds_file: None,
             local: false,
             no_dedup: false,
+            device: "auto".to_string(),
         }
     }
 

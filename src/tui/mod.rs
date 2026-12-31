@@ -50,9 +50,10 @@ use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 use ratatui::{DefaultTerminal, Frame};
 use tokio::sync::mpsc::{self, UnboundedSender};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::config::default_onnx_model;
+use crate::engine::device::DevicePlan;
 use crate::engine::native::NativeEngine;
 use crate::error::AppError;
 use crate::install;
@@ -131,6 +132,8 @@ async fn event_loop(mut terminal: DefaultTerminal) -> io::Result<i32> {
     let mut theme = theme::resolve_initial(&settings);
     app.set_theme_index(theme::index_of(theme.name).unwrap_or(0));
     let mut run: Option<ActiveRun> = None;
+    let mut scans = JoinSet::new();
+    let mut starts = JoinSet::new();
     let mut popup_open = false;
     let mut quit = false;
     // Флаг отмены активной установки CUDA (Esc в прогрессе): живёт ровно
@@ -154,6 +157,19 @@ async fn event_loop(mut terminal: DefaultTerminal) -> io::Result<i32> {
             maybe_gpu = rx_gpu.recv() => if let Some(event) = maybe_gpu {
                 app.handle(&AppEvent::Gpu(event));
             },
+            Some(scanned) = scans.join_next() => match scanned.unwrap_or_else(|err| Err(err.to_string())) {
+                Ok(cards) => app.set_gpu_options(cards),
+                Err(err) => log_event(&mut app, &AppEvent::EngineLog { line: format!("[device] {err}") }),
+            },
+            Some(prepared) = starts.join_next() => match prepared {
+                Ok((spec, plan)) => {
+                    run = start_run(&spec, plan, tx_events.clone(), tx_gpu.clone());
+                    if run.is_some() {
+                        let _ = persist::save(&settings_of_spec(&spec, app.lang(), theme.name));
+                    }
+                }
+                Err(err) => apply_event(&mut app, &AppEvent::RunFailed { error: format!("[device] {err}") }),
+            },
             _ = tick.tick() => app.handle(&AppEvent::Tick),
         }
         // Попап открыт только что перешедшему в Config: преффилл из пресета,
@@ -161,12 +177,23 @@ async fn event_loop(mut terminal: DefaultTerminal) -> io::Result<i32> {
         if app.state() == State::Config && !popup_open {
             popup_open = true;
             app.open_config(persist::load());
+            scans.spawn(gpu::cards());
             if let Some(dir) = app.take_paste_prefill() {
                 app.prefill_remote_dir(&dir);
             }
         }
-        if app.state() != State::Config {
+        if popup_open && app.state() != State::Config {
             popup_open = false;
+            scans.shutdown().await;
+        }
+        if app.cancel_requested() && !starts.is_empty() {
+            starts.shutdown().await;
+            apply_event(
+                &mut app,
+                &AppEvent::RunFailed {
+                    error: "[device] cancelled by user".into(),
+                },
+            );
         }
         // Уход с экрана Finished (в Idle/Config) гасит серию retry'ев
         // прежнего прогона; в Running run — сам активный прогон.
@@ -218,11 +245,9 @@ async fn event_loop(mut terminal: DefaultTerminal) -> io::Result<i32> {
                 spawn_validation(spec, app.lang(), tx_events.clone());
             }
         }
-        // Подтверждённый старт (повторный Enter после успешной валидации):
-        // спека уже проверена — сохранить пресет и запустить прогон.
+        // Во время опроса драйвера цикл продолжает принимать ввод и отмену.
         if let Some(spec) = app.take_confirmed_start() {
-            let _ = persist::save(&settings_of_spec(&spec, app.lang(), theme.name));
-            run = Some(start_run(spec, tx_events.clone(), tx_gpu.clone()));
+            starts.spawn(prepare_run(spec, tx_events.clone()));
         }
         quit |= app.should_quit();
     }
@@ -232,7 +257,7 @@ async fn event_loop(mut terminal: DefaultTerminal) -> io::Result<i32> {
 /// Активный прогон: ручка раннера + хэндл GPU-поллера.
 struct ActiveRun {
     handle: RunnerHandle,
-    gpu: JoinHandle<()>,
+    gpu: Option<JoinHandle<()>>,
 }
 
 /// Единая точка применения события (путь внутреннего канала event loop'а):
@@ -313,6 +338,15 @@ fn batch_log_messages(outcome: &BatchOutcome, table: &StrTable) -> Vec<String> {
     if outcome.total == 0 {
         messages.push(table.empty_plan_hint.to_string());
     }
+    // Итоговая ошибка содержит также место сохранения FLAC после сбоя отправки.
+    for result in &outcome.results {
+        if let Some(error) = &result.error {
+            messages.push(format!(
+                "{} {}: {error}",
+                table.error_log_prefix, result.name
+            ));
+        }
+    }
     for pair in &outcome.dedup.pairs {
         let reason = widgets::keeper_reason_label(&pair.reason, table);
         messages.push((table.dup_pair_log)(&pair.duplicate, &pair.kept, &reason));
@@ -345,31 +379,48 @@ fn sync_run_controls(app: &mut App, run: Option<&ActiveRun>) {
     }
 }
 
-/// Запустить серию: бэкенды по спеке (LocalFs / SmbClient + NativeEngine),
-/// раннер и GPU-поллер. Прежний прогон к этому моменту погашен.
-fn start_run(
+async fn prepare_run(
     spec: RunSpec,
+    events: UnboundedSender<AppEvent>,
+) -> (RunSpec, Result<DevicePlan, String>) {
+    let plan = gpu::plan_for(&spec.device, |line| {
+        let _ = events.send(AppEvent::EngineLog { line: line.into() });
+    })
+    .await;
+    (spec, plan)
+}
+
+/// Бэкенды и поллер создаём только после успешного выбора устройства.
+fn start_run(
+    spec: &RunSpec,
+    plan: Result<DevicePlan, String>,
     tx_events: UnboundedSender<AppEvent>,
     tx_gpu: UnboundedSender<GpuEvent>,
-) -> ActiveRun {
+) -> Option<ActiveRun> {
     let smb: Arc<dyn SmbOps + Send + Sync> = if spec.local_mode {
         Arc::new(LocalFs)
     } else {
         Arc::new(SmbClient::new(spec.host.clone(), spec.share.clone(), None))
     };
-    // Нативный DSP-движок: ONNX напрямую (крейто-относительная модель,
-    // как у CLI). stderr-приёмник — канальный: `[engine]`-строки движка
-    // (ретраи и фолбэк CUDA→CPU из фабрики) клонируются в тот же канал
-    // событий (`AppEvent::EngineLog`), что и прогресс, — иначе eprintln
-    // рвёт alt-screen ratatui.
-    let tx_stderr = tx_events.clone();
-    let engine: Arc<dyn EngineOps + Send + Sync> = Arc::new(
-        NativeEngine::new(&default_onnx_model()).on_stderr(Box::new(move |line: &str| {
-            let _ = tx_stderr.send(AppEvent::EngineLog {
-                line: line.to_string(),
+    let tx_log = tx_events.clone();
+    let log = move |line: &str| {
+        let _ = tx_log.send(AppEvent::EngineLog { line: line.into() });
+    };
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err(reason) => {
+            let _ = tx_events.send(AppEvent::RunFailed {
+                error: format!("[device] {reason}"),
             });
-        })),
-    );
+            return None;
+        }
+    };
+    let gpu = match &plan {
+        DevicePlan::Cuda { gpu, .. } => Some(gpu::spawn_poller_for(tx_gpu, Some(gpu.uuid.clone()))),
+        DevicePlan::Cpu => None,
+    };
+    let engine: Arc<dyn EngineOps + Send + Sync> =
+        Arc::new(NativeEngine::from_plan(&default_onnx_model(), plan).on_stderr(Box::new(log)));
     let deps = runner::RunnerDeps { smb, engine };
     let opts = RunnerOptions {
         remote_dir: spec.remote_dir.clone(),
@@ -380,15 +431,16 @@ fn start_run(
         envelope_columns: ENVELOPE_COLUMNS,
     };
     let handle = runner::spawn(deps, opts, tx_events);
-    let gpu = gpu::spawn_poller(tx_gpu);
-    ActiveRun { handle, gpu }
+    Some(ActiveRun { handle, gpu })
 }
 
 /// Погасить серию без ожидания итога (уход с экрана Finished, новый старт).
 fn discard_run(active: ActiveRun) {
     active.handle.cancel();
     active.handle.shutdown();
-    active.gpu.abort();
+    if let Some(gpu) = active.gpu {
+        gpu.abort();
+    }
 }
 
 /// Итог серии при выходе: shutdown → объединённый [`crate::pipeline::BatchResult`]
@@ -398,7 +450,9 @@ async fn finish_run(run: Option<ActiveRun>) -> i32 {
         return 0;
     };
     active.handle.shutdown();
-    active.gpu.abort();
+    if let Some(gpu) = active.gpu {
+        gpu.abort();
+    }
     match active.handle.finish().await {
         Ok(result) => runner::exit_code(&result),
         Err(_) => 1,
@@ -529,6 +583,12 @@ pub fn validate_spec(spec: &RunSpec, lang: Lang) -> Result<usize, String> {
             return Err(table.err_empty_share.to_string());
         }
     }
+    if spec.local_mode {
+        // Входная и рабочая директории обязаны различаться (защита от потери
+        // данных) — до создания рабочей директории и листинга.
+        crate::local_fs::ensure_distinct_dirs(&spec.remote_dir, &spec.local_dir)
+            .map_err(|err| err.to_string())?;
+    }
     if !spec.local_dir.exists() {
         if let Err(err) = std::fs::create_dir_all(&spec.local_dir) {
             return Err((table.err_local_dir_io)(&err.to_string()));
@@ -553,6 +613,7 @@ fn settings_of_spec(spec: &RunSpec, lang: Lang, theme: &str) -> TuiSettings {
         local_dir: spec.local_dir.to_string_lossy().into_owned(),
         dedup: spec.dedup,
         local_mode: spec.local_mode,
+        device: spec.device.clone(),
         lang: lang.label().to_string(),
         theme: Some(theme.to_string()),
     }
@@ -1445,6 +1506,7 @@ mod tests {
             local_dir: base.join("work"),
             dedup: true,
             local_mode: true,
+            device: "auto".to_string(),
         };
 
         let wav_count = validate_spec(&spec, Lang::Ru).expect("локальная валидация проходит");
@@ -1472,6 +1534,7 @@ mod tests {
             local_dir: base.join("work"),
             dedup: true,
             local_mode: true,
+            device: "auto".to_string(),
         };
 
         let wav_count = validate_spec(&spec, Lang::Ru).expect("листинг проходит");
@@ -1496,11 +1559,38 @@ mod tests {
             local_dir: base.clone(),
             dedup: true,
             local_mode: true,
+            device: "auto".to_string(),
         };
 
         let error = validate_spec(&spec, Lang::Ru).expect_err("нет директории — ошибка");
 
         assert!(error.contains("no such file") || error.contains("No such file"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_same_dir_is_rejected_before_creating_local_dir() {
+        let base = std::env::temp_dir().join(format!("hexastem_mod_same_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("rec")).unwrap();
+        std::fs::write(base.join("rec/song.wav"), b"wav").unwrap();
+        let spec = RunSpec {
+            host: String::new(),
+            share: String::new(),
+            remote_dir: base.join("rec"),
+            local_dir: base.join("nope/../rec"),
+            dedup: true,
+            local_mode: true,
+            device: "auto".to_string(),
+        };
+
+        let error = validate_spec(&spec, Lang::Ru).expect_err("совпадение директорий — ошибка");
+
+        assert!(error.contains("specify different directories"), "{error}");
+        assert!(
+            !base.join("nope").exists(),
+            "после отказа рабочая директория не создаётся"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1513,6 +1603,7 @@ mod tests {
             local_dir: std::env::temp_dir(),
             dedup: true,
             local_mode: false,
+            device: "auto".to_string(),
         };
 
         let error =
@@ -1698,6 +1789,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_preset_fails_before_start_instead_of_selecting_auto() {
+        let (tx_events, mut rx_events) = mpsc::unbounded_channel();
+        let (tx_gpu, _) = mpsc::unbounded_channel();
+        let spec = RunSpec {
+            host: String::new(),
+            share: String::new(),
+            remote_dir: Default::default(),
+            local_dir: Default::default(),
+            dedup: true,
+            local_mode: true,
+            device: " ".into(),
+        };
+        let (spec, plan) = prepare_run(spec, tx_events.clone()).await;
+        assert!(start_run(&spec, plan, tx_events, tx_gpu).is_none());
+        let event = rx_events.try_recv().expect("сообщение об ошибке");
+        let mut app = App::new();
+        apply_event(&mut app, &event);
+        assert_eq!(app.state(), State::Finished);
+        assert!(event_log_messages(&event, tr(app.lang()))
+            .iter()
+            .any(|line| line.contains("[device] пустое значение")));
+    }
+
+    #[tokio::test]
     async fn local_run_completes_with_zero_files_and_exit_code_zero() {
         let base = std::env::temp_dir().join(format!("hexastem_mod_run_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -1711,17 +1826,33 @@ mod tests {
             local_dir: base.join("work"),
             dedup: true,
             local_mode: true,
+            device: "cpu".to_string(),
         };
 
-        let active = start_run(spec, tx_events, tx_gpu);
-        let event = tokio::time::timeout(Duration::from_secs(30), rx_events.recv())
-            .await
-            .expect("раннер завис")
-            .expect("канал закрыт");
+        let (spec, plan) = prepare_run(spec, tx_events.clone()).await;
+        let active = start_run(&spec, plan, tx_events, tx_gpu).expect("явный CPU без CUDA");
+        // Диагностика устройства обязана прийти ДО RunStarted (до обработки).
+        let mut device_lines = Vec::new();
+        let event = loop {
+            let event = tokio::time::timeout(Duration::from_secs(30), rx_events.recv())
+                .await
+                .expect("раннер завис")
+                .expect("канал закрыт");
+            match event {
+                AppEvent::EngineLog { line } if line.starts_with("[device]") => {
+                    device_lines.push(line);
+                }
+                other => break other,
+            }
+        };
         let code = finish_run(Some(active)).await;
         let _ = std::fs::remove_dir_all(&base);
 
         assert!(matches!(event, AppEvent::RunStarted { ref plan } if plan.pending.is_empty()));
+        assert!(
+            device_lines.iter().any(|l| l.contains("[device] план:")),
+            "диагностика выбора до обработки: {device_lines:?}"
+        );
         assert_eq!(code, 0, "пустой прогон без отказов — код 0");
     }
 
@@ -1734,6 +1865,7 @@ mod tests {
             local_dir: "/tmp/w".into(),
             dedup: false,
             local_mode: true,
+            device: "auto".to_string(),
         };
 
         let settings = settings_of_spec(&spec, Lang::Ru, "terminal-default");

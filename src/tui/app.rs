@@ -232,16 +232,18 @@ pub enum Focus {
     Share,
     RemoteDir,
     LocalDir,
+    Device,
     Dedup,
     LocalMode,
 }
 
 /// Порядок обхода фокуса Tab/Shift-Tab (кольцевой).
-const FOCUS_ORDER: [Focus; 6] = [
+const FOCUS_ORDER: [Focus; 7] = [
     Focus::Host,
     Focus::Share,
     Focus::RemoteDir,
     Focus::LocalDir,
+    Focus::Device,
     Focus::Dedup,
     Focus::LocalMode,
 ];
@@ -281,6 +283,9 @@ pub struct ConfigState {
     pub local_dir: TextField,
     pub dedup: bool,
     pub local_mode: bool,
+    /// Выбранное устройство (`auto`/`cpu`/`GPU-<uuid>`) — цикл пробелом/←→.
+    pub device: String,
+    device_options: Vec<String>,
     pub focus: Focus,
     pub validation: ValidationStatus,
     /// Статус-строка распознанного SMB/GVFS-paste (`None` — обычная вставка).
@@ -297,6 +302,8 @@ impl ConfigState {
             local_dir: TextField::new(preset.local_dir.clone()),
             dedup: preset.dedup,
             local_mode: preset.local_mode,
+            device: preset.device.clone(),
+            device_options: vec!["auto".into(), "cpu".into()],
             focus: Focus::default(),
             validation: ValidationStatus::Idle,
             hint: None,
@@ -351,7 +358,7 @@ impl ConfigState {
             Focus::Share => Some(&mut self.share),
             Focus::RemoteDir => Some(&mut self.remote_dir),
             Focus::LocalDir => Some(&mut self.local_dir),
-            Focus::Dedup | Focus::LocalMode => None,
+            Focus::Device | Focus::Dedup | Focus::LocalMode => None,
         }
     }
 
@@ -361,7 +368,7 @@ impl ConfigState {
             Focus::Share => Some(&self.share),
             Focus::RemoteDir => Some(&self.remote_dir),
             Focus::LocalDir => Some(&self.local_dir),
-            Focus::Dedup | Focus::LocalMode => None,
+            Focus::Device | Focus::Dedup | Focus::LocalMode => None,
         }
     }
 
@@ -396,6 +403,7 @@ impl ConfigState {
             local_dir: PathBuf::from(self.local_dir.as_str().trim()),
             dedup: self.dedup,
             local_mode: self.local_mode,
+            device: self.device.clone(),
         }
     }
 
@@ -447,8 +455,12 @@ impl ConfigState {
         }
     }
 
-    /// Left/Right: в текстовом поле — курсор.
+    /// Left/Right: в текстовом поле — курсор, на «Устройство» — цикл.
     fn on_horizontal(&mut self, forward: bool) {
+        if self.focus == Focus::Device {
+            self.cycle_device(forward);
+            return;
+        }
         if let Some(field) = self.focused_field_mut() {
             if forward {
                 field.right();
@@ -460,6 +472,7 @@ impl ConfigState {
 
     fn on_char(&mut self, c: char) {
         match self.focus {
+            Focus::Device if c == ' ' => self.cycle_device(true),
             Focus::Dedup if c == ' ' => self.dedup = !self.dedup,
             Focus::LocalMode if c == ' ' => self.local_mode = !self.local_mode,
             _ => {
@@ -468,6 +481,19 @@ impl ConfigState {
                 }
             }
         }
+    }
+
+    /// Клавиши перебирают снимок, не запуская nvidia-smi на каждое нажатие.
+    fn cycle_device(&mut self, forward: bool) {
+        let options = &self.device_options;
+        let index = options.iter().position(|o| *o == self.device).unwrap_or(0);
+        let next = if forward {
+            (index + 1) % options.len()
+        } else {
+            (index + options.len() - 1) % options.len()
+        };
+        self.device = options[next].clone();
+        self.invalidate_validation();
     }
 }
 
@@ -761,6 +787,15 @@ impl App {
         self.config = Some(ConfigState::from_preset(&preset));
     }
 
+    /// Фоновый ответ не должен менять пресет или выбор, сделанный во время опроса.
+    pub(super) fn set_gpu_options(&mut self, cards: Vec<crate::engine::device::GpuEntry>) {
+        if let Some(cfg) = self.config.as_mut() {
+            cfg.device_options.truncate(2);
+            cfg.device_options
+                .extend(cards.into_iter().map(|gpu| format!("GPU-{}", gpu.uuid)));
+        }
+    }
+
     /// Вид попапа для рендера (`None` — настройки не открыты).
     pub fn popup_view(&self) -> Option<PopupView> {
         let cfg = self.config.as_ref()?;
@@ -775,6 +810,7 @@ impl App {
             local_dir: field(&cfg.local_dir),
             dedup: cfg.dedup,
             local_mode: cfg.local_mode,
+            device: cfg.device.clone(),
             focus: cfg.focus,
             validation: cfg.validation.clone(),
             hint: cfg.hint.clone(),
@@ -1475,7 +1511,7 @@ impl App {
         self.paste_prefill = None;
         self.run_started_at = Some(Instant::now());
         self.tick_count = 0;
-        // Устройство движка нового прогона придёт своим событием device.
+        // Имя устройства придёт от движка после загрузки модели.
         self.gpu_device_name = None;
         // Пустой план — не «тихое отработало»: явная подсказка в журнале.
         if plan.is_empty() {
@@ -1609,6 +1645,11 @@ impl App {
             return;
         };
         self.confirmed_start = Some(cfg.to_spec());
+        // Поллер может прислать снимок до RunStarted, а при ошибке выбора
+        // RunStarted не будет вовсе. Не показываем прежнюю карту.
+        self.gpu_device_name = None;
+        self.gpu = None;
+        self.gpu_history.clear();
         self.state = State::Running;
     }
 
@@ -1795,6 +1836,23 @@ mod tests {
         app.handle(&press(KeyCode::Tab));
         assert_eq!(app.state(), State::Idle);
         assert!(!app.should_quit());
+    }
+
+    #[test]
+    fn device_keys_use_popup_snapshot_without_overwriting_pending_choice() {
+        let mut app = App::new();
+        app.open_config(TuiSettings::default());
+        app.config.as_mut().unwrap().cycle_device(true);
+        assert_eq!(app.config().unwrap().device, "cpu");
+        app.set_gpu_options(crate::engine::device::parse_gpu_list(
+            "0, Test, GPU-abcd, 100",
+        ));
+        let cfg = app.config.as_mut().unwrap();
+        assert_eq!(cfg.device, "cpu");
+        cfg.cycle_device(true);
+        assert_eq!(cfg.device, "GPU-abcd");
+        cfg.cycle_device(true);
+        assert_eq!(cfg.device, "auto");
     }
 
     #[test]
@@ -2051,6 +2109,26 @@ mod tests {
         );
         assert_eq!(gpu.util_history.last(), Some(&59));
         assert_eq!(gpu.util_pct, Some(59.0));
+    }
+
+    #[test]
+    fn new_run_drops_previous_gpu_snapshot_and_history() {
+        let mut app = App::new();
+        let sample = |pct| {
+            AppEvent::Gpu(GpuEvent::Info(Some(GpuInfo {
+                name: "RTX".into(),
+                util_percent: Some(pct),
+                mem_used_mib: 1024,
+                mem_total_mib: 8192,
+            })))
+        };
+        app.handle(&sample(70));
+        app.open_config(TuiSettings::default());
+        app.confirm_start();
+        assert!(app.gpu().is_none());
+        app.handle(&sample(10));
+        start_run(&mut app);
+        assert_eq!(app.gpu().expect("новая карта").util_history, vec![10]);
     }
 
     #[test]
@@ -2539,6 +2617,18 @@ mod tests {
             None,
             "новый прогон — старое имя не тянется"
         );
+    }
+
+    #[test]
+    fn rejected_start_does_not_show_previous_device() {
+        let mut app = App::new();
+        app.handle(&AppEvent::Device { name: "RTX".into() });
+        app.open_config(TuiSettings::default());
+        app.confirm_start();
+        app.handle(&AppEvent::RunFailed {
+            error: "выбранная карта недоступна".into(),
+        });
+        assert_eq!(app.gpu_device_name(), None);
     }
 
     #[test]

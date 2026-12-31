@@ -12,6 +12,7 @@ use hexastem::report::{self, Skipped};
 use hexastem::smb::SmbClient;
 use hexastem::Config;
 
+use hexastem::engine::device::{self, DevicePlan};
 use hexastem::engine::native::NativeEngine;
 use hexastem::error::AppError;
 use hexastem::install;
@@ -30,8 +31,30 @@ fn main() {
 /// (0/1 по отказам батча). Инфраструктурная ошибка (скан/конфиг/отчёт) —
 /// в stderr и код 1; отдельные файлы отказом прогон не роняют.
 fn run(config: &Config) -> i32 {
+    // Предстартовые проверки конфигурации — до диагностики устройства,
+    // загрузки модели и любых операций с диском.
+    if let Err(err) = preflight(config) {
+        eprintln!("hexastem: {err}");
+        return 1;
+    }
+    // Диагностика устройства ДО обработки: перечисление карт, план и
+    // причина выбора — в stderr; невалидный/недоступный выбор — код 2.
+    let choice = match device::parse_device_choice(&config.device) {
+        Ok(choice) => choice,
+        Err(reason) => {
+            eprintln!("[device] {reason}");
+            return 2;
+        }
+    };
+    let plan = match device::plan_for(&choice, |line| eprintln!("{line}")) {
+        Ok(plan) => plan,
+        Err(reason) => {
+            eprintln!("[device] {reason}");
+            return 2;
+        }
+    };
     let smb = storage_backend(config);
-    let engine = match native_engine(config) {
+    let engine = match native_engine(config, plan) {
         Ok(engine) => engine,
         Err(err) => {
             eprintln!("hexastem: {err}");
@@ -44,6 +67,17 @@ fn run(config: &Config) -> i32 {
             eprintln!("hexastem: {err}");
             1
         }
+    }
+}
+
+/// Предстартовый страж: в `--local` входная и рабочая директории обязаны
+/// различаться (защита от потери данных, см. `ensure_distinct_dirs`). SMB не
+/// затрагивается — `remote_dir` живёт на шаре, а не на локальном диске.
+fn preflight(config: &Config) -> Result<(), AppError> {
+    if config.local {
+        hexastem::local_fs::ensure_distinct_dirs(&config.remote_dir, &config.local_dir)
+    } else {
+        Ok(())
     }
 }
 
@@ -61,17 +95,22 @@ fn storage_backend(config: &Config) -> Box<dyn SmbOps> {
     }
 }
 
-/// Движок разделения — единственный, нативный (ONNX-модель из конфига;
-/// dylib ONNX Runtime — через ORT_DYLIB_PATH). Пишет только FLAC:
-/// другой output_format — ошибка конфигурации.
-fn native_engine(config: &Config) -> Result<Box<dyn EngineOps>, AppError> {
+/// Движок разделения — единственный, нативный (ONNX-модель — явный флаг
+/// либо дефолт рядом с exe; dylib ONNX Runtime — ORT_DYLIB_PATH или тот же
+/// exe-относительный поиск). Пишет только FLAC: другой output_format —
+/// ошибка конфигурации.
+fn native_engine(config: &Config, plan: DevicePlan) -> Result<Box<dyn EngineOps>, AppError> {
     if !config.output_format.eq_ignore_ascii_case("flac") {
         return Err(AppError::Config(format!(
             "native engine writes FLAC stems only, --output-format `{}` is not supported",
             config.output_format
         )));
     }
-    Ok(Box::new(NativeEngine::new(&config.onnx_model)))
+    let model = config
+        .onnx_model
+        .clone()
+        .unwrap_or_else(hexastem::config::default_onnx_model);
+    Ok(Box::new(NativeEngine::from_plan(&model, plan)))
 }
 
 /// Итог прогона: батч, скипы плана и путь отчёта на хранилище
@@ -394,11 +433,48 @@ mod tests {
             remote_dir: remote_dir.to_path_buf(),
             local_dir: local_dir.to_path_buf(),
             output_format: "flac".to_string(),
-            onnx_model: PathBuf::from("/unused/onnx/model.onnx"),
+            onnx_model: Some(PathBuf::from("/unused/onnx/model.onnx")),
             smb_creds_file: None,
             local: true,
             no_dedup: false,
+            device: "auto".to_string(),
         }
+    }
+
+    /// Существующий каталог, записанный и как remote_dir, и как local_dir.
+    fn same_dirs(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("hexastem_main_same_{}_{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    // --- предстартовый страж local-режима -------------------------------------
+
+    #[test]
+    fn preflight_same_dir_is_rejected_before_any_work() {
+        let dir = same_dirs("local");
+        let config = test_config(&dir, &dir);
+
+        let error = preflight(&config).expect_err("совпадающие директории — отказ");
+
+        assert!(
+            error.to_string().contains("specify different directories"),
+            "{error}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preflight_smb_mode_is_not_affected() {
+        let dir = same_dirs("smb");
+        let mut config = test_config(&dir, &dir);
+        config.local = false;
+
+        preflight(&config).expect("SMB: remote_dir на шаре, совпадение не проверяется");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     // --- e2e: полный цикл ----------------------------------------------------
