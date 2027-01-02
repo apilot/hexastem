@@ -7,8 +7,7 @@
 //! инжектируемыми операциями — lib остаётся без знаний о TUI):
 //!
 //! - `TeeSmb`: list/get/create_dir/put/rename → стадии Queued → Download →
-//!   Separate → Upload → Rename; после успешного download запускает фоновый
-//!   расчёт огибающей (1 раз на файл, `envelope::wav_stereo_envelope`);
+//!   Separate → Upload → Rename; для одиночного WAV готовит волну заранее;
 //! - `TeeEngine`: `EngineEvent` → Progress(pct)/ModelProgress/FileFailed;
 //!   на входе батча вычисляет дубли (скачано, но не в worklist) → DUP;
 //!   после доработки файла пайплайном — кооперативная пауза (граница файлов).
@@ -43,7 +42,7 @@ use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
 
-use crate::envelope::wav_stereo_envelope;
+use crate::envelope::wav_stereo_rms;
 use crate::error::AppError;
 use crate::pipeline::{
     plan as plan_batch, summarize_with_dedup, BatchPlan, BatchResult, EngineEvent, EngineOps,
@@ -77,6 +76,8 @@ pub struct RunnerDeps {
 pub struct RunnerOptions {
     /// Исходная директория на шаре.
     pub remote_dir: PathBuf,
+    /// Точное имя выбранного локального файла внутри `remote_dir`.
+    pub only_file: Option<String>,
     /// Локальная рабочая директория.
     pub local_dir: PathBuf,
     /// Расширение стемов без точки (для resume-плана).
@@ -189,6 +190,13 @@ pub fn exit_code(result: &BatchResult) -> i32 {
     i32::from(result.failed > 0)
 }
 
+fn solo_plan(plan: &BatchPlan) -> bool {
+    plan.pending.len() == 1
+        && plan.skipped_converted.is_empty()
+        && plan.skipped_done.is_empty()
+        && plan.skipped_duplicate.is_empty()
+}
+
 async fn runner_loop(
     deps: RunnerDeps,
     opts: RunnerOptions,
@@ -219,10 +227,14 @@ async fn runner_loop(
             pending: vec![entry.clone()],
             ..BatchPlan::default()
         };
-        if let Ok((_, result)) =
-            run_once(&deps, &opts, &events, &ctrl, &runtime, Some(retry_plan)).await
-        {
-            merge_run(&mut merged, result);
+        match run_once(&deps, &opts, &events, &ctrl, &runtime, Some(retry_plan)).await {
+            Ok((_, result)) => merge_run(&mut merged, result),
+            Err(err) => {
+                let _ = events.send(AppEvent::RunFailed {
+                    error: err.to_string(),
+                });
+                return Err(err);
+            }
         }
     }
     Ok(merged)
@@ -244,23 +256,34 @@ async fn run_once(
     let (opts, events, ctrl, runtime) =
         (opts.clone(), events.clone(), ctrl.clone(), runtime.clone());
     let task = tokio::task::spawn_blocking(move || {
-        let smb_tee = TeeSmb {
+        let mut smb_tee = TeeSmb {
             inner: &*smb,
             remote_dir: opts.remote_dir.clone(),
             envelope_columns: opts.envelope_columns,
+            preload_wave: false,
             events: events.clone(),
             ctrl: ctrl.clone(),
             runtime: runtime.clone(),
             envelope_paths: RefCell::default(),
             downloaded: downloaded.clone(),
         };
+        // Между проверкой, запуском и повтором могли измениться файл и соседи.
         let plan = match initial_plan {
-            Some(plan) => plan,
-            None => {
-                let entries = smb_tee.list(&opts.remote_dir)?;
-                plan_batch(&entries, &smb_tee, &opts.remote_dir, &opts.stem_ext)?
+            Some(plan) if opts.only_file.is_none() => plan,
+            retry => {
+                let mut entries = smb_tee.list(&opts.remote_dir)?;
+                if let Some(name) = &opts.only_file {
+                    crate::pipeline::select_audio_file(&mut entries, name)?;
+                    crate::local_fs::check_single_input(&opts.remote_dir, &opts.local_dir, name)?;
+                }
+                match retry {
+                    Some(plan) => plan,
+                    None => plan_batch(&entries, &smb_tee, &opts.remote_dir, &opts.stem_ext)?,
+                }
             }
         };
+        // В очереди читаем только тот WAV, до которого дошёл движок.
+        smb_tee.preload_wave = solo_plan(&plan);
         if is_initial {
             // Retry-прогон таблицу не пересевает: строки уже в UI.
             let _ = events.send(AppEvent::RunStarted {
@@ -278,9 +301,7 @@ async fn run_once(
         }
         let engine_tee = TeeEngine {
             inner: &*engine,
-            events: events.clone(),
-            ctrl: ctrl.clone(),
-            downloaded: downloaded.clone(),
+            smb: &smb_tee,
         };
         // Download-прогресс: размеры pending-файлов с шары (SmbEntry.size) —
         // поллер сверяет их с ростом локальных файлов (см. download_poller_loop).
@@ -423,15 +444,16 @@ fn file_name_of(path: &str) -> &str {
 // --- tee-декораторы: pайплайн видит SmbOps/EngineOps, TUI — события ---------
 
 /// Декоратор SMB: стадии и исходы операций → `AppEvent`, кооперативный
-/// cancel до каждой операции, фоновая огибающая после успешного download.
+/// cancel до каждой операции, огибающая при скачивании или разделении.
 struct TeeSmb<'a> {
     inner: &'a dyn SmbOps,
     remote_dir: PathBuf,
     envelope_columns: usize,
+    preload_wave: bool,
     events: UnboundedSender<AppEvent>,
     ctrl: Arc<Ctrl>,
     runtime: tokio::runtime::Handle,
-    /// Guard «огибающая 1 раз на файл» (download в прогоне единственный).
+    /// Повторные события прогресса не должны снова читать файл.
     envelope_paths: RefCell<HashSet<PathBuf>>,
     downloaded: SharedDownloads,
 }
@@ -505,12 +527,18 @@ impl TeeSmb<'_> {
     /// Огибающая файла — фоновая задача (не блокирует пайплайн): чтение
     /// стриминговое, тяжёлое; при cancel/ошибке (файл мог быть удалён
     /// пайплайном) результат отбрасывается — UI рисует прогресс-бар.
-    fn spawn_envelope(&self, local: &Path) {
+    fn spawn_envelope(&self, local: &Path, pcm: &Path) {
         if self.envelope_columns == 0
+            || self.ctrl.cancelled()
             || !self.envelope_paths.borrow_mut().insert(local.to_path_buf())
         {
             return;
         }
+        // Временный PCM может исчезнуть сразу после возврата из события
+        // Decoded. Открываем сейчас, а читаем параллельно с разделением.
+        let Ok(file) = std::fs::File::open(pcm) else {
+            return;
+        };
         let (path, columns, events, ctrl) = (
             local.to_path_buf(),
             self.envelope_columns,
@@ -518,7 +546,7 @@ impl TeeSmb<'_> {
             self.ctrl.clone(),
         );
         self.runtime
-            .spawn_blocking(move || match wav_stereo_envelope(&path, columns) {
+            .spawn_blocking(move || match wav_stereo_rms(file, columns) {
                 Ok(envelope) if !ctrl.cancelled() => {
                     let _ = events.send(AppEvent::Envelope {
                         path,
@@ -561,7 +589,9 @@ impl SmbOps for TeeSmb<'_> {
                     .lock()
                     .expect("downloads lock")
                     .insert(local.to_string_lossy().into_owned(), name);
-                self.spawn_envelope(local);
+                if self.preload_wave && crate::engine::input::demuxer(local).is_none() {
+                    self.spawn_envelope(local, local);
+                }
             }
             Err(err) => self.report(AppEvent::FileFailed {
                 name,
@@ -576,6 +606,19 @@ impl SmbOps for TeeSmb<'_> {
         let owner = self.resolve_owner(remote.parent().unwrap_or(remote));
         self.forward_op("put", remote, owner, Stage::Upload, || {
             self.inner.put(local, remote)
+        })
+    }
+
+    fn stem_info(
+        &self,
+        path: &Path,
+        check: &dyn Fn() -> Result<(), AppError>,
+    ) -> Result<Option<(u32, u64)>, AppError> {
+        self.inner.stem_info(path, &|| {
+            if self.ctrl.cancelled() {
+                return Err(self.cancel_err("verify", path));
+            }
+            check()
         })
     }
 
@@ -646,9 +689,7 @@ impl SmbOps for TeeSmb<'_> {
 /// пауза на границе файлов (после доработки файла пайплайном).
 struct TeeEngine<'a> {
     inner: &'a dyn EngineOps,
-    events: UnboundedSender<AppEvent>,
-    ctrl: Arc<Ctrl>,
-    downloaded: SharedDownloads,
+    smb: &'a TeeSmb<'a>,
 }
 
 impl TeeEngine<'_> {
@@ -661,12 +702,11 @@ impl TeeEngine<'_> {
             .collect();
         let mut dup_names = Vec::new();
         {
-            let downloaded = self.downloaded.lock().expect("downloads lock");
+            let downloaded = self.smb.downloaded.lock().expect("downloads lock");
             for (local, name) in downloaded.iter() {
                 if !in_engine.contains(local) {
-                    let _ = self
-                        .events
-                        .send(AppEvent::FileDuplicate { name: name.clone() });
+                    self.smb
+                        .report(AppEvent::FileDuplicate { name: name.clone() });
                     dup_names.push(name.clone());
                 }
             }
@@ -674,9 +714,8 @@ impl TeeEngine<'_> {
         // Пачкой, после пер-файловых событий: UI помечает строки дублями
         // сразу — до старта separate (без «мёртвой» стадии download).
         if !dup_names.is_empty() {
-            let _ = self
-                .events
-                .send(AppEvent::DuplicatesKnown { names: dup_names });
+            self.smb
+                .report(AppEvent::DuplicatesKnown { names: dup_names });
         }
     }
 }
@@ -688,12 +727,14 @@ impl EngineOps for TeeEngine<'_> {
         output_dir: &Path,
         on_event: &mut dyn FnMut(EngineEvent),
     ) -> Result<(), AppError> {
-        if self.ctrl.cancelled() {
+        let events = &self.smb.events;
+        let ctrl = &self.smb.ctrl;
+        if ctrl.cancelled() {
             // Батч не стартует: все его файлы получают отказ с текстом отмены
             // (пайплайн проставит их Failed и сам — события для UI).
             for file in files {
                 let path = file.to_string_lossy();
-                let _ = self.events.send(AppEvent::FileFailed {
+                let _ = events.send(AppEvent::FileFailed {
                     name: file_name_of(&path).to_string(),
                     error: CANCELLED.to_string(),
                 });
@@ -705,8 +746,6 @@ impl EngineOps for TeeEngine<'_> {
             });
         }
         self.report_duplicates(files);
-        let events = &self.events;
-        let ctrl = &self.ctrl;
         let mut tee = |event: EngineEvent| {
             // Граница файла определяется до передачи события пайплайну
             // (доработка файла — upload/rename — тоже входит в «файл»).
@@ -715,6 +754,7 @@ impl EngineOps for TeeEngine<'_> {
                 EngineEvent::FileDone { .. } | EngineEvent::FileError { .. }
             );
             match &event {
+                EngineEvent::Decoded { file, pcm } => self.smb.spawn_envelope(file, pcm),
                 EngineEvent::Progress {
                     file,
                     stage,
@@ -723,6 +763,11 @@ impl EngineOps for TeeEngine<'_> {
                 } => {
                     let name = file_name_of(file).to_string();
                     let event = if stage == "separate" {
+                        let path = Path::new(file);
+                        // Для сжатых входов ждём Decoded с путём к временному PCM.
+                        if !self.smb.preload_wave && crate::engine::input::demuxer(path).is_none() {
+                            self.smb.spawn_envelope(path, path);
+                        }
                         AppEvent::FileProgress {
                             name,
                             stage: Stage::Separate,
@@ -800,6 +845,7 @@ mod tests {
     fn opts(local_dir: &Path, envelope_columns: usize) -> RunnerOptions {
         RunnerOptions {
             remote_dir: PathBuf::from("/nas"),
+            only_file: None,
             local_dir: local_dir.to_path_buf(),
             stem_ext: EXT.to_string(),
             dedup: true,
@@ -1455,6 +1501,53 @@ mod tests {
     // --- retry ---------------------------------------------------------------------
 
     #[tokio::test]
+    async fn single_file_retry_and_cleanup_leave_neighbours_alone() {
+        use std::fs;
+        let root = crate::local_fs::StagedDir::new(&std::env::temp_dir()).unwrap();
+        let input = root.path();
+        let work = input.join("work");
+        let name = "Выбор ｜ 1.m4a";
+        let neighbours = ["copy.wav", "copy.mp3", "CONVERTED_other.flac"];
+        for file in neighbours.into_iter().chain([name]) {
+            fs::write(input.join(file), file).unwrap();
+        }
+        let engine =
+            Arc::new(MockEngine::new(engine_events(&work, &[name])).failing_file_once(name));
+        let deps = RunnerDeps {
+            smb: Arc::new(crate::local_fs::LocalFs),
+            engine: engine.clone(),
+        };
+        let options = RunnerOptions {
+            remote_dir: input.to_owned(),
+            only_file: Some(name.into()),
+            ..opts(&work, 0)
+        };
+        let (tx, mut rx) = unbounded_channel();
+        let handle = spawn(deps, options, tx);
+        let events = collect(&mut rx, 1).await;
+        assert!(events.iter().any(|e| matches!(e, AppEvent::RunStarted { plan } if plan.pending == [name] && plan.skipped_converted.is_empty())));
+        assert!(has_failed(&events, name, "first attempt"));
+        handle.request_retry("copy.wav");
+        handle.request_retry(name);
+        collect(&mut rx, 1).await;
+        handle.shutdown();
+        let result = handle.finish().await.unwrap();
+        assert_eq!((result.ok, result.failed), (1, 0));
+        assert!(result.dedup.pairs.is_empty());
+        assert_eq!(engine.called_batches(), vec![vec![work.join(name)]; 2]);
+        assert_eq!(
+            fs::read_to_string(input.join(format!("CONVERTED_{name}"))).unwrap(),
+            name
+        );
+        assert!(!work.join(name).exists());
+        assert_eq!(fs::read_dir(input.join("Выбор ｜ 1")).unwrap().count(), 6);
+        for file in neighbours {
+            assert_eq!(fs::read_to_string(input.join(file)).unwrap(), file);
+            assert!(!work.join(file).exists());
+        }
+    }
+
+    #[tokio::test]
     async fn retry_failed_file_reruns_only_it_and_merges() {
         let dir = temp_dir("retry");
         let rig = Rig {
@@ -1569,6 +1662,37 @@ mod tests {
     // --- огибающая --------------------------------------------------------------------
 
     #[tokio::test]
+    async fn queue_computes_waveform_only_for_files_entering_separation() {
+        let dir = temp_dir("queue_wave");
+        let pcm = wav_fix::encode_wav(96_000, 16, 2, &[0.01; 4096]);
+        let smb = MockSmb::new()
+            .with_dir("/nas", &["a.wav", "b.wav"])
+            .with_body("/nas/a.wav", pcm.clone())
+            .with_body("/nas/b.wav", pcm);
+        let rig = Rig {
+            smb: Arc::new(smb),
+            engine: Arc::new(MockEngine::new(vec![
+                progress_event(&dir, "b.wav", 1.),
+                progress_event(&dir, "b.wav", 2.),
+            ])),
+            opts: RunnerOptions {
+                dedup: false,
+                ..opts(&dir, 8)
+            },
+        };
+        let (events, _) = run_full(&rig).await;
+        let paths: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                AppEvent::Envelope { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(paths, [dir.join("b.wav")]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn envelope_computed_exactly_once_after_download() {
         let dir = temp_dir("envelope");
         let rate = 8_000_u32;
@@ -1592,6 +1716,7 @@ mod tests {
             inner: &*smb,
             remote_dir: PathBuf::from("/nas"),
             envelope_columns: 8,
+            preload_wave: true,
             events: tx.clone(),
             ctrl: ctrl.clone(),
             runtime: tokio::runtime::Handle::current(),
@@ -1659,8 +1784,11 @@ mod tests {
             "моно-файл — оба канала одинаковы"
         );
         assert!(
-            envelope.left.iter().all(|p| *p > 0.55 && *p <= 0.65),
-            "пик колонки ≈ амплитуде: {:?}",
+            envelope
+                .left
+                .iter()
+                .all(|p| (p - 0.6 / 2.0_f32.sqrt()).abs() < 0.01),
+            "RMS синусоиды ≈ амплитуда / √2: {:?}",
             envelope.left
         );
     }

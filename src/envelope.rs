@@ -5,7 +5,8 @@
 //! блок чтения (~сотни КБ) и результат O(columns). Пик колонки канала —
 //! max |сэмпл| этого канала по фреймам колонки; нормировка обеспечивается
 //! декодом PCM (−1..1 полной шкалы), дополнительной перенормировки нет:
-//! высота колонки отражает абсолютную громкость файла.
+//! высота колонки отражает абсолютную громкость файла. Для TUI отдельно
+//! считаем RMS: одиночный пик не закрашивает весь фрагмент длинной записи.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -19,7 +20,7 @@ const READ_BLOCK_SECS: u64 = 1;
 /// Ошибка вычисления огибающей.
 #[derive(Debug, thiserror::Error)]
 pub enum EnvelopeError {
-    /// Файл не PCM WAV (не RIFF/WAVE, нет `data`, float-формат, 8 бит…).
+    /// Нет поддерживаемого аудиопотока WAV.
     #[error("not a PCM WAV file")]
     NotPcm,
     /// Ошибка чтения файла (открытие, обрыв данных, seek).
@@ -27,7 +28,7 @@ pub enum EnvelopeError {
     Io(#[from] std::io::Error),
 }
 
-/// Огибающая пиков по каналам: `columns` значений 0..1 на канал.
+/// Огибающая по каналам: `columns` значений 0..1 на канал (пики или RMS).
 ///
 /// Стерео-карта TUI («в зеркале», решение владельца 2026-10-14): `left`
 /// рисуется вверх от центра карты, `right` — вниз. Моно-файл (парсер
@@ -35,9 +36,9 @@ pub enum EnvelopeError {
 /// канал является и L, и R, «пустой» половины карты нет.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StereoEnvelope {
-    /// Пики левого канала.
+    /// Уровни левого канала.
     pub left: Vec<f32>,
-    /// Пики правого канала.
+    /// Уровни правого канала.
     pub right: Vec<f32>,
 }
 
@@ -58,15 +59,51 @@ pub fn stereo_envelope_from_reader<R: Read + Seek>(
     reader: &mut R,
     columns: usize,
 ) -> Result<StereoEnvelope, EnvelopeError> {
-    if columns == 0 {
-        return Ok(StereoEnvelope::default());
-    }
-    let Some(info) = parse_wav(reader) else {
-        return Err(EnvelopeError::NotPcm);
-    };
     let mut envelope = StereoEnvelope {
         left: vec![0.0_f32; columns],
         right: vec![0.0_f32; columns],
+    };
+    visit_frames(reader, columns, |i, l, r| {
+        envelope.left[i] = envelope.left[i].max(l.abs());
+        envelope.right[i] = envelope.right[i].max(r.abs());
+    })?;
+    Ok(envelope)
+}
+
+/// Среднеквадратичные уровни для индикатора. Суммы в f64 сохраняют
+/// точность даже для многочасовых файлов; память зависит от ширины карты.
+pub(crate) fn wav_stereo_rms(
+    mut file: File,
+    columns: usize,
+) -> Result<StereoEnvelope, EnvelopeError> {
+    let mut bins = vec![(0.0_f64, 0.0_f64, 0_u64); columns];
+    visit_frames(&mut file, columns, |i, l, r| {
+        let (left, right, count) = &mut bins[i];
+        *left += f64::from(l).powi(2);
+        *right += f64::from(r).powi(2);
+        *count += 1;
+    })?;
+    let (left, right) = bins
+        .into_iter()
+        .map(|(l, r, count)| {
+            let n = count.max(1) as f64;
+            ((l / n).sqrt() as f32, (r / n).sqrt() as f32)
+        })
+        .unzip();
+    Ok(StereoEnvelope { left, right })
+}
+
+fn visit_frames<R: Read + Seek>(
+    reader: &mut R,
+    columns: usize,
+    mut visit: impl FnMut(usize, f32, f32),
+) -> Result<(), EnvelopeError> {
+    if columns == 0 {
+        return Ok(());
+    }
+    let Some(info) = parse_wav(reader) else {
+        // В режиме Авто декодер сохраняет пики в float32 до нормализации.
+        return visit_float_frames(reader, columns, visit);
     };
     let channels = usize::from(info.channels);
     reader.seek(SeekFrom::Start(info.data_offset))?;
@@ -87,19 +124,47 @@ pub fn stereo_envelope_from_reader<R: Read + Seek>(
         // фреймов по колонкам (остаток не сбивается в конец).
         for chunk in samples.chunks(channels) {
             let column = frame * columns as u64 / info.frames;
-            let l_peak = chunk.first().map(|s| s.abs()).unwrap_or_default();
-            let index = column as usize;
-            envelope.left[index] = envelope.left[index].max(l_peak);
-            let r_peak = if channels == 1 {
-                l_peak
-            } else {
-                chunk.get(1).map(|s| s.abs()).unwrap_or_default()
-            };
-            envelope.right[index] = envelope.right[index].max(r_peak);
+            visit(
+                column as usize,
+                chunk[0],
+                chunk.get(1).copied().unwrap_or(chunk[0]),
+            );
             frame += 1;
         }
     }
-    Ok(envelope)
+    Ok(())
+}
+
+fn visit_float_frames<R: Read + Seek>(
+    reader: &mut R,
+    columns: usize,
+    mut visit: impl FnMut(usize, f32, f32),
+) -> Result<(), EnvelopeError> {
+    reader.rewind()?;
+    let mut wav = hound::WavReader::new(std::io::BufReader::new(reader))
+        .map_err(|_| EnvelopeError::NotPcm)?;
+    let spec = wav.spec();
+    if spec.sample_format != hound::SampleFormat::Float
+        || !matches!(spec.channels, 1 | 2)
+        || wav.duration() == 0
+    {
+        return Err(EnvelopeError::NotPcm);
+    }
+    let frames = u64::from(wav.duration());
+    let mut samples = wav.samples::<f32>();
+    let mut next = || {
+        samples
+            .next()
+            .and_then(Result::ok)
+            .filter(|s| s.is_finite())
+            .ok_or(EnvelopeError::NotPcm)
+    };
+    for i in 0..frames {
+        let left = next()?;
+        let right = if spec.channels == 2 { next()? } else { left };
+        visit((i * columns as u64 / frames) as usize, left, right);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -123,6 +188,23 @@ mod tests {
     /// Пик колонки с допуском на шум квантования 16 бит (~3e-5).
     fn assert_close(actual: f32, expected: f32) {
         assert!((actual - expected).abs() < 1e-3, "{actual} vs {expected}");
+    }
+
+    #[test]
+    fn rms_preserves_dynamics_when_peaks_are_identical() {
+        let dir = crate::local_fs::StagedDir::new(&std::env::temp_dir()).unwrap();
+        let file = dir.path().join("levels.wav");
+        let mut samples = vec![0.0; 32000];
+        samples[0] = 0.9;
+        samples[16000..].as_chunks_mut::<2>().0.fill([0.9, -0.3]);
+        std::fs::write(&file, wav_fix::encode_wav(8000, 16, 2, &samples)).unwrap();
+        let peaks = wav_stereo_envelope(&file, 2).unwrap();
+        assert_eq!(peaks.left[0], peaks.left[1]);
+        let rms = wav_stereo_rms(File::open(&file).unwrap(), 2).unwrap();
+        assert_close(rms.left[0], 0.9 / 8000_f32.sqrt());
+        assert_close(rms.left[1], 0.9);
+        assert_close(rms.right[0], 0.0);
+        assert_close(rms.right[1], 0.3);
     }
 
     #[test]

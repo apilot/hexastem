@@ -1,7 +1,8 @@
-//! hexastem — SMB batch stem-separation pipeline.
+//! Separate WAV, M4A, MP3 and FLAC recordings into six 24-bit FLAC stems.
 //!
-//! Пайплайн: скан SMB-директории → download → separation → upload стемов
-//! → rename `CONVERTED_*` → отчёт. Инференс — нативный движок (ONNX) в Rust.
+//! The CLI and terminal UI share a batch pipeline for local files and SMB shares.
+//! Inference uses BS-Roformer SW through ONNX Runtime on CUDA or CPU.
+//! See the [README](https://github.com/apilot/hexastem#quick-start) for setup.
 
 pub mod config;
 pub mod dedup;

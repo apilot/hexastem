@@ -87,6 +87,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 fn opts(local_dir: &Path, remote_dir: &Path) -> RunnerOptions {
     RunnerOptions {
         remote_dir: remote_dir.to_path_buf(),
+        only_file: None,
         local_dir: local_dir.to_path_buf(),
         stem_ext: EXT.to_string(),
         dedup: true,
@@ -131,8 +132,6 @@ fn start_from_popup(app: &mut App, remote: &Path, local: &Path) -> RunSpec {
         ..TuiSettings::default()
     });
 
-    app.handle(&key(KeyCode::Tab)); // Host → Share
-    app.handle(&key(KeyCode::Tab)); // Share → RemoteDir
     let remote_text = remote.display().to_string();
     app.handle(&AppEvent::Paste {
         text: format!("{remote_text}\n"),
@@ -523,6 +522,7 @@ async fn e2e_popup_to_finished_with_summary_dedup_log_and_gpu() {
             spec: spec.clone(),
             error: None,
             wav_count,
+            single_file: false,
         },
     );
     assert_eq!(
@@ -532,7 +532,7 @@ async fn e2e_popup_to_finished_with_summary_dedup_log_and_gpu() {
     );
     app.handle(&key(KeyCode::Enter)); // подтверждение старта после показа факта
     assert_eq!(app.state(), State::Running);
-    assert_eq!(app.take_confirmed_start().as_ref(), Some(&spec));
+    assert_eq!(app.take_confirmed_start(), Some((spec, false)));
 
     // GPU-поллер (мок-вывод nvidia-smi) → шапка.
     assert!(
@@ -580,7 +580,7 @@ async fn e2e_popup_to_finished_with_summary_dedup_log_and_gpu() {
     // бар + VRAM; имя в кадр не выводится — см. widgets::gpu_spans).
     let text = render(&app);
     assert!(
-        text.contains("ГОТ 3 · ОШБ 1 · ДУБЛ 1 · ПРОП 0"),
+        text.contains("✓ Готово 3 · ✗ Ошибка 1 · ≈ Дубль 1 · ─ Пропущен 0"),
         "сводка: {text}"
     );
     assert!(text.contains("2.1/24.0GiB"), "VRAM из nvidia-smi в шапке");
@@ -647,10 +647,8 @@ async fn e2e_retry_after_engine_failure_via_ui_makes_batch_clean() {
     assert_eq!(app.state(), State::Finished);
     assert_eq!(app.outcome().map(|outcome| outcome.failed), Some(1));
 
-    // Мышью выбираем строку b.wav (вторая строка таблицы; контент начинается
-    // со строки 16 — статус-зона теперь всегда крупная: 40% от 30 = 12 рядов)
-    // и жмём `r`.
-    handle_mouse(&mut app, click_up(10, 19), SCREEN);
+    // В итогах нет заставки: первая строка на y=7, вторая на y=8.
+    handle_mouse(&mut app, click_up(10, 8), SCREEN);
     assert_eq!(
         app.selected_file().map(|file| file.name.as_str()),
         Some("b.wav")
@@ -677,7 +675,10 @@ async fn e2e_retry_after_engine_failure_via_ui_makes_batch_clean() {
     // Итог в App — ПОСЛЕДНИЙ батч (только b), а не объединённая серия.
     assert_eq!(app.outcome().map(|outcome| outcome.ok), Some(1));
     let text = render(&app);
-    assert!(text.contains("ГОТ 2 · ОШБ 0 · ДУБЛ 0 · ПРОП 0"), "{text}");
+    assert!(
+        text.contains("✓ Готово 2 · ✗ Ошибка 0 · ≈ Дубль 0 · ─ Пропущен 0"),
+        "{text}"
+    );
 
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -744,7 +745,10 @@ async fn e2e_cancel_confirmed_through_quit_dialog_fails_run() {
         .is_some_and(|error| error.contains("cancelled"))));
     assert_eq!(app.state(), State::Finished);
     let text = render(&app);
-    assert!(text.contains("ГОТ 0 · ОШБ 2 · ДУБЛ 0 · ПРОП 0"), "{text}");
+    assert!(
+        text.contains("✓ Готово 0 · ✗ Ошибка 2 · ≈ Дубль 0 · ─ Пропущен 0"),
+        "{text}"
+    );
 
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -842,11 +846,17 @@ async fn e2e_second_run_skips_converted_duplicate_and_fully_stemmed() {
     assert_eq!(app.files().len(), 4);
     assert_eq!(app.state(), State::Finished);
     let text = render(&app);
-    assert!(text.contains("ГОТ 1 · ОШБ 0 · ДУБЛ 1 · ПРОП 2"), "{text}");
-    assert!(text.contains("ПРОП"));
     assert!(
-        text.contains("дубль"),
-        "prefix-дубль сеется DUP-строкой: {text}"
+        text.contains("✓ Готово 1 · ✗ Ошибка 0 · ≈ Дубль 1 · ─ Пропущен 2"),
+        "{text}"
+    );
+    assert!(text.contains("─ Пропущен"));
+    assert!(
+        text.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .contains("≈ Дубль DUPLICATE_d.wav"),
+        "статус дубля стоит рядом с именем файла: {text}"
     );
     assert!(text.contains("fresh.wav"));
     assert!(text.contains("CONVERTED_ok.wav"));
@@ -878,6 +888,7 @@ async fn e2e_validation_rejects_missing_remote_dir_and_stays_in_popup() {
             spec,
             error: Some(error),
             wav_count: 0,
+            single_file: false,
         },
     );
     assert_eq!(app.state(), State::Config, "прогон не стартовал");
@@ -938,12 +949,10 @@ fn e2e_empty_working_dir_is_red_then_validated_start_works() {
         ..TuiSettings::default()
     });
 
-    // Исходная папка заполнена, рабочая пуста; Enter — быстрые проверки.
-    app.handle(&key(KeyCode::Tab)); // Host → Share
-    app.handle(&key(KeyCode::Tab)); // Share → RemoteDir
-    app.handle(&AppEvent::Paste {
-        text: base.display().to_string(),
-    });
+    // Ручной ввод: при переносе существующей папки TUI сам предложит рабочую.
+    for ch in base.to_string_lossy().chars() {
+        app.handle(&key(KeyCode::Char(ch)));
+    }
     app.handle(&key(KeyCode::Enter));
 
     assert!(
@@ -961,9 +970,8 @@ fn e2e_empty_working_dir_is_red_then_validated_start_works() {
         !text.contains("Хост:*"),
         "локальный режим: хост не обязателен: {text}"
     );
-    // Лейбл «Рабочая папка:*» красный: попап 68×13 в центре 140×30 —
-    // inner.x = 37, строки полей с inner.y = 9, рабочая папка — 4-я (y=12).
-    let label = terminal.backend().buffer()[(37, 12)].clone();
+    // Заголовок пути расположен над значением, включая режим без иконок.
+    let label = terminal.backend().buffer()[(28, 10)].clone();
     assert_eq!(
         label.fg,
         ratatui::style::Color::Red,
@@ -992,18 +1000,19 @@ fn e2e_empty_working_dir_is_red_then_validated_start_works() {
             spec: spec.clone(),
             error: None,
             wav_count: 1,
+            single_file: false,
         },
     );
     let text = render(&app);
     assert!(text.contains("✓ директория доступна"), "статус √: {text}");
     app.handle(&key(KeyCode::Enter));
     assert_eq!(app.state(), State::Running, "старт после √");
-    assert_eq!(app.take_confirmed_start().as_ref(), Some(&spec));
+    assert_eq!(app.take_confirmed_start(), Some((spec, false)));
 
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// Стабильный лэйаут: в Idle рамка «Текущий файл» стоит ровно на тех же
+/// Стабильный лэйаут: в Idle рамка заставки стоит ровно на тех же
 /// координатах, где при прогоне индикатор и карта огибающей; рамка затенена.
 #[test]
 fn e2e_idle_status_zone_reserved_at_running_coordinates() {
@@ -1033,11 +1042,9 @@ fn e2e_idle_status_zone_reserved_at_running_coordinates() {
         "рамка затенена (dim)"
     );
     let text = buffer_text_of(&terminal);
-    assert!(text.contains("Текущий файл"), "заголовок зоны: {text}");
-    assert!(
-        text.contains("ожидание прогона"),
-        "подсказка простоя: {text}"
-    );
+    assert!(text.contains("Перетащите файл или папку · WAV, M4A, MP3, FLAC"));
+    assert!(text.contains("Настроить запуск"));
+    assert_eq!(at(40, status.y + status.height / 2), "█");
 }
 
 // --- сценарий 6: native-движок (нативные события протокола) -------------------
@@ -1088,7 +1095,7 @@ async fn e2e_native_engine_events_drive_header_stems_and_clean_run() {
         "счётчик стемов по native-FileDone: {text}"
     );
     assert!(
-        text.contains("ГОТ 1 · ОШБ 0 · ДУБЛ 0 · ПРОП 0"),
+        text.contains("✓ Готово 1 · ✗ Ошибка 0 · ≈ Дубль 0 · ─ Пропущен 0"),
         "сводка: {text}"
     );
 
@@ -1131,10 +1138,10 @@ fn e2e_devices_tab_autoscan_rescan_and_recommendation() {
         "старой строки быть не должно"
     );
     assert!(text.contains("Рекомендация: CUDA + fp32"), "{text}");
-    assert!(text.contains("r — пересканировать устройства"));
+    assert!(text.contains("r  Обновить"));
     // Системных библиотек достаточно для показа «есть (системные)», но
     // полный манифест hexastem отсутствует — подсказка установки остаётся.
-    assert!(text.contains("i — установить CUDA-библиотеки"));
+    assert!(text.contains("i  Установить CUDA"));
 
     // Повторный вход не пересканирует (данные уже есть)...
     app.handle(&key(KeyCode::Char('1')));
@@ -1159,6 +1166,7 @@ fn e2e_devices_tab_autoscan_rescan_and_recommendation() {
 /// библиотек нет (манифест-путь НЕ трогаем — состояние живёт в снапшоте).
 fn device_snapshot_fixture() -> hexastem::tui::devices::DeviceSnapshot {
     hexastem::tui::devices::DeviceSnapshot {
+        cards: vec![],
         cpu: hexastem::tui::devices::CpuInfo {
             model: Some("Mock Ryzen 9".into()),
             cores: 16,
@@ -1253,7 +1261,27 @@ fn e2e_install_popup_decline_leaves_panel_unchanged() {
         text.contains("Потребуется сеть"),
         "сеть — в абзаце дисклеймера"
     );
-    assert!(text.contains("Enter — установить · Esc — отмена"));
+    assert!(text.contains("Enter  Установить") && text.contains("Esc  Отмена"));
+
+    // На минимальном экране все четыре компонента, предупреждение и кнопки
+    // должны помещаться без фоновых подсказок вкладки «Устройства».
+    let mut compact = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    compact
+        .draw(|frame| draw(frame, &app, &TERMINAL_DEFAULT))
+        .unwrap();
+    let text = buffer_text_of(&compact);
+    for label in [
+        "cudart",
+        "cublas",
+        "curand",
+        "cudnn",
+        "Потребуется сеть",
+        "Enter  Установить",
+        "Esc  Отмена",
+    ] {
+        assert!(text.contains(label), "{label}: {text}");
+    }
+    assert!(!text.contains("i  Установить CUDA"));
 
     // Esc — отказ: фаза Idle, панель ровно та же, что до попапа.
     app.handle(&key(KeyCode::Esc));
@@ -1394,7 +1422,7 @@ fn e2e_install_done_shows_notice_then_installed_manifest_state() {
         "зелёная строка из манифеста: {text}"
     );
     assert!(
-        !text.contains("i — установить"),
+        !text.contains("i  Установить"),
         "полный набор — предложения нет"
     );
 }
@@ -1418,5 +1446,5 @@ fn e2e_install_key_without_gpu_is_unavailable() {
     assert_eq!(*app.install_phase(), hexastem::tui::app::InstallPhase::Idle);
     assert!(!app.take_install_plan_request());
     assert_eq!(render(&app), before, "панель не изменилась");
-    assert!(!before.contains("i — установить"), "подсказки нет без GPU");
+    assert!(!before.contains("i  Установить"), "подсказки нет без GPU");
 }

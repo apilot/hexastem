@@ -34,6 +34,12 @@ pub struct SmbEntry {
 }
 
 impl SmbEntry {
+    /// Общий фильтр для локальной папки, SMB и проверки в TUI.
+    pub fn is_audio(&self) -> bool {
+        !self.is_dir
+            && (self.is_wav() || crate::engine::input::demuxer(Path::new(&self.name)).is_some())
+    }
+
     /// .wav-файл (регистр расширения не важен; имя без точки — не .wav).
     pub fn is_wav(&self) -> bool {
         !self.is_dir
@@ -83,9 +89,13 @@ impl SmbClient {
 
     /// Содержимое директории на шаре (файлы и директории, `.`/`..` отброшены).
     pub fn list(&self, dir: &Path) -> Result<Vec<SmbEntry>, AppError> {
-        let smb_command = list_command(dir)?;
-        let stdout = self.run("list", dir, &smb_command)?;
-        Ok(parse_ls(&stdout))
+        self.listing(dir).map(|stdout| parse_ls(&stdout))
+    }
+
+    fn listing(&self, dir: &Path) -> Result<String, AppError> {
+        // `cd missing; ls` возвращает код 0 и листинг корня шары. С -D
+        // клиент остановится при ошибке перехода, не выполняя ls.
+        self.run_in("list", dir, Some(dir), "ls")
     }
 
     /// Только .wav-файлы директории (регистр расширения не важен).
@@ -110,43 +120,225 @@ impl SmbClient {
         self.run("get", remote, &smb_command).map(|_| ())
     }
 
+    /// Исходник в рабочей папке не должен быть укорочен при повторе.
+    /// Повторное чтение с NAS необходимо: совпадения размеров недостаточно.
+    pub(crate) fn download_input(&self, remote: &Path, local: &Path) -> Result<(), AppError> {
+        use std::os::unix::fs::MetadataExt;
+        let parent = remote.parent().unwrap_or_else(|| Path::new("."));
+        let name = file_name_str(remote)?;
+        let size = self
+            .list(parent)?
+            .into_iter()
+            .find(|e| !e.is_dir && e.name == name)
+            .ok_or_else(|| AppError::Pipeline(format!("SMB: не найден исходник `{name}`")))?
+            .size;
+        let work = local
+            .parent()
+            .ok_or_else(|| AppError::Pipeline("нет рабочего каталога".into()))?;
+        std::fs::create_dir_all(work).map_err(|source| AppError::Io {
+            path: work.into(),
+            source,
+        })?;
+        match std::fs::File::create_new(local) {
+            Ok(_) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = local.symlink_metadata().map_err(|source| AppError::Io {
+                    path: local.into(),
+                    source,
+                })?;
+                if !meta.is_file() || meta.nlink() != 1 || meta.len() != size {
+                    return Err(AppError::Config(format!(
+                        "В рабочей папке уже есть другой файл: {name}"
+                    )));
+                }
+                return self.verify_transfer(local, remote, work);
+            }
+            Err(source) => {
+                return Err(AppError::Io {
+                    path: local.into(),
+                    source,
+                })
+            }
+        }
+        let result = self.get(remote, local).and_then(|()| {
+            if local
+                .metadata()
+                .map_err(|source| AppError::Io {
+                    path: local.into(),
+                    source,
+                })?
+                .len()
+                != size
+            {
+                return Err(AppError::Pipeline(format!(
+                    "SMB: неполная загрузка `{name}`"
+                )));
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            let _ = std::fs::remove_file(local);
+        }
+        result
+    }
+
     /// Заливает локальный файл на шару.
     pub fn put(&self, local: &Path, remote: &Path) -> Result<(), AppError> {
         let smb_command = put_command(local, remote)?;
         self.run("put", remote, &smb_command).map(|_| ())
     }
 
-    /// Создаёт директорию на шаре, обходя mangle длинных имён на FAT-шарах:
-    /// `mkdir` длинного имени сохраняет его в 8.3-виде, после чего `cd`/`ls`
-    /// по длинному имени дают `NT_STATUS_OBJECT_NAME_NOT_FOUND` и ломают
-    /// resume. Проверенный обход (утверждён владельцем 2026-10-13): сначала
-    /// `mkdir` короткого 8.3-safe имени `as_xxxxxxxx`, затем rename в
-    /// финальное длинное — такое имя хранится и резолвится.
-    /// Идемпотентно: существующий финал → Ok; `COLLISION` на mkdir (хвост
-    /// упавшего прогона — temp уже есть) и на rename (финал уже создан
-    /// повтором/гонкой) — тоже Ok. Нужен потому, что `put` промежуточные
-    /// директории не создаёт (на реальном NAS заливка в несуществующую
-    /// директорию падает с `NT_STATUS_OBJECT_PATH_NOT_FOUND`).
-    pub fn create_dir(&self, remote: &Path) -> Result<(), AppError> {
-        if self.remote_exists(remote)? {
-            return Ok(());
-        }
-        let parent = remote
+    /// Сначала сверяем уже существующие стемы. Недостающие передаём под
+    /// временными именами: оборванный put никогда не виден как готовый FLAC.
+    pub(crate) fn put_verified_stems(
+        &self,
+        uploads: &[(PathBuf, PathBuf)],
+        check: &dyn Fn() -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        let Some((first, target)) = uploads.first() else {
+            return Err(AppError::Pipeline("нет стемов".into()));
+        };
+        let dir = target
             .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new(""));
-        let temp = parent.join(as_temp_name(remote)?);
-        match self.run("mkdir", remote, &mkdir_command(&temp)?) {
-            // Хвост упавшего прогона (temp существует) — не ошибка, rename ниже.
-            Err(err) if !is_object_name_collision(&err) => return Err(err),
-            _ => {}
+            .ok_or_else(|| AppError::Pipeline("нет каталога стемов".into()))?;
+        let work = first
+            .parent()
+            .ok_or_else(|| AppError::Pipeline("нет рабочего каталога".into()))?;
+        check()?;
+        let listing = self.ensure_dir(dir)?;
+        let entries = parse_ls(&listing);
+        let mut missing = Vec::new();
+        let mut needed = 0u64;
+        for (local, remote) in uploads {
+            check()?;
+            if remote.parent() != Some(dir) {
+                return Err(AppError::Pipeline("стемы в разных каталогах".into()));
+            }
+            let name = file_name_str(remote)?;
+            let size = local
+                .metadata()
+                .map_err(|source| AppError::Io {
+                    path: local.clone(),
+                    source,
+                })?
+                .len();
+            if let Some(entry) = entries.iter().find(|e| e.name.eq_ignore_ascii_case(&name)) {
+                if entry.is_dir || entry.size != size {
+                    return Err(AppError::Pipeline(format!(
+                        "`{}`: конфликт SMB, замена запрещена",
+                        remote.display()
+                    )));
+                }
+                self.verify_transfer(local, &dir.join(&entry.name), work)?;
+            } else {
+                missing.push((local, remote));
+                needed = needed.saturating_add(size);
+            }
         }
-        match self.raw_rename(&temp, remote) {
-            Ok(_) => Ok(()),
-            // Финал уже существует — цель достигнута.
-            Err(err) if is_object_name_collision(&err) => Ok(()),
-            Err(err) => Err(err),
+        if let Some(free) = free_bytes(&listing) {
+            crate::local_fs::check_space(dir, needed, free)?;
         }
+        for (local, remote) in missing {
+            check()?;
+            // Случайное короткое имя (FAT 8.3), без расширения FLAC.
+            use std::hash::{BuildHasher, RandomState};
+            let id = RandomState::new().hash_one(remote) as u32;
+            let temp = dir.join(format!("{id:08x}.tmp"));
+            if self.remote_exists(&temp)? {
+                return Err(AppError::Pipeline("временный путь SMB занят".into()));
+            }
+            self.put(local, &temp)?;
+            check()?;
+            self.verify_transfer(local, &temp, work)?;
+            check()?;
+            self.rename(&temp, remote)?;
+        }
+        // Повторно проверяем финальные имена после всех сетевых операций.
+        check()?;
+        let published = self.list(dir)?;
+        for (local, remote) in uploads {
+            let name = file_name_str(remote)?;
+            let size = local
+                .metadata()
+                .map_err(|source| AppError::Io {
+                    path: local.clone(),
+                    source,
+                })?
+                .len();
+            if !published.iter().any(|entry| {
+                !entry.is_dir && entry.name.eq_ignore_ascii_case(&name) && entry.size == size
+            }) {
+                return Err(AppError::Pipeline(format!(
+                    "SMB `{}`: стем отсутствует или изменён",
+                    remote.display()
+                )));
+            }
+        }
+        check()
+    }
+
+    fn verify_transfer(&self, local: &Path, remote: &Path, work: &Path) -> Result<(), AppError> {
+        let size = local
+            .metadata()
+            .map_err(|source| AppError::Io {
+                path: local.into(),
+                source,
+            })?
+            .len();
+        crate::local_fs::check_space(work, size, crate::local_fs::available_bytes(work)?)?;
+        let scratch = crate::local_fs::StagedDir::new(work)?;
+        let copy = scratch.path().join("readback");
+        self.get(remote, &copy)?;
+        crate::local_fs::verify_existing(local, &copy)
+            .map(|_| ())
+            .map_err(|_| {
+                AppError::Pipeline(format!(
+                    "SMB `{}`: данные не совпадают с `{}`, замена запрещена",
+                    remote.display(),
+                    file_name_str(local).unwrap_or_default()
+                ))
+            })
+    }
+
+    /// Создаёт каталог рядом с исходником и проверяет доступ по итоговому имени.
+    pub fn create_dir(&self, remote: &Path) -> Result<(), AppError> {
+        self.ensure_dir(remote).map(|_| ())
+    }
+
+    fn mkdir(&self, remote: &Path) -> Result<(), AppError> {
+        let command = format!("mkdir {}", quote(&file_name_str(remote)?));
+        self.run_in("mkdir", remote, remote.parent(), &command)
+            .map(|_| ())
+    }
+
+    /// Возвращаем именно листинг каталога стемов, в том числе после гонки mkdir.
+    fn ensure_dir(&self, remote: &Path) -> Result<String, AppError> {
+        if self.remote_exists(remote)? {
+            return self.listing(remote);
+        }
+        match self.mkdir(remote) {
+            Err(err) if is_object_name_collision(&err) => return self.listing(remote),
+            Err(err) => return Err(err),
+            Ok(()) => {}
+        }
+        match self.listing(remote) {
+            Err(AppError::Smb { message, .. })
+                if message.starts_with("NT_STATUS_OBJECT_NAME_NOT_FOUND:")
+                    || message.starts_with("NT_STATUS_OBJECT_PATH_NOT_FOUND:") => {}
+            result => return result,
+        }
+        // Некоторые FAT-шары успешно отвечают на mkdir, но искажают длинное имя.
+        // Только в этом случае нужен обход через 8.3. Чужой каталог не переименовываем.
+        use std::hash::{BuildHasher, RandomState};
+        let id = RandomState::new().hash_one(remote) as u32;
+        let temp = remote.with_file_name(format!("{id:08x}"));
+        self.mkdir(&temp)?;
+        if let Err(err) = self.raw_rename(&temp, remote) {
+            if !is_object_name_collision(&err) {
+                return Err(err);
+            }
+        }
+        self.listing(remote)
     }
 
     /// Переименовывает путь на шаре; целевой путь обязан отсутствовать —
@@ -193,6 +385,16 @@ impl SmbClient {
         path: &Path,
         smb_command: &str,
     ) -> Result<String, AppError> {
+        self.run_in(operation, path, None, smb_command)
+    }
+
+    fn run_in(
+        &self,
+        operation: &'static str,
+        path: &Path,
+        dir: Option<&Path>,
+        smb_command: &str,
+    ) -> Result<String, AppError> {
         let mut cmd = Command::new(&self.program);
         cmd.arg(service_arg(&self.host, &self.share));
         // -N запрещает интерактивный запрос пароля (иначе процесс зависнет);
@@ -206,6 +408,9 @@ impl SmbClient {
         for (key, value) in &self.env_overrides {
             cmd.env(key, value);
         }
+        if let Some(dir) = dir.filter(|p| !p.as_os_str().is_empty() && *p != Path::new(".")) {
+            cmd.arg("-D").arg(path_str(operation, dir)?);
+        }
         cmd.arg("-c").arg(smb_command);
 
         let output = (self.execute)(&mut cmd).map_err(|err| AppError::Smb {
@@ -213,7 +418,16 @@ impl SmbClient {
             path: path.to_path_buf(),
             message: format!("smbclient spawn failed: {err}"),
         })?;
-        if !output.status.success() {
+        // smbclient 4.24 может вернуть 0 при отказе mkdir. Не путать
+        // сообщения сервера с именами файлов в выводе ls.
+        let reported_failure = operation != "list"
+            && [&output.stdout, &output.stderr].iter().any(|bytes| {
+                String::from_utf8_lossy(bytes).lines().any(|line| {
+                    let line = line.trim_start();
+                    line.starts_with("NT_STATUS_") && !line.starts_with("NT_STATUS_OK")
+                })
+            });
+        if !output.status.success() || reported_failure {
             return Err(nt_status_error(operation, path, &output));
         }
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -260,15 +474,6 @@ fn auth_env_overrides() -> Vec<(String, String)> {
         .collect()
 }
 
-/// Команда листинга: `cd <dir>; ls`. Без маски — пустая директория не даёт
-/// `NT_STATUS_OBJECT_NAME_NOT_FOUND`, как случилось бы с `ls dir/*`.
-fn list_command(dir: &Path) -> Result<String, AppError> {
-    if dir.as_os_str().is_empty() || dir == Path::new(".") {
-        return Ok("ls".to_string());
-    }
-    Ok(format!("cd {}; ls", quote(&path_str("list", dir)?)))
-}
-
 /// Команда скачивания: `get <remote> <local>`.
 fn get_command(remote: &Path, local: &Path) -> Result<String, AppError> {
     Ok(format!(
@@ -285,27 +490,6 @@ fn put_command(local: &Path, remote: &Path) -> Result<String, AppError> {
         quote(&path_str("put", local)?),
         quote(&path_str("put", remote)?)
     ))
-}
-
-/// Команда создания директории: `mkdir <dir>`.
-fn mkdir_command(dir: &Path) -> Result<String, AppError> {
-    Ok(format!("mkdir {}", quote(&path_str("mkdir", dir)?)))
-}
-
-/// 8.3-безопасное временное имя для [`SmbClient::create_dir`]: `as_` + 8
-/// hex-символов хеша (DefaultHasher) нормализованного пути — ASCII без
-/// точки. Детерминированное: повторный вызов и повторный прогон получают то
-/// же имя, поэтому хвост упавшего прогона находится по `COLLISION` и
-/// до-переименовывается.
-fn as_temp_name(remote: &Path) -> Result<String, AppError> {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    // Нормализация: components схлопывают хвостовой слэш и `.` — один путь
-    // в разных записях даёт одно temp-имя.
-    let normalized: PathBuf = remote.components().collect();
-    let mut hasher = DefaultHasher::new();
-    path_str("create_dir", &normalized)?.hash(&mut hasher);
-    Ok(format!("as_{:08x}", hasher.finish() as u32))
 }
 
 /// Команда переименования: `rename <from> <to>`.
@@ -352,6 +536,17 @@ fn file_name_str(path: &Path) -> Result<String, AppError> {
 /// футер `blocks of size`, мусор) отбрасываются валидацией.
 fn parse_ls(output: &str) -> Vec<SmbEntry> {
     output.lines().filter_map(parse_ls_line).collect()
+}
+
+/// smbclient может не сообщить остаток или вывести локализованный футер.
+fn free_bytes(output: &str) -> Option<u64> {
+    output.lines().rev().find_map(|line| {
+        let (_, tail) = line.trim().split_once(" blocks of size ")?;
+        let (size, count) = tail.strip_suffix(" blocks available")?.split_once(". ")?;
+        size.parse::<u64>()
+            .ok()?
+            .checked_mul(count.trim().parse().ok()?)
+    })
 }
 
 /// Разбор одной строки листинга; `None` — строка не является записью.
@@ -412,7 +607,7 @@ fn describe_nt_status(code: &str) -> &'static str {
     }
 }
 
-/// Ненулевой exit smbclient → `AppError::Smb` с декодом NT_STATUS
+/// Ошибка smbclient → `AppError::Smb` с декодом NT_STATUS
 /// либо хвостом вывода, если узнаваемого кода нет.
 fn nt_status_error(operation: &'static str, path: &Path, output: &Output) -> AppError {
     let text = format!(
@@ -555,6 +750,116 @@ NT_STATUS_ACCESS_DENIED listing \\*
     // --- парсинг листинга -------------------------------------------------
 
     #[test]
+    fn smb_space_uses_available_blocks_only() {
+        assert_eq!(free_bytes(LISTING), Some(12 * 1048576));
+        assert_eq!(free_bytes("unavailable"), None);
+    }
+
+    #[test]
+    fn interrupted_smb_download_allows_retry_without_clobbering_files() {
+        let root = crate::local_fs::StagedDir::new(&std::env::temp_dir()).unwrap();
+        let local = root.path().join("mix.wav");
+        let (client, _) = fake_client(|call| {
+            let cmd = call.smb_command.as_deref().unwrap();
+            if cmd.starts_with("get ") {
+                std::fs::write(cmd.split('"').nth(3).unwrap(), b"short")?;
+            }
+            ok_listing("mix.wav A 8 Thu Oct 13 12:00:00 2026\n")
+        });
+        let download = || client.download_input(Path::new("song/mix.wav"), &local);
+        assert!(download()
+            .unwrap_err()
+            .to_string()
+            .contains("неполная загрузка"));
+        assert!(!local.exists());
+        std::fs::write(&local, b"valuable").unwrap();
+        assert!(download().is_err());
+        assert_eq!(std::fs::read(&local).unwrap(), b"valuable");
+    }
+
+    #[test]
+    fn short_smb_write_never_gets_a_final_name() {
+        let dir = crate::local_fs::StagedDir::new(&std::env::temp_dir()).unwrap();
+        let local = dir.path().join("bass.flac");
+        std::fs::write(&local, b"full stem").unwrap();
+        let (client, log) = fake_client(|call| {
+            let cmd = call.smb_command.as_deref().unwrap();
+            if cmd == "ls" {
+                return ok_listing("song  D  0  Thu Oct 13 12:00:00 2026\n");
+            }
+            if cmd.starts_with("get ") {
+                std::fs::write(cmd.split('"').nth(3).unwrap(), b"short")?;
+            }
+            ok_listing("")
+        });
+        let err = client
+            .put_verified_stems(&[(local, "song/bass.flac".into())], &|| Ok(()))
+            .unwrap_err();
+        assert!(err.to_string().contains("не совпадают"));
+        let calls = log.lock().unwrap();
+        assert!(calls.iter().any(|c| c
+            .smb_command
+            .as_deref()
+            .is_some_and(|s| s.starts_with("put ") && s.ends_with(".tmp\""))));
+        assert!(!calls.iter().any(|c| c
+            .smb_command
+            .as_deref()
+            .is_some_and(|s| s.starts_with("rename "))));
+    }
+
+    #[test]
+    fn resume_smb_verifies_existing_before_sending_only_missing() {
+        let root = crate::local_fs::StagedDir::new(&std::env::temp_dir()).unwrap();
+        let uploads: Vec<_> = ["bass.flac", "drums.flac"]
+            .into_iter()
+            .map(|name| {
+                let path = root.path().join(name);
+                std::fs::write(&path, name).unwrap();
+                (path, Path::new("song").join(name))
+            })
+            .collect();
+        let published = std::sync::atomic::AtomicBool::new(false);
+        let (client, log) = fake_client(move |call| {
+            use std::sync::atomic::Ordering;
+            let cmd = call.smb_command.as_deref().unwrap();
+            if cmd == "ls" && !call.args.iter().any(|a| a == "-D") {
+                return ok_listing("song  D  0  Thu Oct 13 12:00:00 2026\n");
+            }
+            if cmd == "ls" {
+                let mut listing = "bass.flac A 9 Thu Oct 13 12:00:00 2026\n".to_string();
+                if published.load(Ordering::Relaxed) {
+                    listing.push_str("drums.flac A 10 Thu Oct 13 12:00:00 2026\n");
+                }
+                return ok_listing(&listing);
+            }
+            if cmd.starts_with("get ") {
+                std::fs::write(
+                    cmd.split('"').nth(3).unwrap(),
+                    if cmd.contains("song/bass.flac") {
+                        "bass.flac"
+                    } else {
+                        "drums.flac"
+                    },
+                )?;
+            }
+            if cmd.starts_with("rename ") {
+                assert!(cmd.ends_with("\"song/drums.flac\""));
+                published.store(true, Ordering::Relaxed);
+            }
+            ok_listing("")
+        });
+        client.put_verified_stems(&uploads, &|| Ok(())).unwrap();
+        let calls = log.lock().unwrap();
+        let commands: Vec<_> = calls
+            .iter()
+            .filter_map(|c| c.smb_command.as_deref())
+            .filter(|s| *s != "ls")
+            .map(|s| s.split_once(' ').unwrap().0)
+            .collect();
+        assert_eq!(commands, ["get", "put", "get", "rename"]);
+    }
+
+    #[test]
     fn parse_ls_handles_names_with_spaces() {
         let entries = parse_ls(LISTING);
 
@@ -657,13 +962,15 @@ NT_STATUS_ACCESS_DENIED listing \\*
     }
 
     #[test]
-    fn list_command_uses_cd_and_ls() {
-        assert_eq!(list_command(Path::new(".")).unwrap(), "ls");
-        assert_eq!(list_command(Path::new("")).unwrap(), "ls");
-        assert_eq!(
-            list_command(Path::new("recordings 2024")).unwrap(),
-            "cd \"recordings 2024\"; ls"
-        );
+    fn root_listing_does_not_change_directory() {
+        let (client, log) = fake_client(|_| ok_listing(EMPTY_DIR));
+        for path in [".", ""] {
+            client.list(Path::new(path)).unwrap();
+        }
+        for call in log.lock().unwrap().iter() {
+            assert_eq!(call.smb_command.as_deref(), Some("ls"));
+            assert!(!call.args.iter().any(|a| a == "-D"));
+        }
     }
 
     #[test]
@@ -761,10 +1068,9 @@ NT_STATUS_ACCESS_DENIED listing \\*
         let entries = client.list(Path::new("recordings")).unwrap();
 
         assert_eq!(entries.len(), 4);
-        assert_eq!(
-            log.lock().expect("lock")[0].smb_command.as_deref(),
-            Some("cd \"recordings\"; ls")
-        );
+        let calls = log.lock().unwrap();
+        assert_eq!(calls[0].smb_command.as_deref(), Some("ls"));
+        assert!(calls[0].args.windows(2).any(|p| p == ["-D", "recordings"]));
     }
 
     #[test]
@@ -848,6 +1154,57 @@ NT_STATUS_ACCESS_DENIED listing \\*
         assert!(!client.remote_exists(Path::new("sub/missing.wav")).unwrap());
     }
 
+    #[test]
+    fn creates_track_directory_in_selected_folder_without_rename() {
+        let (client, log) = fake_client(|cap| {
+            if cap
+                .smb_command
+                .as_deref()
+                .is_some_and(|s| s.starts_with("rename "))
+            {
+                return Ok(output_exit(
+                    1,
+                    "NT_STATUS_OBJECT_NAME_NOT_FOUND renaming files",
+                ));
+            }
+            ok_listing(EMPTY_DIR)
+        });
+        let parent = Path::new("2025 feb-mar/ZOOM0001");
+        let target = parent.join("ZOOM0001_LR-0001");
+        client.create_dir(&target).unwrap();
+        let calls = log.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(calls[1]
+            .args
+            .windows(2)
+            .any(|p| p == ["-D", "2025 feb-mar/ZOOM0001"]));
+        assert_eq!(
+            calls[1].smb_command.as_deref(),
+            Some("mkdir \"ZOOM0001_LR-0001\"")
+        );
+        assert!(calls[2]
+            .args
+            .windows(2)
+            .any(|p| p == ["-D", "2025 feb-mar/ZOOM0001/ZOOM0001_LR-0001"]));
+    }
+
+    #[test]
+    fn failed_directory_change_never_returns_share_root() {
+        let (client, _) = fake_client(|cap| {
+            if cap.args.iter().any(|a| a == "-D") {
+                return Ok(output_exit(
+                    1,
+                    "cd \\missing\\: NT_STATUS_OBJECT_NAME_NOT_FOUND",
+                ));
+            }
+            ok_listing(&format!(
+                "cd \\missing\\: NT_STATUS_OBJECT_NAME_NOT_FOUND\n{LISTING}"
+            ))
+        });
+        let err = client.list(Path::new("missing")).unwrap_err();
+        assert!(err.to_string().contains("NT_STATUS_OBJECT_NAME_NOT_FOUND"));
+    }
+
     // --- create_dir: обход mangle длинных имён на FAT (8.3) -------------------
 
     /// Первый аргумент в кавычках smb-команды после `prefix` (журнал вызовов).
@@ -858,63 +1215,45 @@ NT_STATUS_ACCESS_DENIED listing \\*
         Some(rest[start..end].replace("\\\"", "\""))
     }
 
-    /// Имя временной директории из команды mkdir: строго `as_` + 8 hex
-    /// (ASCII без точки — 8.3-safe); аргумент — путь в директории финала.
-    fn as_temp_of(command: &str) -> String {
-        let arg = first_quoted_arg(command, "mkdir").expect("mkdir argument");
-        let name = arg.rsplit('/').next().expect("non-empty").to_string();
-        assert_eq!(name.len(), 11, "temp = `as_` + 8 hex: {name}");
-        assert!(name.starts_with("as_"), "{name}");
-        assert!(name[3..].bytes().all(|c| c.is_ascii_hexdigit()), "{name}");
-        name
-    }
-
     #[test]
-    fn create_dir_makes_short_temp_then_renames_to_final() {
-        let (client, log) = fake_client(|cap| match cap.smb_command.as_deref() {
-            Some(c) if c.starts_with("mkdir") || c.starts_with("rename") => ok_listing(""),
-            _ => ok_listing(EMPTY_DIR), // exists-листинг: финал отсутствует
-        });
-
-        client
-            .create_dir(Path::new("stems/kirtan morning"))
-            .unwrap();
-
-        let ran = log.lock().expect("lock");
-        assert_eq!(ran.len(), 3, "exists-листинг, mkdir temp, rename → финал");
-        assert_eq!(
-            ran[0].smb_command.as_deref(),
-            Some("cd \"stems\"; ls"),
-            "листинг родителя"
-        );
-        let temp = as_temp_of(ran[1].smb_command.as_deref().expect("mkdir"));
-        assert_eq!(
-            ran[1].smb_command.as_deref(),
-            Some(format!("mkdir \"stems/{temp}\"").as_str()),
-            "mkdir короткого 8.3-safe имени в той же директории"
-        );
-        assert_eq!(
-            ran[2].smb_command.as_deref(),
-            Some(format!("rename \"stems/{temp}\" \"stems/kirtan morning\"").as_str()),
-            "rename temp → финальное длинное имя (оно тогда резолвится)"
-        );
-    }
-
-    #[test]
-    fn as_temp_name_is_deterministic_normalized_and_8_3_safe() {
-        let a = as_temp_name(Path::new("stems/kirtan morning")).unwrap();
-        let slash = as_temp_name(Path::new("stems/kirtan morning/")).unwrap();
-        let other = as_temp_name(Path::new("stems/other")).unwrap();
-
-        assert_eq!(a, slash, "хвостовой слэш не меняет temp-имя");
-        assert_ne!(a, other, "разные пути → разные temp-имена");
-        assert_eq!(
-            as_temp_name(Path::new("stems/kirtan morning")).unwrap(),
-            a,
-            "детерминизм"
-        );
-        assert_eq!(a.len(), 11);
-        assert!(a.starts_with("as_") && a[3..].bytes().all(|c| c.is_ascii_hexdigit()));
+    fn fat_fallback_renames_only_a_new_short_directory_and_checks_final_path() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for collision in [false, true] {
+            let renamed = AtomicBool::new(false);
+            let (client, log) = fake_client(move |cap| {
+                if cap.args.iter().any(|a| a == "stems/kirtan morning")
+                    && !renamed.load(Ordering::Relaxed)
+                {
+                    return Ok(output_exit(1, "cd: NT_STATUS_OBJECT_NAME_NOT_FOUND"));
+                }
+                if cap.smb_command.as_deref().unwrap().starts_with("rename ") {
+                    renamed.store(true, Ordering::Relaxed);
+                    if collision {
+                        return Ok(output_exit(1, "NT_STATUS_OBJECT_NAME_COLLISION"));
+                    }
+                }
+                ok_listing(EMPTY_DIR)
+            });
+            client
+                .create_dir(Path::new("stems/kirtan morning"))
+                .unwrap();
+            let calls = log.lock().unwrap();
+            let temp = calls
+                .iter()
+                .filter_map(|c| first_quoted_arg(c.smb_command.as_deref()?, "mkdir"))
+                .nth(1)
+                .unwrap();
+            assert_eq!(temp.len(), 8);
+            assert!(temp.bytes().all(|b| b.is_ascii_hexdigit()));
+            let rename = format!("rename \"stems/{temp}\" \"stems/kirtan morning\"");
+            assert_eq!(calls[calls.len() - 2].smb_command.as_ref(), Some(&rename));
+            assert!(calls
+                .last()
+                .unwrap()
+                .args
+                .windows(2)
+                .any(|p| p == ["-D", "stems/kirtan morning"]));
+        }
     }
 
     #[test]
@@ -926,75 +1265,68 @@ NT_STATUS_ACCESS_DENIED listing \\*
             .expect("идемпотентность");
 
         let ran = log.lock().expect("lock");
-        assert_eq!(ran.len(), 1, "только exists-листинг");
-        assert_eq!(ran[0].smb_command.as_deref(), Some("ls"), "без mkdir");
+        assert_eq!(ran.len(), 2, "листинг родителя и самого каталога");
+        assert!(ran.iter().all(|c| c.smb_command.as_deref() == Some("ls")));
     }
 
     #[test]
-    fn create_dir_mkdir_collision_is_ok_and_rename_still_runs() {
-        // Хвост упавшего прогона: temp-директория уже существует.
-        let (client, log) = fake_client(|cap| match cap.smb_command.as_deref() {
-            Some(c) if c.starts_with("mkdir") => Ok(output_exit(
-                1,
-                "NT_STATUS_OBJECT_NAME_COLLISION making remote directory\n",
-            )),
-            Some(c) if c.starts_with("rename") => ok_listing(""),
-            _ => ok_listing(EMPTY_DIR),
+    fn mkdir_collision_requires_accessible_target() {
+        for readable in [true, false] {
+            let (client, log) = fake_client(move |cap| {
+                if cap.smb_command.as_deref().unwrap().starts_with("mkdir ") {
+                    return Ok(output_exit(1, "NT_STATUS_OBJECT_NAME_COLLISION"));
+                }
+                if !readable && cap.args.iter().any(|a| a == "stems/a") {
+                    return Ok(output_exit(1, "NT_STATUS_ACCESS_DENIED"));
+                }
+                ok_listing(EMPTY_DIR)
+            });
+            assert_eq!(client.create_dir(Path::new("stems/a")).is_ok(), readable);
+            assert_eq!(log.lock().unwrap().len(), 3);
+        }
+    }
+
+    #[test]
+    fn temp_collision_does_not_rename_someone_elses_folder() {
+        let (client, log) = fake_client(|cap| {
+            if cap.args.iter().any(|a| a == "stems/long recording") {
+                return Ok(output_exit(1, "NT_STATUS_OBJECT_NAME_NOT_FOUND"));
+            }
+            let cmd = cap.smb_command.as_deref().unwrap();
+            if cmd.starts_with("mkdir ") && cmd != "mkdir \"long recording\"" {
+                return Ok(output_exit(1, "NT_STATUS_OBJECT_NAME_COLLISION"));
+            }
+            ok_listing(EMPTY_DIR)
         });
-
-        client
-            .create_dir(Path::new("stems/a"))
-            .expect("COLLISION на temp — не ошибка");
-
-        let ran = log.lock().expect("lock");
-        assert_eq!(
-            ran.len(),
-            3,
-            "rename выполняется и после COLLISION на mkdir"
-        );
-        assert!(ran[2]
+        assert!(client
+            .create_dir(Path::new("stems/long recording"))
+            .is_err());
+        assert!(!log.lock().unwrap().iter().any(|c| c
             .smb_command
             .as_deref()
-            .unwrap_or_default()
-            .starts_with("rename"));
+            .unwrap()
+            .starts_with("rename ")));
     }
 
     #[test]
-    fn create_dir_rename_target_exists_maps_to_ok() {
-        // Финал появился между exists-проверкой и rename (повтор/гонка).
-        let (client, log) = fake_client(|cap| match cap.smb_command.as_deref() {
-            Some(c) if c.starts_with("rename") => Ok(output_exit(
-                1,
-                "NT_STATUS_OBJECT_NAME_COLLISION renaming files\n",
-            )),
-            Some(c) if c.starts_with("mkdir") => ok_listing(""),
-            _ => ok_listing(EMPTY_DIR),
-        });
-
-        client
-            .create_dir(Path::new("stems/a"))
-            .expect("финал уже существует → Ok");
-
-        assert_eq!(
-            log.lock().expect("lock").len(),
-            3,
-            "mkdir был, отказ rename погашен"
-        );
-    }
-
-    #[test]
-    fn create_dir_other_nt_status_maps_to_error_with_code() {
-        let (client, _) = fake_client(|_| {
-            Ok(output_exit(
-                1,
-                "NT_STATUS_ACCESS_DENIED making remote directory\n",
-            ))
-        });
-
-        let err = client
-            .create_dir(Path::new("stems/a"))
-            .expect_err("must fail");
-
-        assert!(err.to_string().contains("NT_STATUS_ACCESS_DENIED"), "{err}");
+    fn mkdir_denied_stops_before_fat_fallback_even_with_zero_exit() {
+        for (code, stderr) in [(1, false), (0, false), (0, true)] {
+            let (client, log) = fake_client(move |call| {
+                if call.smb_command.as_deref() != Some("mkdir \"a\"") {
+                    return ok_listing(EMPTY_DIR);
+                }
+                let mut out = output_exit(
+                    code,
+                    "NT_STATUS_ACCESS_DENIED making remote directory \\stems\\a\n",
+                );
+                if stderr {
+                    std::mem::swap(&mut out.stdout, &mut out.stderr);
+                }
+                Ok(out)
+            });
+            let err = client.create_dir(Path::new("stems/a")).unwrap_err();
+            assert!(err.to_string().contains("NT_STATUS_ACCESS_DENIED"), "{err}");
+            assert_eq!(log.lock().unwrap().len(), 2, "только листинг и mkdir");
+        }
     }
 }

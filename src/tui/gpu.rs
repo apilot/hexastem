@@ -129,22 +129,80 @@ async fn query_async(target_uuid: Option<&str>) -> Option<GpuInfo> {
     parse_nvidia_smi_for(&output, target_uuid)
 }
 
-pub(super) async fn cards() -> Result<Vec<GpuEntry>, String> {
-    let output = run_smi(
+async fn inventory() -> Result<String, String> {
+    run_smi(
         Command::new(NVIDIA_SMI).args(device::GPU_LIST_ARGS),
         QUERY_TIMEOUT,
     )
-    .await?;
-    Ok(device::parse_gpu_list(&output))
+    .await
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuOption {
+    pub gpu: GpuEntry,
+    pub total_mib: Option<u64>,
+    pub automatic: bool,
+}
+
+impl GpuOption {
+    pub(super) fn label(&self) -> String {
+        format!("#{} {}", self.gpu.index, short_name(&self.gpu.name))
+    }
+
+    pub(super) fn memory(&self, tr: &super::i18n::StrTable) -> String {
+        let amount = |n: Option<u64>| n.map_or_else(|| "?".into(), |n| n.to_string());
+        format!(
+            "{}: {} / {} {}",
+            tr.free_vram,
+            amount(self.gpu.free_mib),
+            amount(self.total_mib),
+            tr.mib
+        )
+    }
+}
+
+pub(super) fn short_name(name: &str) -> &str {
+    let name = name.strip_prefix("NVIDIA ").unwrap_or(name);
+    let name = name.strip_prefix("GeForce ").unwrap_or(name);
+    name.strip_suffix(" GPU").unwrap_or(name)
+}
+
+/// Меню показывает только видимые CUDA-карты. Правило Auto то же, что при запуске.
+pub(super) fn menu_options(output: &str, visible: &[String]) -> Vec<GpuOption> {
+    let (cards, totals): (Vec<_>, Vec<_>) = device::gpu_rows(output)
+        .filter(|(gpu, _)| visible.iter().any(|id| id.eq_ignore_ascii_case(&gpu.uuid)))
+        .unzip();
+    let auto = device::resolve(&DeviceChoice::Auto, &cards, visible);
+    cards
+        .into_iter()
+        .zip(totals)
+        .map(|(gpu, total_mib)| {
+            let automatic =
+                matches!(&auto, Ok(DevicePlan::Cuda { gpu: best, .. }) if best.uuid == gpu.uuid);
+            GpuOption {
+                gpu,
+                total_mib,
+                automatic,
+            }
+        })
+        .collect()
+}
+
+pub(super) async fn scan_menu() -> Result<Vec<GpuOption>, String> {
+    let visible = visible_devices().await?;
+    Ok(menu_options(&inventory().await?, &visible))
 }
 
 /// cuInit нельзя прервать. В отличие от spawn_blocking отдельный поток не
 /// удерживает Tokio при выходе. После таймаута не плодим зависшие вызовы.
 async fn visible_devices() -> Result<Vec<String>, String> {
     static DRIVER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-    let permit = DRIVER
-        .try_acquire()
-        .map_err(|_| "предыдущий опрос CUDA ещё не завершён")?;
+    // После закрытия меню его cuInit ещё может завершаться. При старте
+    // дожидаемся освобождения слота, не запуская второй вызов параллельно.
+    let permit = timeout(Duration::from_secs(10), DRIVER.acquire())
+        .await
+        .map_err(|_| "предыдущий опрос CUDA ещё не завершён")?
+        .map_err(|_| "опрос CUDA остановлен")?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("cuda-probe".into())
@@ -169,7 +227,8 @@ pub(super) async fn plan_for(setting: &str, log: impl Fn(&str)) -> Result<Device
     let visible = visible_devices()
         .await
         .map_err(|err| format!("{}: CUDA недоступна: {err}", choice.as_setting()))?;
-    device::plan_from_snapshot(&choice, &cards().await?, &visible, log)
+    let cards = device::parse_gpu_list(&inventory().await?);
+    device::plan_from_snapshot(&choice, &cards, &visible, log)
 }
 
 /// Синхронный опрос nvidia-smi (разовая диагностика вне рантайма).
@@ -247,6 +306,19 @@ mod tests {
     use super::*;
 
     // --- парсер: чистая функция, тестируется без nvidia-smi ---
+
+    #[test]
+    fn preview_obeys_visibility_and_cuda_order_instead_of_smi_indices() {
+        let output = "0, Hidden, GPU-h, 9000, 10000\n1, Small, GPU-a, 3000, 4096\n2, Large, GPU-b, 3000, 6144\n3, Unknown, GPU-c, [N/A], 8192";
+        let cards = menu_options(output, &["b".into(), "a".into(), "c".into()]);
+        assert_eq!(cards.len(), 3);
+        assert_eq!(cards.iter().filter(|c| c.automatic).count(), 1);
+        assert_eq!(cards[1].gpu.uuid, "b");
+        assert!(cards[1].automatic);
+        assert_eq!(cards[1].total_mib, Some(6144));
+        assert!(!menu_options(output, &["c".into()])[0].automatic);
+        assert!(menu_options(output, &[]).is_empty());
+    }
 
     #[test]
     fn parse_valid_line_full_info() {

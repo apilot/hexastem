@@ -1,19 +1,58 @@
-//! Ресемплинг: 48k→44.1k и 44.1k→48k (rubato 5), passthrough для 44.1k.
-//!
-//! T6. Стемы пишутся в sample rate источника (решение владельца):
-//! down 44.1k → модель → up обратно. 96k — опционально.
+//! Ресемплинг входа в частоту модели и стемов в частоту FLAC (rubato 5).
+//! При совпадении частот сигнал передаётся без изменений.
 
 use crate::error::AppError;
 use rubato::audioadapter_buffers::direct::SequentialSliceOfSlices;
-use rubato::audioadapter_buffers::direct::SequentialSliceOfVecs;
-use rubato::{Fft, FixedSync, Indexing, Resampler};
+use rubato::{Fft, FixedSync, Indexing, Resampler, WindowFunction};
 
-/// Желаемый размер чанка обработки, кадров (рекомендация документации rubato:
-/// саб-чанки ~256 кадров дают малую задержку при хорошем качестве фильтра).
-const FFT_CHUNK_FRAMES: usize = 1024;
+fn check_rates(src: u32, dst: u32) -> Result<(), AppError> {
+    for rate in [src, dst] {
+        // Не позволяем произвольному значению из заголовка задать размер FFT.
+        if !(8_000..=192_000).contains(&rate) {
+            return Err(AppError::Dsp(format!(
+                "частота {rate} Гц не поддерживается (допустимо 8000–192000 Гц)"
+            )));
+        }
+    }
+    Ok(())
+}
 
-/// Поддерживаемые частоты дискретизации.
-const SUPPORTED_RATES: [u32; 2] = [44_100, 48_000];
+/// Чётное число минимальных блоков `src/НОД → dst/НОД` даёт целую
+/// задержку в обеих сетках. Окно не короче 1/30 с сохраняет тон 21 кГц
+/// на 96 → 44,1 (3200 → 1470) и 44,1 → 48 (1470 → 1600).
+fn filter(src: u32, dst: u32) -> Result<Fft<f64>, AppError> {
+    let (mut gcd, mut rest) = (src, dst);
+    while rest != 0 {
+        (gcd, rest) = (rest, gcd % rest);
+    }
+    let block = (src / gcd) * 2 * gcd.div_ceil(60);
+    Fft::new_custom(
+        src as usize,
+        dst as usize,
+        block as usize,
+        1,
+        2,
+        WindowFunction::BlackmanHarris2,
+        FixedSync::Both,
+    )
+    .map_err(|e| AppError::Dsp(format!("создание ресемплера: {e}")))
+}
+
+fn process(res: &mut Fft<f64>, frames: [&[f32]; 2], all: bool) -> Result<Vec<f32>, AppError> {
+    let n = frames[0].len();
+    let wide = frames.map(|ch| ch.iter().copied().map(f64::from).collect::<Vec<_>>());
+    let slices = [wide[0].as_slice(), wide[1].as_slice()];
+    let input = SequentialSliceOfSlices::new(&slices, 2, n)
+        .map_err(|e| AppError::Dsp(format!("входной буфер ресемплера: {e}")))?;
+    let out = if all {
+        res.process_all(&input, n, None)
+    } else {
+        let indexing = (n < res.input_frames_next()).then(|| Indexing::new().partial_len(n));
+        res.process(&input, indexing.as_ref())
+    };
+    out.map(|buf| buf.take_data().into_iter().map(|x| x as f32).collect())
+        .map_err(|e| AppError::Dsp(format!("ресемплинг: {e}")))
+}
 
 /// Ресемплирует планарный стерео-буфер из `src_rate` в `dst_rate` (офлайн, весь буфер).
 ///
@@ -22,8 +61,7 @@ const SUPPORTED_RATES: [u32; 2] = [44_100, 48_000];
 /// - длина результата — `ceil(n * dst / src)` (целочисленный ceil; лишний кадр
 ///   от fp-арифметики rubato обрезается, см. тело функции);
 /// - `src == dst` → passthrough (побитовое клонирование, без обработки);
-/// - поддерживаются 44100 и 48000 Гц; прочие (включая 96k, даже при равенстве
-///   частот) → `AppError::Dsp`;
+/// - частоты вне диапазона 8000–192000 Гц → `AppError::Dsp`;
 /// - внутренняя задержка ресемплера компенсируется автоматически: `process_all`
 ///   срезает `output_delay` кадров начала, поэтому выход фазово совпадает с входом.
 pub fn resample_stereo(
@@ -31,13 +69,7 @@ pub fn resample_stereo(
     src_rate: u32,
     dst_rate: u32,
 ) -> Result<Vec<Vec<f32>>, AppError> {
-    for rate in [src_rate, dst_rate] {
-        if !SUPPORTED_RATES.contains(&rate) {
-            return Err(AppError::Dsp(format!(
-                "resample_stereo: частота {rate} Гц не поддерживается (допустимо 44100/48000)"
-            )));
-        }
-    }
+    check_rates(src_rate, dst_rate)?;
 
     // Passthrough: побитовое клонирование без обработки.
     if src_rate == dst_rate {
@@ -56,33 +88,14 @@ pub fn resample_stereo(
         return Ok(vec![Vec::new(), Vec::new()]);
     }
 
-    // FFT-ресемплер rubato: окно BlackmanHarris2, саб-чанки ~256 кадров
-    // (малая задержка при хорошем подавлении алиасинга). Режим FixedSync::Input —
-    // офлайн-обработка фиксированными входными чанками с переменным выходом.
-    let mut resampler = Fft::<f32>::new(
-        src_rate as usize,
-        dst_rate as usize,
-        FFT_CHUNK_FRAMES,
-        2,
-        FixedSync::Input,
-    )
-    .map_err(|e| AppError::Dsp(format!("resample_stereo: создание ресемплера: {e}")))?;
-
-    let input = SequentialSliceOfVecs::new(channels, 2, n)
-        .map_err(|e| AppError::Dsp(format!("resample_stereo: входной буфер: {e}")))?;
-
-    // process_all перекачивает весь буфер чанками и срезает внутреннюю задержку
-    // (output_delay) — компенсация фазы выполняется самим rubato.
-    let out = resampler
-        .process_all(&input, n, None)
-        .map_err(|e| AppError::Dsp(format!("resample_stereo: обработка: {e}")))?;
+    let mut filter = filter(src_rate, dst_rate)?;
+    let interleaved = process(&mut filter, [&channels[0], &channels[1]], true)?;
 
     // Де-интерлив: layout InterleavedOwned — data[кадр * 2 + канал].
     // rubato возвращает fp-ceil(ratio * n); из-за ошибки f64 (например,
     // 160/147 * 44100) это бывает на 1 кадр больше целочисленного ceil —
     // лишний хвост накачки тишиной обрезаем до точного ceil(n * dst / src).
     let want = expected_len(n, src_rate, dst_rate);
-    let interleaved = out.take_data();
     if interleaved.len() / 2 < want {
         return Err(AppError::Dsp(format!(
             "resample_stereo: rubato вернул {} кадров, требуется минимум {want}",
@@ -107,9 +120,9 @@ pub(crate) fn expected_len(n: usize, src: u32, dst: u32) -> usize {
     (n as u64 * dst as u64).div_ceil(src as u64) as usize
 }
 
-/// Потоковый ресемплер стерео 44100↔48000 и passthrough (`src == dst`).
+/// Потоковый ресемплер стерео и passthrough (`src == dst`).
 ///
-/// Тот же rubato `Fft` + `FixedSync::Input`, что и офлайн [`resample_stereo`];
+/// Тот же фильтр rubato, что и офлайн [`resample_stereo`];
 /// последовательность обращений к rubato повторяет `process_all`, поэтому сумма
 /// всех `push` и `finish` побитно совпадает с офлайн-результатом.
 ///
@@ -120,7 +133,7 @@ pub(crate) fn expected_len(n: usize, src: u32, dst: u32) -> usize {
 /// - память — входной сегмент плюс буфер короче одного чанка rubato.
 pub struct StereoResampler {
     /// `None` — passthrough.
-    resampler: Option<Fft<f32>>,
+    resampler: Option<Fft<f64>>,
     src_rate: u32,
     dst_rate: u32,
     /// Задержка rubato (`output_delay`): отбрасывается один раз в начале потока.
@@ -136,28 +149,11 @@ pub struct StereoResampler {
 impl StereoResampler {
     /// Создаёт ресемплер `src_rate → dst_rate`; прочие частоты → `AppError::Dsp`.
     pub fn new(src_rate: u32, dst_rate: u32) -> Result<Self, AppError> {
-        for rate in [src_rate, dst_rate] {
-            if !SUPPORTED_RATES.contains(&rate) {
-                return Err(AppError::Dsp(format!(
-                    "StereoResampler::new: частота {rate} Гц не поддерживается (допустимо 44100/48000)"
-                )));
-            }
-        }
+        check_rates(src_rate, dst_rate)?;
         let resampler = (src_rate != dst_rate)
-            .then(|| {
-                Fft::<f32>::new(
-                    src_rate as usize,
-                    dst_rate as usize,
-                    FFT_CHUNK_FRAMES,
-                    2,
-                    FixedSync::Input,
-                )
-                .map_err(|e| {
-                    AppError::Dsp(format!("StereoResampler::new: создание ресемплера: {e}"))
-                })
-            })
+            .then(|| filter(src_rate, dst_rate))
             .transpose()?;
-        let delay = resampler.as_ref().map_or(0, |r| r.output_delay());
+        let delay = resampler.as_ref().map_or(0, Resampler::output_delay);
         Ok(Self {
             resampler,
             src_rate,
@@ -236,13 +232,7 @@ impl StereoResampler {
             &self.pending[0][pos..pos + n],
             &self.pending[1][pos..pos + n],
         ];
-        let input = SequentialSliceOfSlices::new(&frames, 2, n)
-            .map_err(|e| AppError::Dsp(format!("StereoResampler: входной буфер: {e}")))?;
-        let indexing = (n < res.input_frames_next()).then(|| Indexing::new().partial_len(n));
-        let out = res
-            .process(&input, indexing.as_ref())
-            .map_err(|e| AppError::Dsp(format!("StereoResampler: обработка: {e}")))?;
-        let data = out.take_data();
+        let data = process(res, frames, false)?;
         // Пустой выход означал бы бесконечную докачку в finish.
         if data.len() < 2 {
             return Err(AppError::Dsp(
@@ -273,12 +263,12 @@ impl StereoResampler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::f32::consts::TAU;
+    use std::f64::consts::TAU;
 
     /// Синус `freq` Гц амплитуды `amp` на сетке частоты `rate`, `n` отсчётов.
     fn sine(rate: u32, n: usize, amp: f32, freq: f64) -> Vec<f32> {
         (0..n)
-            .map(|i| (amp as f64 * (TAU as f64 * freq * i as f64 / rate as f64).sin()) as f32)
+            .map(|i| (amp as f64 * (TAU * freq * i as f64 / rate as f64).sin()) as f32)
             .collect()
     }
 
@@ -375,13 +365,43 @@ mod tests {
     }
 
     #[test]
+    fn preflight_96k_preserves_passband_without_sample_shift() {
+        let tones = [997.0, 21_000.0];
+        let input = tones.map(|freq| sine(96_000, 96_000, 0.8, freq));
+        let down = run_stream(96_000, 44_100, &input, &[8191, 17]);
+        let up = run_stream(44_100, 48_000, &down, &[4096]);
+        for ch in 0..2 {
+            assert_eq!(down[ch].len(), 44_100);
+            assert_eq!(up[ch].len(), 48_000);
+            // Срезаем только краевые переходы. Поиск лучшего сдвига отключён.
+            let reference = sine(48_000, 48_000, 0.8, tones[ch]);
+            let (snr, _) = best_snr(&up[ch], &reference, 2400, 0);
+            assert!(snr > 130.0, "канал {ch}: SNR {snr:.2} дБ");
+        }
+    }
+
+    #[test]
+    fn downsample_96k_rejects_ultrasonic_aliases() {
+        // Без фильтра тоны 22,1 и 30 кГц отразились бы в 22 и 14,1 кГц.
+        let input = [
+            sine(96_000, 96_000, 0.8, 22_100.0),
+            sine(96_000, 96_000, 0.8, 30_000.0),
+        ];
+        for channel in run_stream(96_000, 44_100, &input, &[8192]) {
+            let middle = &channel[2205..44_100 - 2205];
+            let power =
+                middle.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / middle.len() as f64;
+            let rejection = 10.0 * (0.8 * 0.8 / 2.0 / power).log10();
+            assert!(rejection > 130.0, "подавление {rejection:.2} дБ");
+        }
+    }
+
+    #[test]
     fn unsupported_rate_returns_dsp_error() {
-        let src = stereo(sine(96_000, 100, 0.5, 1000.0));
-        let err = resample_stereo(&src, 96_000, 44_100).unwrap_err();
+        let src = stereo(vec![0.0; 100]);
+        let err = resample_stereo(&src, u32::MAX, 44_100).unwrap_err();
         assert!(matches!(err, AppError::Dsp(_)));
-        // 96k не поддерживается даже при равенстве частот (passthrough только
-        // для 44.1k/48k).
-        let err = resample_stereo(&src, 96_000, 96_000).unwrap_err();
+        let err = resample_stereo(&src, 0, 0).unwrap_err();
         assert!(matches!(err, AppError::Dsp(_)));
     }
 
@@ -394,21 +414,8 @@ mod tests {
 
     // --- Потоковый StereoResampler: побитный паритет с офлайн resample_stereo ---
 
-    /// Ресемплер rubato с параметрами production-кода (для параметров чанка/задержки).
-    fn stream_resampler(src: u32, dst: u32) -> Fft<f32> {
-        Fft::<f32>::new(
-            src as usize,
-            dst as usize,
-            FFT_CHUNK_FRAMES,
-            2,
-            FixedSync::Input,
-        )
-        .unwrap()
-    }
-
-    /// Входной чанк rubato (`input_frames_next`) для направления src→dst.
     fn stream_chunk(src: u32, dst: u32) -> usize {
-        stream_resampler(src, dst).input_frames_next()
+        filter(src, dst).unwrap().input_frames_next()
     }
 
     /// Прогон потока: вход режется на куски по `sizes` (циклически, последний —
@@ -466,7 +473,11 @@ mod tests {
 
     #[test]
     fn stream_matches_offline_bitwise_for_any_chunking() {
-        for (src, dst, freq) in [(48_000, 44_100, 1000.0), (44_100, 48_000, 2000.0)] {
+        for (src, dst, freq) in [
+            (48_000, 44_100, 1000.0),
+            (44_100, 48_000, 2000.0),
+            (96_000, 44_100, 997.0),
+        ] {
             let chunk = stream_chunk(src, dst);
             // 0, короткие, на границах блока, длинные с хвостом.
             let lengths = [
@@ -547,7 +558,7 @@ mod tests {
     fn stream_compensates_resampler_delay() {
         for (src, dst) in [(48_000, 44_100), (44_100, 48_000)] {
             let chunk = stream_chunk(src, dst);
-            let delay = stream_resampler(src, dst).output_delay();
+            let delay = filter(src, dst).unwrap().output_delay();
             let mut impulse = vec![0.0f32; 2 * chunk];
             impulse[0] = 1.0;
             let out = run_stream(src, dst, &stereo(impulse), &[chunk]);
@@ -603,7 +614,7 @@ mod tests {
 
     #[test]
     fn stream_passthrough_is_bitwise_and_finish_is_empty() {
-        for rate in [44_100u32, 48_000] {
+        for rate in [44_100u32, 48_000, 96_000] {
             let input = stereo(sine(rate, 5000, 0.5, 1000.0));
             let out = run_stream(rate, rate, &input, &[0, 1, 7, 1000, 0, 3]);
             assert_bitwise(&out, &input, &format!("passthrough {rate}"));
@@ -628,10 +639,10 @@ mod tests {
     #[test]
     fn stream_new_rejects_unsupported_rates() {
         for (src, dst) in [
-            (96_000, 44_100),
-            (44_100, 96_000),
+            (7_999, 44_100),
+            (44_100, 192_001),
             (0, 48_000),
-            (96_000, 96_000),
+            (u32::MAX, u32::MAX),
         ] {
             let err = StereoResampler::new(src, dst)
                 .err()

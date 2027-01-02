@@ -264,8 +264,7 @@ pub fn parse_wav<R: Read + Seek>(reader: &mut R) -> Option<WavInfo> {
         let size = u32::from_le_bytes(header[4..8].try_into().ok()?) as u64;
         match &header[0..4] {
             b"fmt " if size >= 16 => {
-                fmt = Some(read_fmt(reader)?);
-                skip_chunk(reader, size - 16)?;
+                fmt = Some(read_fmt(reader, size)?);
             }
             b"data" => {
                 let offset = reader.stream_position().ok()?;
@@ -302,11 +301,25 @@ pub fn parse_wav<R: Read + Seek>(reader: &mut R) -> Option<WavInfo> {
 }
 
 /// Чтение обязательных полей `fmt `-чанка (PCM: формат, каналы, Гц, биты).
-fn read_fmt<R: Read>(reader: &mut R) -> Option<(u16, u16, u32, u16)> {
+fn read_fmt<R: Read + Seek>(reader: &mut R, size: u64) -> Option<(u16, u16, u32, u16)> {
     let mut buf = [0_u8; 16];
     reader.read_exact(&mut buf).ok()?;
+    let mut format = u16::from_le_bytes(buf[0..2].try_into().ok()?);
+    if format == 0xfffe && size >= 40 {
+        // FFmpeg пишет PCM 24-bit в WAVE_FORMAT_EXTENSIBLE. Float имеет другой GUID.
+        const PCM_GUID: [u8; 16] = [1, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113];
+        let mut extra = [0_u8; 24];
+        reader.read_exact(&mut extra).ok()?;
+        if extra[..2] != [22, 0] || extra[8..] != PCM_GUID {
+            return None;
+        }
+        format = PCM_FORMAT;
+        skip_chunk(reader, size - 40)?;
+    } else {
+        skip_chunk(reader, size - 16)?;
+    }
     Some((
-        u16::from_le_bytes(buf[0..2].try_into().ok()?),
+        format,
         u16::from_le_bytes(buf[2..4].try_into().ok()?),
         u32::from_le_bytes(buf[4..8].try_into().ok()?),
         u16::from_le_bytes(buf[14..16].try_into().ok()?),

@@ -21,12 +21,63 @@ use crate::smb::SmbEntry;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LocalFs;
 
+/// Точка подключения файлового менеджера текущего сеанса.
+pub(crate) fn gvfs_root() -> Option<PathBuf> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            let uid = fs::metadata("/proc/self").ok()?.uid();
+            Some(Path::new("/run/user").join(uid.to_string()))
+        })?;
+    Some(runtime.join("gvfs"))
+}
+
+pub(crate) fn is_gvfs(path: &Path) -> bool {
+    gvfs_root().is_some_and(|root| path.starts_with(root))
+}
+
 /// `AppError::Io` с путём (все операции локального диска).
 fn io_error(path: &Path, source: std::io::Error) -> AppError {
     AppError::Io {
         path: path.to_path_buf(),
         source,
     }
+}
+
+/// Свободно для текущего пользователя, не включая резерв файловой системы.
+pub(crate) fn available_bytes(dir: &Path) -> Result<u64, AppError> {
+    let out = std::process::Command::new("/usr/bin/df")
+        .args(["-B1", "--output=avail", "--"])
+        .arg(dir)
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(|e| io_error(dir, e))?;
+    if out.status.success() {
+        if let Some(value) = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .nth(1)
+            .and_then(|line| line.trim().parse().ok())
+        {
+            return Ok(value);
+        }
+    }
+    Err(AppError::Pipeline(format!(
+        "df: не удалось проверить свободное место `{}`",
+        dir.display()
+    )))
+}
+
+pub(crate) fn check_space(dir: &Path, need: u64, free: u64) -> Result<(), AppError> {
+    if need > free {
+        return Err(AppError::Pipeline(format!(
+            "Недостаточно места `{}`: нужно {} МиБ, доступно {} МиБ",
+            dir.display(),
+            need.div_ceil(1 << 20),
+            free >> 20
+        )));
+    }
+    Ok(())
 }
 
 /// Новый каталог на той же ФС, что и цель. Удаляем только свою попытку,
@@ -37,7 +88,10 @@ pub(crate) struct StagedDir {
 
 pub(crate) fn unique_dir(parent: &Path, suffix: &str) -> Result<PathBuf, AppError> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
+    // Потерянное сетевое подключение нельзя воссоздавать как локальную папку.
+    if !is_gvfs(parent) {
+        fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
+    }
     loop {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = parent.join(format!(".hexastem-{}-{id}.{suffix}", std::process::id()));
@@ -62,7 +116,11 @@ impl StagedDir {
 
     /// На Linux rename каталога не заменяет непустую директорию или файл.
     pub(crate) fn publish(mut self, target: &Path) -> Result<(), AppError> {
-        fs::rename(&self.path, target).map_err(|e| io_error(target, e))?;
+        if is_gvfs(target) {
+            gvfs_move(&self.path, target)?;
+        } else {
+            fs::rename(&self.path, target).map_err(|e| io_error(target, e))?;
+        }
         self.path.clear();
         Ok(())
     }
@@ -78,7 +136,7 @@ impl Drop for StagedDir {
 
 /// Сравнение без загрузки длинного FLAC целиком. Симлинки и каталоги не
 /// считаются готовыми стемами даже при совпадающем размере.
-fn verify_existing(local: &Path, target: &Path) -> Result<fs::Metadata, AppError> {
+pub(crate) fn verify_existing(local: &Path, target: &Path) -> Result<fs::Metadata, AppError> {
     let conflict = || {
         AppError::Config(format!(
             "стем `{}` уже существует и не совпадает с результатом; замена запрещена",
@@ -136,6 +194,48 @@ fn verify_before_publish(
     Ok(())
 }
 
+/// GVFS не поддерживает hard_link. GIO перемещает файл на том же ресурсе
+/// без копирования и замены. При отказе от замены gio может вернуть код 0.
+fn gvfs_move(from: &Path, to: &Path) -> Result<(), AppError> {
+    let output = std::process::Command::new("/usr/bin/gio")
+        .args(["move", "-TCi", "--"])
+        .arg(from)
+        .arg(to)
+        .output()
+        .map_err(|e| io_error(to, e))?;
+    if !output.status.success() {
+        return Err(AppError::Pipeline(format!(
+            "GVFS `{}`: {}",
+            to.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    if from.try_exists().map_err(|e| io_error(from, e))?
+        || !to.try_exists().map_err(|e| io_error(to, e))?
+    {
+        return Err(AppError::Pipeline(format!(
+            "GVFS: не удалось переместить без замены в `{}`",
+            to.display()
+        )));
+    }
+    Ok(())
+}
+
+fn publish_missing(
+    dir: &Path,
+    missing: &[(PathBuf, &Path)],
+    check: &dyn Fn() -> Result<(), AppError>,
+) -> Result<(), AppError> {
+    if !is_gvfs(dir) {
+        return link_missing(missing);
+    }
+    for (temp, target) in missing {
+        check()?;
+        gvfs_move(temp, target)?;
+    }
+    Ok(())
+}
+
 /// В уже существующем каталоге не меняем ACL и не заменяем файлы.
 /// При конфликте откатываем только ссылки на наши собственные inode.
 fn link_missing(missing: &[(PathBuf, &Path)]) -> Result<(), AppError> {
@@ -181,6 +281,34 @@ pub fn ensure_distinct_dirs(remote_dir: &Path, local_dir: &Path) -> Result<(), A
         )));
     }
     Ok(())
+}
+
+/// Повторяем перед копированием: нельзя читать подменённую ссылку или
+/// перезаписать через рабочую копию другой файл (в том числе hard link).
+pub(crate) fn check_single_input(dir: &Path, work: &Path, name: &str) -> Result<(), AppError> {
+    ensure_distinct_dirs(dir, work)?;
+    let source = dir.join(name);
+    if !source
+        .symlink_metadata()
+        .map_err(|e| io_error(&source, e))?
+        .is_file()
+    {
+        return Err(AppError::Config(format!("Ожидался обычный файл: {name}")));
+    }
+    let copy = work.join(name);
+    match copy.symlink_metadata() {
+        // После сбоя в рабочей папке может остаться копия для retry.
+        // Одноимённую чужую запись нельзя перезаписывать или удалять.
+        Ok(meta) if meta.is_file() && meta.nlink() == 1 => verify_existing(&source, &copy)
+            .map(|_| ())
+            .map_err(|_| AppError::Config(format!("В рабочей папке уже есть другой файл: {name}"))),
+        Ok(_) => Err(AppError::Config(format!(
+            "Небезопасный путь рабочей копии: {}",
+            copy.display()
+        ))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_error(&copy, e)),
+    }
 }
 
 /// Канонический путь без побочных эффектов: относительная запись — от `base`;
@@ -252,9 +380,27 @@ impl SmbOps for LocalFs {
         if let Some(parent) = local.parent() {
             fs::create_dir_all(parent).map_err(|source| io_error(parent, source))?;
         }
-        fs::copy(remote, local)
-            .map(|_| ())
-            .map_err(|source| io_error(remote, source))
+        let mut input = fs::File::open(remote).map_err(|e| io_error(remote, e))?;
+        let mut copy = match fs::File::create_new(local) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                // Повтор после сбоя: не затираем одноимённый файл в рабочей папке.
+                let meta = verify_existing(remote, local)?;
+                if meta.nlink() != 1 {
+                    return Err(AppError::Config(format!(
+                        "Небезопасный путь рабочей копии: {}",
+                        local.display()
+                    )));
+                }
+                return Ok(());
+            }
+            Err(e) => return Err(io_error(local, e)),
+        };
+        if let Err(e) = io::copy(&mut input, &mut copy).and_then(|_| copy.sync_all()) {
+            let _ = fs::remove_file(local);
+            return Err(io_error(local, e));
+        }
+        Ok(())
     }
 
     fn put(&self, local: &Path, remote: &Path) -> Result<(), AppError> {
@@ -264,6 +410,23 @@ impl SmbOps for LocalFs {
         fs::copy(local, remote)
             .map(|_| ())
             .map_err(|source| io_error(remote, source))
+    }
+
+    fn stem_info(
+        &self,
+        path: &Path,
+        check: &dyn Fn() -> Result<(), AppError>,
+    ) -> Result<Option<(u32, u64)>, AppError> {
+        if !path
+            .parent()
+            .is_some_and(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir()))
+        {
+            return Err(AppError::Config(format!(
+                "не обычный каталог: `{}`",
+                path.display()
+            )));
+        }
+        crate::engine::flac_stream::verify_flac(path, check).map(Some)
     }
 
     fn put_stems(
@@ -289,6 +452,16 @@ impl SmbOps for LocalFs {
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
             Err(e) => return Err(io_error(dir, e)),
         };
+        let mut need = 0u64;
+        for (local, target) in uploads {
+            if target
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            {
+                need = need.saturating_add(local.metadata().map_err(|e| io_error(local, e))?.len());
+            }
+        }
+        check_space(parent, need, available_bytes(parent)?)?;
         let stage = StagedDir::new(parent)?;
         let mut missing = Vec::new();
         let mut existing = Vec::new();
@@ -308,6 +481,8 @@ impl SmbOps for LocalFs {
                     let mut output = fs::File::create_new(&temp).map_err(|e| io_error(&temp, e))?;
                     io::copy(&mut input, &mut output).map_err(|e| io_error(&temp, e))?;
                     output.sync_all().map_err(|e| io_error(&temp, e))?;
+                    drop(output); // GVFS завершает запись при закрытии файла.
+                    verify_existing(local, &temp)?;
                     missing.push((temp, target.as_path()));
                 }
                 Ok(_) => {
@@ -321,7 +496,7 @@ impl SmbOps for LocalFs {
         }
         verify_before_publish(existing, check)?;
         if existing_dir {
-            link_missing(&missing)
+            publish_missing(dir, &missing, check)
         } else {
             stage.publish(dir)
         }
@@ -342,6 +517,9 @@ impl SmbOps for LocalFs {
                     "rename target already exists",
                 ),
             ));
+        }
+        if is_gvfs(from) {
+            return gvfs_move(from, to);
         }
         fs::rename(from, to).map_err(|source| io_error(from, source))
     }
@@ -365,6 +543,16 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn space_check_reports_shortfall_without_rounding_down() {
+        let dir = Path::new("/audio");
+        check_space(dir, 1 << 20, 1 << 20).unwrap();
+        let err = check_space(dir, (1 << 20) + 1, 1 << 20)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("/audio") && err.contains("2 МиБ") && err.contains("1 МиБ"));
     }
 
     #[test]
@@ -412,6 +600,19 @@ mod tests {
             b"payload",
             "self-get must not truncate the file"
         );
+    }
+
+    #[test]
+    fn local_retry_reuses_identical_input_and_never_replaces_a_conflict() {
+        let root = StagedDir::new(&std::env::temp_dir()).unwrap();
+        let src = root.path().join("source.wav");
+        let dst = root.path().join("copy.wav");
+        fs::write(&src, b"same").unwrap();
+        LocalFs.get(&src, &dst).unwrap();
+        LocalFs.get(&src, &dst).unwrap();
+        fs::write(&src, b"diff").unwrap();
+        assert!(LocalFs.get(&src, &dst).is_err());
+        assert_eq!(fs::read(&dst).unwrap(), b"same");
     }
 
     #[test]
@@ -537,6 +738,21 @@ mod tests {
     }
 
     #[test]
+    fn gio_move_does_not_report_a_skipped_overwrite_as_success() {
+        if !Path::new("/usr/bin/gio").is_file() {
+            return; // GIO нужен только для GVFS.
+        }
+        let tmp = StagedDir::new(&std::env::temp_dir()).unwrap();
+        let src = tmp.path().join("mix 1.flac");
+        let dst = tmp.path().join("existing.flac");
+        fs::write(&src, b"new").unwrap();
+        fs::write(&dst, b"original").unwrap();
+        assert!(gvfs_move(&src, &dst).is_err());
+        assert_eq!(fs::read(&dst).unwrap(), b"original");
+        assert_eq!(fs::read(&src).unwrap(), b"new");
+    }
+
+    #[test]
     fn rename_moves_file_and_refuses_existing_target() {
         let dir = temp_dir("rename");
         fs::write(dir.join("song.wav"), b"x").unwrap();
@@ -603,6 +819,33 @@ mod tests {
             .into_iter()
             .map(|entry| (entry.name, entry.is_dir, entry.size))
             .collect()
+    }
+
+    #[test]
+    fn single_input_rejects_work_links_to_a_neighbour() {
+        let root = StagedDir::new(&std::env::temp_dir()).unwrap();
+        let dir = root.path();
+        let work = dir.join("work");
+        fs::create_dir(&work).unwrap();
+        let other = dir.join("neighbour.wav");
+        fs::write(&other, b"other").unwrap();
+        let name = "song.m4a";
+        fs::write(dir.join(name), b"audio").unwrap();
+        let copy = work.join(name);
+        fs::write(&copy, b"other").unwrap();
+        assert!(check_single_input(dir, &work, name).is_err());
+        assert_eq!(fs::read(&copy).unwrap(), b"other");
+        fs::remove_file(&copy).unwrap();
+        fs::hard_link(&other, &copy).unwrap();
+        assert!(check_single_input(dir, &work, name).is_err());
+        fs::remove_file(&copy).unwrap();
+        std::os::unix::fs::symlink(&other, &copy).unwrap();
+        assert!(check_single_input(dir, &work, name).is_err());
+        fs::remove_file(&copy).unwrap();
+        fs::remove_file(dir.join(name)).unwrap();
+        std::os::unix::fs::symlink(&other, dir.join(name)).unwrap();
+        assert!(check_single_input(dir, &work, name).is_err());
+        assert_eq!(fs::read(other).unwrap(), b"other");
     }
 
     #[test]

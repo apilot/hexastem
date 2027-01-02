@@ -70,26 +70,31 @@ pub fn parse_device_choice(raw: &str) -> Result<DeviceChoice, String> {
 
 /// `[N/A]` не мешает ручному выбору, но не участвует в сравнении памяти.
 pub fn parse_gpu_list(output: &str) -> Vec<GpuEntry> {
-    let mut gpus = Vec::new();
-    for line in output.lines() {
-        let fields: Vec<&str> = line.split(',').map(str::trim).collect();
-        let [index, name, uuid, free] = fields.as_slice() else {
-            continue;
-        };
-        let (Ok(index), Some(uuid)) = (index.parse::<u32>(), uuid.strip_prefix("GPU-")) else {
-            continue;
-        };
-        if name.is_empty() || uuid.is_empty() {
-            continue;
+    gpu_rows(output).map(|(gpu, _)| gpu).collect()
+}
+
+/// Общий объём нужен только для подписи в TUI, не для выбора карты.
+pub(crate) fn gpu_rows(output: &str) -> impl Iterator<Item = (GpuEntry, Option<u64>)> + '_ {
+    output.lines().filter_map(|line| {
+        let mut fields = line.split(',').map(str::trim);
+        let index = fields.next()?.parse().ok()?;
+        let name = fields.next()?;
+        let uuid = fields.next()?.strip_prefix("GPU-")?;
+        let free_mib = fields.next()?.parse().ok();
+        let total = fields.next().and_then(|n| n.parse().ok());
+        if name.is_empty() || uuid.is_empty() || fields.next().is_some() {
+            return None;
         }
-        gpus.push(GpuEntry {
-            index,
-            name: (*name).to_string(),
-            uuid: uuid.to_string(),
-            free_mib: free.parse().ok(),
-        });
-    }
-    gpus
+        Some((
+            GpuEntry {
+                index,
+                name: name.into(),
+                uuid: uuid.into(),
+                free_mib,
+            },
+            total,
+        ))
+    })
 }
 
 /// Снимок всех карт без изменения окружения процесса.
@@ -107,7 +112,7 @@ pub fn enumerate_gpus() -> Vec<GpuEntry> {
 }
 
 pub(crate) const GPU_LIST_ARGS: [&str; 2] = [
-    "--query-gpu=index,name,uuid,memory.free",
+    "--query-gpu=index,name,uuid,memory.free,memory.total",
     "--format=csv,noheader,nounits",
 ];
 
@@ -297,7 +302,7 @@ mod tests {
     #[test]
     fn enumerate_uses_injected_program_and_handles_absence() {
         let gpus = enumerate_gpus_with(|args| {
-            assert!(args[0].ends_with(",memory.free"));
+            assert!(args[0].ends_with(",memory.free,memory.total"));
             assert!(args[1].contains("nounits"));
             Some(TWO_GPUS.to_string())
         });

@@ -27,6 +27,8 @@ pub struct TuiSettings {
     pub remote_dir: String,
     /// Локальная рабочая директория.
     pub local_dir: String,
+    /// Общая коррекция громкости до разделения.
+    pub normalize: bool,
     /// Дедупликация включена.
     pub dedup: bool,
     /// Локальная папка вместо SMB (remote читается с диска).
@@ -36,7 +38,7 @@ pub struct TuiSettings {
     pub device: String,
     /// Язык интерфейса: `ru` | `en` (см. `i18n::Lang`).
     pub lang: String,
-    /// Тема оформления: ASCII-имя из `theme::ALL` (`None` — авто-детект kitty).
+    /// Имя встроенной темы либо `system` (`None` — тоже системная палитра).
     pub theme: Option<String>,
 }
 
@@ -47,6 +49,7 @@ impl Default for TuiSettings {
             share: String::new(),
             remote_dir: String::new(),
             local_dir: String::new(),
+            normalize: true,
             dedup: true,
             local_mode: false,
             device: "auto".to_string(),
@@ -117,6 +120,7 @@ mod tests {
             share: "media".into(),
             remote_dir: "/recordings 2026".into(),
             local_dir: "/tmp/work".into(),
+            normalize: false,
             dedup: false,
             local_mode: true,
             device: "auto".to_string(),
@@ -169,6 +173,7 @@ mod tests {
 
         assert_eq!(settings.host, "nas");
         assert_eq!(settings.share, "", "остальные поля — дефолтные");
+        assert!(settings.normalize, "для старых пресетов используется Авто");
         assert!(settings.dedup, "дедупликация по умолчанию включена");
         assert!(!settings.local_mode);
     }

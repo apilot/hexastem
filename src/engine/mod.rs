@@ -2,8 +2,8 @@
 //!
 //! Конвейер чанка (эталон — elicwhite/bs-roformer-web, см.
 //! `docs/tasks/2026-10-14-native-rust-engine.md`):
-//! WAV → (ресемпл в 44.1k) → чанки 176400 → STFT → ONNX → iSTFT →
-//! кроссфейд-склейка → (ресемпл обратно) → WAV/FLAC.
+//! WAV → (общая коррекция громкости) → (ресемпл в 44.1k) → чанки 176400 →
+//! STFT → ONNX → iSTFT → кроссфейд → (ресемпл обратно) → (защита пиков) → FLAC.
 //!
 //! Модули независимы и чистые: `wav` (I/O), `resample` (rubato),
 //! `stft` (rustfft), `chunker` (нарезка/склейка).
@@ -11,6 +11,8 @@
 pub mod chunker;
 pub mod device;
 pub mod flac_stream;
+pub(crate) mod input;
+pub(crate) mod loudness;
 pub mod native;
 pub mod ort_session;
 pub mod resample;

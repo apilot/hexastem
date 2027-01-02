@@ -1,7 +1,7 @@
 //! Оркестратор батча: план (скан/фильтр/resume) и цикл per-file.
 //!
 //! Сценарий [`Pipeline::run`]:
-//! 1. листинг SMB-директории → [`plan`]: только `*.wav`, скип `CONVERTED_*`
+//! 1. листинг SMB-директории → [`plan`]: аудиофайлы, скип `CONVERTED_*`
 //!    и `DUPLICATE_*`, resume-скип (все 6 стемов уже на NAS = файл обработан);
 //! 2. download всех pending в локальную рабочую директорию (отказ файла —
 //!    в отчёт, батч продолжается);
@@ -48,6 +48,8 @@ pub const EXPECTED_STEM_COUNT: usize = EXPECTED_STEMS.len();
 /// напрямую в колбэк `separate_batch`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EngineEvent {
+    /// Временный PCM доступен до конца обработки файла. Исходное имя не меняется.
+    Decoded { file: PathBuf, pcm: PathBuf },
     /// Прогресс (загрузка модели / разделение файла).
     Progress {
         /// Локальный путь файла.
@@ -102,6 +104,16 @@ pub trait SmbOps {
     fn get(&self, remote: &Path, local: &Path) -> Result<(), AppError>;
     /// Заливка локального файла на шару.
     fn put(&self, local: &Path, remote: &Path) -> Result<(), AppError>;
+    /// Проверка готового FLAC при resume. Виртуальные хранилища без
+    /// декодера возвращают None; LocalFs и SMB проверяют каждый кадр.
+    fn stem_info(
+        &self,
+        _path: &Path,
+        _check: &dyn Fn() -> Result<(), AppError>,
+    ) -> Result<Option<(u32, u64)>, AppError> {
+        Ok(None)
+    }
+
     /// Публикация финализированного набора. Для SMB остаётся пофайловой;
     /// LocalFs сначала готовит все файлы рядом с конечным каталогом.
     fn put_stems(
@@ -139,11 +151,31 @@ impl SmbOps for SmbClient {
     }
 
     fn get(&self, remote: &Path, local: &Path) -> Result<(), AppError> {
-        SmbClient::get(self, remote, local)
+        self.download_input(remote, local)
     }
 
     fn put(&self, local: &Path, remote: &Path) -> Result<(), AppError> {
         SmbClient::put(self, local, remote)
+    }
+
+    fn stem_info(
+        &self,
+        path: &Path,
+        check: &dyn Fn() -> Result<(), AppError>,
+    ) -> Result<Option<(u32, u64)>, AppError> {
+        check()?;
+        let scratch = crate::local_fs::StagedDir::new(&std::env::temp_dir())?;
+        let copy = scratch.path().join("resume.flac");
+        SmbClient::get(self, path, &copy)?;
+        crate::engine::flac_stream::verify_flac(&copy, check).map(Some)
+    }
+
+    fn put_stems(
+        &self,
+        uploads: &[(PathBuf, PathBuf)],
+        check: &dyn Fn() -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        self.put_verified_stems(uploads, check)
     }
 
     fn create_dir(&self, dir: &Path) -> Result<(), AppError> {
@@ -195,7 +227,7 @@ pub struct BatchPlan {
     pub skipped_done: Vec<String>,
 }
 
-/// План батча из листинга SMB-директории: только `*.wav`, скип `CONVERTED_*`
+/// План батча из листинга SMB-директории: аудиофайлы, скип `CONVERTED_*`
 /// и `DUPLICATE_*`, скип уже обработанного (resume: у файла есть
 /// `<basename>/` со всеми 6 стемами). Проверка resume идёт через
 /// инжектируемый `smb` — тестируется на моке.
@@ -206,7 +238,8 @@ pub fn plan(
     stem_ext: &str,
 ) -> Result<BatchPlan, AppError> {
     let mut batch = BatchPlan::default();
-    for entry in entries.iter().filter(|e| e.is_wav()) {
+    check_input_names(entries)?;
+    for entry in entries.iter().filter(|e| e.is_audio()) {
         if entry.name.starts_with(CONVERTED_PREFIX) {
             batch.skipped_converted.push(entry.name.clone());
         } else if entry.name.starts_with(DUPLICATE_PREFIX) {
@@ -218,6 +251,50 @@ pub fn plan(
         }
     }
     Ok(batch)
+}
+
+/// Для одиночного запуска проверяем владельцев именно его каталога стемов.
+/// Остальные записи не участвуют ни в resume, ни в дедупликации, ни в retry.
+pub(crate) fn select_audio_file(entries: &mut Vec<SmbEntry>, name: &str) -> Result<(), AppError> {
+    if !entries.iter().any(|e| e.name == name && e.is_audio()) {
+        return Err(AppError::Config(format!(
+            "Ожидался аудиофайл WAV, M4A, MP3 или FLAC: {name}"
+        )));
+    }
+    let target = output_base(name).to_lowercase();
+    entries.retain(|e| e.is_audio() && output_base(&e.name).to_lowercase() == target);
+    check_input_names(entries)?;
+    entries.retain(|e| e.name == name);
+    Ok(())
+}
+
+fn output_base(name: &str) -> &str {
+    stem_dir_name(name.strip_prefix(CONVERTED_PREFIX).unwrap_or(name))
+}
+
+/// Проверяем до resume: у `mix.wav` и `mix.mp3` один каталог результатов.
+/// Уже переименованный оригинал тоже владеет этим каталогом.
+pub fn check_input_names(entries: &[SmbEntry]) -> Result<(), AppError> {
+    let mut owners = HashMap::new();
+    for entry in entries
+        .iter()
+        .filter(|e| e.is_audio() && !e.name.starts_with(DUPLICATE_PREFIX))
+    {
+        let base = output_base(&entry.name);
+        if matches!(base, "" | "." | "..") {
+            return Err(AppError::Config(format!(
+                "некорректное имя аудиофайла: {}",
+                entry.name
+            )));
+        }
+        if let Some(previous) = owners.insert(base.to_lowercase(), &entry.name) {
+            return Err(AppError::Config(format!(
+                "Один каталог стемов: {previous} и {}. Переименуйте один файл.",
+                entry.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Resume: на NAS есть директория `<basename>/` со всеми 6 стемами.
@@ -232,7 +309,33 @@ fn resume_done(
     if !smb.remote_exists(&stems_dir)? {
         return Ok(false);
     }
-    Ok(has_all_stems(&smb.list(&stems_dir)?, stem_ext))
+    let entries = smb.list(&stems_dir)?;
+    if !has_all_stems(&entries, stem_ext) {
+        return Ok(false);
+    }
+    let mut format = None;
+    for stem in EXPECTED_STEMS {
+        let expected = format!("{stem}.{stem_ext}");
+        let mut matches = entries
+            .iter()
+            .filter(|e| e.name.eq_ignore_ascii_case(&expected));
+        let Some(entry) = matches.next() else {
+            return Ok(false);
+        };
+        if matches.next().is_some() {
+            return Ok(false);
+        }
+        match smb.stem_info(&stems_dir.join(&entry.name), &|| Ok(())) {
+            Ok(Some(info)) if format.is_some_and(|prev| prev != info) => return Ok(false),
+            Ok(Some(info)) => format = Some(info),
+            Ok(None) => (),
+            // Не пропускаем повреждённый набор. При повторной публикации
+            // конфликтующие файлы защищены от перезаписи.
+            Err(AppError::Dsp(_)) => return Ok(false),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(true)
 }
 
 /// Все 6 ожидаемых стемов `<stem>.<ext>` есть в листинге (регистр не важен).
@@ -241,7 +344,7 @@ fn has_all_stems(entries: &[SmbEntry], stem_ext: &str) -> bool {
         let expected = format!("{stem}.{stem_ext}");
         entries
             .iter()
-            .any(|e| !e.is_dir && e.name.eq_ignore_ascii_case(&expected))
+            .any(|e| !e.is_dir && e.size > 0 && e.name.eq_ignore_ascii_case(&expected))
     })
 }
 
@@ -394,6 +497,21 @@ impl<'a> Pipeline<'a> {
     /// построила план сама и положила скипы в отчёт без повторного скана.
     pub fn execute(&self, plan: &BatchPlan) -> Result<BatchResult, AppError> {
         let started = Instant::now();
+        if !plan.pending.is_empty() {
+            std::fs::create_dir_all(&self.local_dir).map_err(|source| AppError::Io {
+                path: self.local_dir.clone(),
+                source,
+            })?;
+            let needed = plan
+                .pending
+                .iter()
+                .fold(0u64, |sum, entry| sum.saturating_add(entry.size));
+            crate::local_fs::check_space(
+                &self.local_dir,
+                needed,
+                crate::local_fs::available_bytes(&self.local_dir)?,
+            )?;
+        }
         let (downloaded, mut results) = self.download_all(&plan.pending);
         let pass = self.dedup_pass(&downloaded, &mut results);
         self.separate_and_finalize(&pass.worklist, &mut results);
@@ -484,6 +602,7 @@ impl<'a> Pipeline<'a> {
             // CLI — в терминал, TUI — в общий канал событий (таб Log).
             // Device — событие шапки TUI, пайплайн не использует.
             EngineEvent::Progress { .. }
+            | EngineEvent::Decoded { .. }
             | EngineEvent::BatchDone { .. }
             | EngineEvent::Device { .. } => {}
             EngineEvent::FileDone { file, stems, .. } => {
@@ -717,6 +836,11 @@ fn analyze_downloaded(downloaded: &[Downloaded]) -> (Vec<Option<FileAnalysis>>, 
     let mut analyses = Vec::with_capacity(downloaded.len());
     let mut unparseable = Vec::new();
     for entry in downloaded {
+        // Не сравниваем сжатые источники по эвристикам PCM-рекордера.
+        if crate::engine::input::demuxer(&entry.local).is_some() {
+            analyses.push(None);
+            continue;
+        }
         let parsed = dedup::analyze_file(&entry.local).ok().flatten();
         if parsed.is_none() {
             unparseable.push(entry.name.clone());
@@ -1170,7 +1294,70 @@ mod tests {
     // --- план -------------------------------------------------------------------
 
     #[test]
-    fn plan_skips_converted_and_non_wav() {
+    fn plan_handles_mixed_audio_and_rejects_shared_output_before_resume() {
+        let smb = MockSmb::new();
+        let mut entries = [
+            "a.Wav",
+            "b.M4A",
+            "c.Mp3",
+            "d.flac",
+            "CONVERTED_done.mp3",
+            "DUPLICATE_dup.flac",
+            "readme.txt",
+        ]
+        .map(file_entry);
+        let batch = plan(&entries, &smb, Path::new("/remote"), EXT).unwrap();
+        assert_eq!(batch.pending, entries[..4]);
+        assert_eq!(batch.skipped_converted, ["CONVERTED_done.mp3"]);
+        assert_eq!(batch.skipped_duplicate, ["DUPLICATE_dup.flac"]);
+        for conflict in ["a.mp3", "Done .m4a"] {
+            entries[6] = file_entry(conflict);
+            assert!(plan(&entries, &smb, Path::new("/remote"), EXT)
+                .unwrap_err()
+                .to_string()
+                .contains(conflict));
+        }
+    }
+
+    #[test]
+    fn single_file_checks_its_own_output_before_resume() {
+        for conflict in ["Mix .mp3", "CONVERTED_MIX.wav"] {
+            let mut entries = vec![file_entry("mix.m4a"), file_entry(conflict)];
+            assert!(select_audio_file(&mut entries, "mix.m4a")
+                .unwrap_err()
+                .to_string()
+                .contains(conflict));
+        }
+        let smb = MockSmb::new().with_exists("/remote/mix").with_dir(
+            "/remote/mix",
+            &[
+                "vocals.flac",
+                "drums.flac",
+                "bass.flac",
+                "guitar.flac",
+                "piano.flac",
+                "other.flac",
+            ],
+        );
+        for name in ["mix.m4a", "CONVERTED_mix.m4a", "DUPLICATE_mix.m4a"] {
+            let mut entries = vec![
+                file_entry("other.mp3"),
+                file_entry("other.wav"),
+                file_entry(name),
+            ];
+            select_audio_file(&mut entries, name).unwrap();
+            let batch = plan(&entries, &smb, Path::new("/remote"), EXT).unwrap();
+            assert!(batch.pending.is_empty());
+            match name {
+                "mix.m4a" => assert_eq!(batch.skipped_done, [name]),
+                "CONVERTED_mix.m4a" => assert_eq!(batch.skipped_converted, [name]),
+                _ => assert_eq!(batch.skipped_duplicate, [name]),
+            }
+        }
+    }
+
+    #[test]
+    fn plan_skips_converted_and_non_audio() {
         let smb = MockSmb::new();
         let entries = vec![
             wav_entry("a.wav"),
@@ -1292,6 +1479,36 @@ mod tests {
         ];
         assert!(has_all_stems(&entries, "flac"));
         assert!(!has_all_stems(&entries[..5], "flac"), "5 of 6 is not done");
+    }
+
+    #[test]
+    fn resume_requires_six_decodable_aligned_stems() {
+        let root = crate::local_fs::StagedDir::new(&std::env::temp_dir()).unwrap();
+        let dest = root.path().join("mix");
+        std::fs::create_dir(&dest).unwrap();
+        let check = || resume_done(&crate::local_fs::LocalFs, root.path(), "mix", "flac").unwrap();
+        for name in EXPECTED_STEMS {
+            crate::engine::flac_stream::FlacStreamWriter::new(
+                &dest.join(format!("{name}.flac")),
+                44100,
+                500,
+            )
+            .unwrap()
+            .finish()
+            .unwrap();
+        }
+        assert!(check());
+        let last = dest.join("other.flac");
+        std::fs::remove_file(&last).unwrap();
+        crate::engine::flac_stream::FlacStreamWriter::new(&last, 44100, 501)
+            .unwrap()
+            .finish()
+            .unwrap();
+        assert!(!check());
+        std::fs::write(&last, b"fLaC").unwrap();
+        assert!(!check());
+        std::fs::write(&last, []).unwrap();
+        assert!(!check());
     }
 
     // --- цикл per-file -------------------------------------------------------------

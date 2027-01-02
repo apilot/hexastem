@@ -13,6 +13,7 @@ use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use crate::engine::device::parse_device_choice;
 use crate::envelope::StereoEnvelope;
 use crate::install::InstallPlan;
 use crate::pipeline::{FileStatus, EXPECTED_STEM_COUNT};
@@ -20,14 +21,14 @@ use crate::tui::devices::DeviceSnapshot;
 use crate::tui::event::{
     AppEvent, BatchOutcome, InstallFailure, InstallSummary, PlanSummary, RunSpec, Stage,
 };
-use crate::tui::gpu::{GpuEvent, GpuInfo};
+use crate::tui::gpu::{GpuEvent, GpuInfo, GpuOption};
 use crate::tui::i18n::{tr, Lang, StrTable};
 use crate::tui::log::{format_hhmmss, now_unix_secs, LogBuffer, PAGE_LINES};
-use crate::tui::pathmode::normalize_pasted_path;
+use crate::tui::pathmode::{dropped_path, mounted_input, normalize_pasted_path};
 use crate::tui::persist::TuiSettings;
 use crate::tui::popup::{PopupView, TextFieldView};
 use crate::tui::sysinstall::OsFamily;
-use crate::tui::widgets::{GpuView, Tab, TABS};
+use crate::tui::widgets::{FileErrorDialog, GpuView, Tab, TABS};
 
 /// Глубина истории утилизации GPU для спарклайна шапки (btop-стиль).
 const GPU_HISTORY_CAP: usize = 40;
@@ -61,10 +62,10 @@ pub enum ValidationStatus {
     Idle,
     /// Идёт тяжёлая проверка (листинг шары в spawn_blocking).
     Checking,
-    /// Проверки пройдены; `wav_count` — найдено .wav листингом директории.
+    /// Проверки пройдены; `wav_count` — число аудиофайлов в выбранном источнике.
     /// Старт не блокируется даже при нуле, но факт виден до запуска:
     /// прогон подтверждается повторным Enter.
-    Ok { wav_count: usize },
+    Ok { wav_count: usize, single_file: bool },
     /// Ошибка (текст показывается в попапе); `field` — поле, к которому
     /// привязана ошибка быстрых проверок (`None` — тяжёлая валидация/сеть:
     /// конкретное поле по тексту ошибки не определяется).
@@ -82,6 +83,15 @@ impl ValidationStatus {
             _ => None,
         }
     }
+}
+
+/// Вид прогресса на вкладке файлов в текущем сеансе.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProgressMode {
+    #[default]
+    Wave,
+    Bar,
+    Braille,
 }
 
 /// Экраны приложения.
@@ -135,7 +145,7 @@ pub struct FileView {
     /// `true` — pct оценочный (движок на separate даёт честный процент,
     /// поллер — нет), UI помечает такой процент тильдой «~NN%».
     pub estimated: bool,
-    /// Полная стерео-огибающая пиков (после download; ровно 1 раз на файл).
+    /// Стерео-огибающая RMS для графика разделения.
     pub envelope: Option<Arc<StereoEnvelope>>,
     /// Терминальный исход (Ok/Failed/Duplicate/Skipped).
     pub outcome: Option<FileOutcome>,
@@ -224,7 +234,7 @@ fn byte_index(value: &str, char_index: usize) -> usize {
         .map_or(value.len(), |(byte, _)| byte)
 }
 
-/// Фокус попапа запуска: четыре текстовых поля и два переключателя.
+/// Фокус попапа запуска: текстовые поля, устройство и переключатели.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Focus {
     #[default]
@@ -233,17 +243,19 @@ pub enum Focus {
     RemoteDir,
     LocalDir,
     Device,
+    Normalize,
     Dedup,
     LocalMode,
 }
 
 /// Порядок обхода фокуса Tab/Shift-Tab (кольцевой).
-const FOCUS_ORDER: [Focus; 7] = [
+const FOCUS_ORDER: [Focus; 8] = [
     Focus::Host,
     Focus::Share,
     Focus::RemoteDir,
     Focus::LocalDir,
     Focus::Device,
+    Focus::Normalize,
     Focus::Dedup,
     Focus::LocalMode,
 ];
@@ -281,11 +293,12 @@ pub struct ConfigState {
     pub share: TextField,
     pub remote_dir: TextField,
     pub local_dir: TextField,
+    pub normalize: bool,
     pub dedup: bool,
     pub local_mode: bool,
     /// Выбранное устройство (`auto`/`cpu`/`GPU-<uuid>`) — цикл пробелом/←→.
     pub device: String,
-    device_options: Vec<String>,
+    device_options: Option<Vec<GpuOption>>,
     pub focus: Focus,
     pub validation: ValidationStatus,
     /// Статус-строка распознанного SMB/GVFS-paste (`None` — обычная вставка).
@@ -300,28 +313,89 @@ impl ConfigState {
             share: TextField::new(preset.share.clone()),
             remote_dir: TextField::new(preset.remote_dir.clone()),
             local_dir: TextField::new(preset.local_dir.clone()),
+            normalize: preset.normalize,
             dedup: preset.dedup,
             local_mode: preset.local_mode,
-            device: preset.device.clone(),
-            device_options: vec!["auto".into(), "cpu".into()],
-            focus: Focus::default(),
+            device: parse_device_choice(&preset.device)
+                .map(|choice| choice.as_setting())
+                .unwrap_or_else(|_| preset.device.clone()),
+            device_options: None,
+            focus: if preset.local_mode {
+                Focus::RemoteDir
+            } else {
+                Focus::Host
+            },
             validation: ValidationStatus::Idle,
             hint: None,
         }
     }
 
-    /// Вставка в попапе: SMB/GVFS-путь разбирается на поля (host/share/
-    /// remote_dir, local mode выключается) со статус-строкой; иначе — текст
-    /// в активное поле по фокусу.
+    /// Вставка в открытом диалоге и перенос на главный экран используют один разбор.
     pub fn paste_text(&mut self, text: &str, smb_hint: &'static str) {
-        if self.apply_smb_hint(text, smb_hint) {
+        self.apply_paste(text, smb_hint, false);
+    }
+
+    fn apply_paste(&mut self, text: &str, smb_hint: &'static str, prefill: bool) {
+        let raw = unquote_path(text);
+        if raw.contains(['\n', '\r']) {
+            self.invalidate_validation();
             return;
         }
+        if self.apply_smb_hint(raw, smb_hint) {
+            return;
+        }
+        let Some(path) = dropped_path(raw) else {
+            // Некорректный file:// не должен подтверждать старый источник из пресета.
+            self.remote_dir = TextField::new("");
+            self.focus = Focus::RemoteDir;
+            self.hint = None;
+            self.invalidate_validation();
+            return;
+        };
+        let input = Path::new(&path);
         self.hint = None;
-        if let Some(field) = self.focused_field_mut() {
-            field.insert_str(&sanitize_paste(text));
+        if input.is_absolute() {
+            if !prefill && self.focus == Focus::LocalDir && !input.is_file() {
+                self.local_dir = TextField::new(path);
+            } else if !prefill
+                && self.focus == Focus::RemoteDir
+                && !self.local_mode
+                && !raw.starts_with("file://")
+                && !input.exists()
+            {
+                // Вручную вставленный /records может быть каталогом внутри SMB-шары.
+                self.remote_dir = TextField::new(path);
+            } else {
+                self.set_local_input(&path);
+            }
+        } else if prefill {
+            self.remote_dir = TextField::new(path);
+            self.focus = Focus::RemoteDir;
+        } else if let Some(field) = self.focused_field_mut() {
+            field.insert_str(text.trim_end_matches(['\n', '\r']));
         }
         self.invalidate_validation();
+    }
+
+    /// При перетаскивании предлагаем отдельную рабочую папку. Проверка
+    /// канонических путей (включая симлинки) остаётся обязательной.
+    fn set_local_input(&mut self, path: &str) {
+        let work = self.local_dir.as_str().trim();
+        let input = Path::new(path);
+        let parent = super::input_dir(input, input.is_file());
+        let previous = Path::new(self.remote_dir.as_str());
+        let previous_default =
+            super::input_dir(previous, previous.is_file()).join(".hexastem-work");
+        if work.is_empty()
+            || Path::new(work) == input
+            || Path::new(work) == parent
+            || Path::new(work) == previous_default
+        {
+            self.local_dir = TextField::new(parent.join(".hexastem-work").to_string_lossy());
+        }
+        self.remote_dir = TextField::new(path);
+        self.local_mode = true;
+        self.focus = Focus::RemoteDir;
     }
 
     /// Распознать SMB/GVFS-путь и заполнить поля. `true` — распознан.
@@ -330,12 +404,30 @@ impl ConfigState {
         let Some(found) = normalize_pasted_path(text) else {
             return false;
         };
+        let mounted = mounted_input(text.trim(), &found);
         self.host = TextField::new(found.host);
         self.share = TextField::new(found.share);
-        self.remote_dir = TextField::new(found.remote_dir);
-        self.local_mode = false;
+        self.local_mode = mounted.is_some();
+        if let Some(path) = mounted {
+            // Сохраняем путь FUSE в пресете. Если ресурс отключится, не
+            // подключаемся повторно через smbclient от другого пользователя.
+            self.remote_dir = TextField::new(path.to_string_lossy());
+            if self.local_dir.as_str().trim().is_empty() {
+                if let Some(home) = std::env::home_dir() {
+                    self.local_dir =
+                        TextField::new(home.join(".cache/hexastem/work").to_string_lossy());
+                }
+            }
+            self.hint = None;
+        } else {
+            self.remote_dir = TextField::new(if found.remote_dir.is_empty() {
+                ".".to_string()
+            } else {
+                found.remote_dir
+            });
+            self.hint = Some(hint.to_string());
+        }
         self.focus = Focus::RemoteDir;
-        self.hint = Some(hint.to_string());
         self.invalidate_validation();
         true
     }
@@ -346,7 +438,9 @@ impl ConfigState {
     /// ENTER-провера).
     fn invalidate_validation(&mut self) {
         match &mut self.validation {
-            ValidationStatus::Ok { .. } => self.validation = ValidationStatus::Idle,
+            ValidationStatus::Checking | ValidationStatus::Ok { .. } => {
+                self.validation = ValidationStatus::Idle
+            }
             ValidationStatus::Failed { field, .. } if field.is_some() => *field = None,
             _ => {}
         }
@@ -358,7 +452,7 @@ impl ConfigState {
             Focus::Share => Some(&mut self.share),
             Focus::RemoteDir => Some(&mut self.remote_dir),
             Focus::LocalDir => Some(&mut self.local_dir),
-            Focus::Device | Focus::Dedup | Focus::LocalMode => None,
+            Focus::Device | Focus::Normalize | Focus::Dedup | Focus::LocalMode => None,
         }
     }
 
@@ -368,7 +462,7 @@ impl ConfigState {
             Focus::Share => Some(&self.share),
             Focus::RemoteDir => Some(&self.remote_dir),
             Focus::LocalDir => Some(&self.local_dir),
-            Focus::Device | Focus::Dedup | Focus::LocalMode => None,
+            Focus::Device | Focus::Normalize | Focus::Dedup | Focus::LocalMode => None,
         }
     }
 
@@ -401,6 +495,7 @@ impl ConfigState {
             share: self.share.as_str().trim().to_string(),
             remote_dir: PathBuf::from(self.remote_dir.as_str().trim()),
             local_dir: PathBuf::from(self.local_dir.as_str().trim()),
+            normalize: self.normalize,
             dedup: self.dedup,
             local_mode: self.local_mode,
             device: self.device.clone(),
@@ -416,11 +511,14 @@ impl ConfigState {
             return; // системные комбинации в поля не вводим
         }
         match key.code {
-            KeyCode::Tab => {
-                self.focus = if key.modifiers.contains(KeyModifiers::SHIFT) {
-                    self.focus.prev()
-                } else {
-                    self.focus.next()
+            KeyCode::BackTab | KeyCode::Tab => {
+                let back =
+                    key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT);
+                self.focus = match (self.local_mode, self.focus, back) {
+                    (true, Focus::RemoteDir, true) => Focus::LocalMode,
+                    (true, Focus::LocalMode, false) => Focus::RemoteDir,
+                    (_, _, true) => self.focus.prev(),
+                    _ => self.focus.next(),
                 };
             }
             KeyCode::Backspace => {
@@ -461,6 +559,14 @@ impl ConfigState {
             self.cycle_device(forward);
             return;
         }
+        if matches!(
+            self.focus,
+            Focus::LocalMode | Focus::Normalize | Focus::Dedup
+        ) {
+            self.on_char(' ');
+            self.invalidate_validation();
+            return;
+        }
         if let Some(field) = self.focused_field_mut() {
             if forward {
                 field.right();
@@ -473,6 +579,7 @@ impl ConfigState {
     fn on_char(&mut self, c: char) {
         match self.focus {
             Focus::Device if c == ' ' => self.cycle_device(true),
+            Focus::Normalize if c == ' ' => self.normalize = !self.normalize,
             Focus::Dedup if c == ' ' => self.dedup = !self.dedup,
             Focus::LocalMode if c == ' ' => self.local_mode = !self.local_mode,
             _ => {
@@ -483,16 +590,53 @@ impl ConfigState {
         }
     }
 
+    /// Подпись — только для экрана. В пресет и в движок идёт исходный выбор.
+    fn device_label(&self, tr: &StrTable) -> (String, Option<String>) {
+        if self.device == "cpu" {
+            return ("CPU".into(), None);
+        }
+        let auto = self.device == "auto";
+        let prefix = if auto {
+            format!("{} · ", tr.device_auto)
+        } else {
+            String::new()
+        };
+        let Some(cards) = &self.device_options else {
+            return (format!("{prefix}{}", tr.device_scanning), None);
+        };
+        let uuid = self.device.strip_prefix("GPU-");
+        let Some(card) = cards.iter().find(|card| {
+            if auto {
+                card.automatic
+            } else {
+                uuid.is_some_and(|id| id.eq_ignore_ascii_case(&card.gpu.uuid))
+            }
+        }) else {
+            let message = if auto {
+                tr.auto_unavailable
+            } else {
+                tr.device_missing
+            };
+            return (format!("{prefix}{message}"), None);
+        };
+        (format!("{prefix}{}", card.label()), Some(card.memory(tr)))
+    }
+
     /// Клавиши перебирают снимок, не запуская nvidia-smi на каждое нажатие.
     fn cycle_device(&mut self, forward: bool) {
-        let options = &self.device_options;
-        let index = options.iter().position(|o| *o == self.device).unwrap_or(0);
-        let next = if forward {
-            (index + 1) % options.len()
-        } else {
-            (index + options.len() - 1) % options.len()
+        let cards = self.device_options.as_deref().unwrap_or_default();
+        let mut options = vec!["auto".to_string()];
+        options.extend(cards.iter().map(|card| format!("GPU-{}", card.gpu.uuid)));
+        options.push("cpu".into());
+        let next = match options
+            .iter()
+            .position(|o| o.eq_ignore_ascii_case(&self.device))
+        {
+            None => 0,
+            Some(i) if forward => (i + 1) % options.len(),
+            Some(i) => (i + options.len() - 1) % options.len(),
         };
-        self.device = options[next].clone();
+        self.device = options.swap_remove(next);
         self.invalidate_validation();
     }
 }
@@ -562,8 +706,11 @@ pub struct App {
     model_pct: Option<f64>,
     /// Таблица файлов в порядке плана.
     files: Vec<FileView>,
-    /// Выбранная строка таблицы.
+    /// Последний файл, о котором пришли события стадии, независимо от курсора.
+    active_file: Option<usize>,
+    /// Выбор файла для повтора не зависит от навигации по парам дублей.
     selected: usize,
+    selected_pair: usize,
     /// Итог последнего завершённого прогона.
     outcome: Option<BatchOutcome>,
     /// Текст ошибки, если прогон не состоялся (скан/сеть/отмена до старта).
@@ -589,10 +736,13 @@ pub struct App {
     devices_rescan: bool,
     /// Активный таб нижней навигации.
     active_tab: Tab,
+    progress_mode: ProgressMode,
     /// Таб, из которого открыли Help (для возврата повторным `?`).
     tab_before_help: Option<Tab>,
     /// Открыт модальный диалог выхода во время прогона.
     confirm_quit: bool,
+    /// Снимок ошибки выбранной строки. Обработка других файлов продолжается.
+    file_error: Option<FileErrorDialog>,
     /// Идёт мягкая отмена: баннер «Прерывание…», выход — после BatchFinished.
     cancelling: bool,
     /// Подтверждён форс: убить движок немедленно (drain event loop'ом).
@@ -601,7 +751,7 @@ pub struct App {
     paste_prefill: Option<String>,
     /// Подтверждённый старт (повторный Enter после успешной валидации):
     /// спека для event loop'а — запустить прогон (drain).
-    confirmed_start: Option<RunSpec>,
+    confirmed_start: Option<(RunSpec, bool)>,
     /// Момент старта прогона: общий таймер и ETA в футере.
     run_started_at: Option<Instant>,
     /// Счётчик тиков: анимация indeterminate-баров и спиннеров.
@@ -676,7 +826,7 @@ impl App {
     /// Переключить тему по кругу (клавиши `t`/`T`); event loop сохранит выбор
     /// в пресет (`take_theme_dirty`).
     pub fn cycle_theme(&mut self, dir: i32) {
-        let count = crate::tui::theme::ALL.len() as i32;
+        let count = (crate::tui::theme::SYSTEM_INDEX + 1) as i32;
         self.theme_index = (self.theme_index as i32 + dir).rem_euclid(count) as usize;
         self.theme_dirty = true;
     }
@@ -715,7 +865,7 @@ impl App {
     }
 
     /// Забрать подтверждённую спеку (event loop запускает по ней прогон).
-    pub fn take_confirmed_start(&mut self) -> Option<RunSpec> {
+    pub fn take_confirmed_start(&mut self) -> Option<(RunSpec, bool)> {
         self.confirmed_start.take()
     }
 
@@ -724,23 +874,17 @@ impl App {
         std::mem::take(&mut self.force_kill)
     }
 
-    /// Преффилл попапа из paste вне попапа: SMB/GVFS-путь разбирается на
-    /// поля (host/share/remote_dir, SMB-режим), локальный — в Remote dir
-    /// с фокусом на нём.
+    /// Перенос с главного экрана всегда выбирает источник, независимо от пресета.
     pub fn prefill_remote_dir(&mut self, dir: &str) {
-        let Some(cfg) = self.config.as_mut() else {
-            return;
-        };
-        let hint = tr(self.lang).smb_hint;
-        if !cfg.apply_smb_hint(dir, hint) {
-            cfg.remote_dir = TextField::new(dir);
-            cfg.focus = Focus::RemoteDir;
+        if let Some(cfg) = self.config.as_mut() {
+            cfg.apply_paste(dir, tr(self.lang).smb_hint, true);
         }
     }
 
     /// Ручная очистка списка файлов (Idle/Finished, клавиша `x`).
     pub fn clear_files(&mut self) {
         self.files.clear();
+        self.active_file = None;
         self.selected = 0;
     }
 
@@ -756,12 +900,30 @@ impl App {
         &self.files
     }
 
+    pub(super) fn current_index(&self) -> Option<usize> {
+        if self.state != State::Running || self.model_pct.is_some() {
+            return None;
+        }
+        let i = self
+            .active_file
+            .or_else(|| (self.files.len() == 1).then_some(0))?;
+        self.files.get(i)?.outcome.is_none().then_some(i)
+    }
+
     pub fn selected_index(&self) -> usize {
         self.selected
     }
 
+    pub(super) fn selected_pair(&self) -> usize {
+        self.selected_pair
+    }
+
     pub fn selected_file(&self) -> Option<&FileView> {
         self.files.get(self.selected)
+    }
+
+    pub(super) fn file_error(&self) -> Option<&FileErrorDialog> {
+        self.file_error.as_ref()
     }
 
     pub fn outcome(&self) -> Option<&BatchOutcome> {
@@ -788,11 +950,9 @@ impl App {
     }
 
     /// Фоновый ответ не должен менять пресет или выбор, сделанный во время опроса.
-    pub(super) fn set_gpu_options(&mut self, cards: Vec<crate::engine::device::GpuEntry>) {
+    pub(super) fn set_gpu_options(&mut self, cards: Vec<GpuOption>) {
         if let Some(cfg) = self.config.as_mut() {
-            cfg.device_options.truncate(2);
-            cfg.device_options
-                .extend(cards.into_iter().map(|gpu| format!("GPU-{}", gpu.uuid)));
+            cfg.device_options = Some(cards);
         }
     }
 
@@ -803,17 +963,23 @@ impl App {
             value: f.as_str().to_string(),
             cursor: f.cursor(),
         };
+        let (device, memory) = cfg.device_label(tr(self.lang));
         Some(PopupView {
             host: field(&cfg.host),
             share: field(&cfg.share),
             remote_dir: field(&cfg.remote_dir),
             local_dir: field(&cfg.local_dir),
+            normalize: cfg.normalize,
             dedup: cfg.dedup,
             local_mode: cfg.local_mode,
-            device: cfg.device.clone(),
+            device,
             focus: cfg.focus,
             validation: cfg.validation.clone(),
-            hint: cfg.hint.clone(),
+            hint: if cfg.focus == Focus::Device {
+                memory
+            } else {
+                cfg.hint.clone().or(memory)
+            },
         })
     }
 
@@ -835,6 +1001,10 @@ impl App {
     /// Активный таб (для рендера и кликов по строке табов).
     pub fn active_tab(&self) -> Tab {
         self.active_tab
+    }
+
+    pub(super) fn progress_mode(&self) -> ProgressMode {
+        self.progress_mode
     }
 
     /// Снимок устройств (таб Devices; `None` — скан ещё не делали).
@@ -1001,8 +1171,9 @@ impl App {
                 spec,
                 error,
                 wav_count,
+                single_file,
             } => {
-                self.on_validation_finished(spec.clone(), error.clone(), *wav_count);
+                self.on_validation_finished(spec.clone(), error.clone(), *wav_count, *single_file);
             }
             AppEvent::RunStarted { plan } => self.on_run_started(plan),
             AppEvent::RunFailed { error } => {
@@ -1014,32 +1185,32 @@ impl App {
                     self.quit_requested = true;
                 }
             }
-            AppEvent::FileStage { name, stage } => self.update_file(name, |file| {
-                if file.stage != *stage {
-                    file.stage = *stage;
-                    file.stage_started = Some(Instant::now());
+            AppEvent::FileStage { name, stage } => {
+                if *stage == Stage::Download
+                    && self.state == State::Finished
+                    && self.files.iter().any(|f| {
+                        f.name == *name && matches!(f.outcome, Some(FileOutcome::Failed { .. }))
+                    })
+                {
+                    // Retry запускается без повторного RunStarted, с прежней таблицей.
+                    self.state = State::Running;
+                    self.outcome = None;
+                    self.run_started_at = Some(Instant::now());
+                    self.update_file(name, |file| {
+                        file.outcome = None;
+                        file.stems_done = None;
+                        file.stage_started = None;
+                        file.envelope = None;
+                    });
                 }
-                // Вне separate процент не определён (приближение не храним).
-                if *stage != Stage::Separate {
-                    file.pct = None;
-                    file.estimated = false;
-                }
-            }),
+                self.track_stage(name, *stage, None, false);
+            }
             AppEvent::FileProgress {
                 name,
                 stage,
                 pct,
                 estimated,
-            } => {
-                self.update_file(name, |file| {
-                    if file.stage != *stage {
-                        file.stage = *stage;
-                        file.stage_started = Some(Instant::now());
-                    }
-                    file.pct = Some(*pct);
-                    file.estimated = *estimated;
-                });
-            }
+            } => self.track_stage(name, *stage, Some(*pct), *estimated),
             // Загрузка модели глобальна: по завершении (100%) индикатор гаснет.
             AppEvent::ModelProgress { pct } => {
                 self.model_pct = if *pct >= 100.0 { None } else { Some(*pct) };
@@ -1161,6 +1332,14 @@ impl App {
             self.on_key_config(key);
             return;
         }
+        if let Some(dialog) = &mut self.file_error {
+            if key.code == KeyCode::Esc {
+                self.file_error = None;
+            } else {
+                dialog.navigate(key.code);
+            }
+            return;
+        }
         // Confirm-диалог модален: поглощает все клавиши.
         if self.confirm_quit {
             self.on_key_confirm(key);
@@ -1236,6 +1415,17 @@ impl App {
                 KeyCode::Char('q') | KeyCode::Esc => self.confirm_quit = true,
                 // Стартовые клавиши во время прогона — запрещены (страж).
                 KeyCode::Enter | KeyCode::Char('s') => self.log_start_guard(),
+                KeyCode::Char('v')
+                    if self.active_tab == Tab::Files
+                        && key.modifiers.is_empty()
+                        && !self.cancelling =>
+                {
+                    self.progress_mode = match self.progress_mode {
+                        ProgressMode::Wave => ProgressMode::Bar,
+                        ProgressMode::Bar => ProgressMode::Braille,
+                        ProgressMode::Braille => ProgressMode::Wave,
+                    };
+                }
                 KeyCode::Char('p') => self.paused = !self.paused,
                 KeyCode::Char('r') => self.request_retry_selected(),
                 KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
@@ -1303,6 +1493,17 @@ impl App {
                 self.close_help();
                 return true;
             }
+            KeyCode::Char('e') if self.active_tab == Tab::Files && !self.cancelling => {
+                if let Some(FileView {
+                    name,
+                    outcome: Some(FileOutcome::Failed { error }),
+                    ..
+                }) = self.selected_file()
+                {
+                    self.file_error = Some(FileErrorDialog::new(name, error, tr(self.lang)));
+                }
+                return true;
+            }
             // Рескан устройств — на своём табе (глобально `r` не занята:
             // retry в Running/Finished обрабатывается позже, только не на Devices).
             KeyCode::Char('r') if self.active_tab == Tab::Devices => {
@@ -1338,10 +1539,27 @@ impl App {
             }
             _ => {}
         }
-        if self.active_tab == Tab::Log {
-            return self.on_key_log(key);
+        match self.active_tab {
+            Tab::Dedup => self.navigate_pairs(key.code),
+            Tab::Log => self.on_key_log(key),
+            _ => false,
         }
-        false
+    }
+
+    /// Даже в пустой таблице не передаём стрелки скрытому списку файлов.
+    pub(super) fn navigate_pairs(&mut self, code: KeyCode) -> bool {
+        let last = self
+            .outcome
+            .as_ref()
+            .map_or(0, |outcome| outcome.dedup.pairs.len().saturating_sub(1));
+        self.selected_pair = match code {
+            KeyCode::Up | KeyCode::Char('k') => self.selected_pair.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => (self.selected_pair + 1).min(last),
+            KeyCode::Home => 0,
+            KeyCode::End => last,
+            _ => return false,
+        };
+        true
     }
 
     /// `?` открывает Help поверх текущего таба и возвращает обратно.
@@ -1497,6 +1715,7 @@ impl App {
             )
             .collect();
         self.selected = 0;
+        self.active_file = None;
         self.state = State::Running;
         self.cancel_requested = false;
         self.cancelling = false;
@@ -1507,17 +1726,13 @@ impl App {
         self.run_error = None;
         self.retry_requests.clear();
         self.confirm_quit = false;
+        self.file_error = None;
         self.log_filter_input = None;
         self.paste_prefill = None;
         self.run_started_at = Some(Instant::now());
         self.tick_count = 0;
         // Имя устройства придёт от движка после загрузки модели.
         self.gpu_device_name = None;
-        // Пустой план — не «тихое отработало»: явная подсказка в журнале.
-        if plan.is_empty() {
-            let hint = tr(self.lang).empty_plan_hint;
-            self.push_log(hint);
-        }
     }
 
     /// Авторитетная сверка статусов из [`BatchResult`] (в т.ч. kept дублей)
@@ -1545,6 +1760,7 @@ impl App {
                 file.stage_started = None;
             });
         }
+        self.selected_pair = 0;
         self.outcome = Some(outcome.clone());
         self.state = State::Finished;
         self.model_pct = None; // индикатор загрузки модели — только на время прогона
@@ -1565,6 +1781,41 @@ impl App {
                 file.envelope = Some(envelope.clone());
             }
         });
+    }
+
+    fn track_stage(&mut self, name: &str, stage: Stage, pct: Option<f64>, estimated: bool) {
+        let Some((index, file)) = self
+            .files
+            .iter_mut()
+            .enumerate()
+            .find(|(_, f)| f.name == name)
+        else {
+            return;
+        };
+        if file.outcome.is_some() {
+            return;
+        }
+        // Поздний тик поллера загрузки не должен откатывать этап или
+        // возвращать уже скачанный файл на место активного.
+        if stage == Stage::Download
+            && pct.is_some()
+            && (matches!(file.stage, Stage::Separate | Stage::Upload | Stage::Rename)
+                || (file.stage == Stage::Download && self.active_file != Some(index)))
+        {
+            return;
+        }
+        if estimated && file.stage == stage && pct < file.pct {
+            return;
+        }
+        self.active_file = Some(index);
+        if file.stage != stage || file.stage_started.is_none() {
+            file.stage = stage;
+            file.stage_started = Some(Instant::now());
+        }
+        if pct.is_some() || stage != Stage::Separate {
+            file.pct = pct;
+            file.estimated = estimated;
+        }
     }
 
     fn update_file(&mut self, name: &str, update: impl FnOnce(&mut FileView)) {
@@ -1618,8 +1869,8 @@ impl App {
         if cfg.validation == ValidationStatus::Checking {
             return;
         }
-        if matches!(cfg.validation, ValidationStatus::Ok { .. }) {
-            self.confirm_start();
+        if let ValidationStatus::Ok { single_file, .. } = cfg.validation {
+            self.confirm_start(single_file);
             return;
         }
         let (validation, pending) = match cfg.local_error() {
@@ -1640,11 +1891,19 @@ impl App {
 
     /// Повторный Enter после успешной валидации: спека снимается и уходит
     /// event loop'у на запуск (`take_confirmed_start`).
-    fn confirm_start(&mut self) {
+    fn confirm_start(&mut self, single_file: bool) {
         let Some(cfg) = self.config.as_ref() else {
             return;
         };
-        self.confirmed_start = Some(cfg.to_spec());
+        self.confirmed_start = Some((cfg.to_spec(), single_file));
+        self.clear_files();
+        // Подготовка устройства асинхронна: прежняя отмена не должна
+        // прервать новый запуск до события RunStarted.
+        self.cancel_requested = false;
+        self.cancelling = false;
+        self.force_kill = false;
+        self.run_error = None;
+        self.outcome = None;
         // Поллер может прислать снимок до RunStarted, а при ошибке выбора
         // RunStarted не будет вовсе. Не показываем прежнюю карту.
         self.gpu_device_name = None;
@@ -1660,7 +1919,11 @@ impl App {
     /// — во время прогона — отказ (строка в журнале).
     fn on_paste(&mut self, text: &str) {
         // Модальные состояния глотают и paste: иначе под попапом откроется Config.
-        if self.confirm_quit || self.install_active() || self.system_install_open {
+        if self.confirm_quit
+            || self.file_error.is_some()
+            || self.install_active()
+            || self.system_install_open
+        {
             return;
         }
         if self.state == State::Running {
@@ -1700,14 +1963,23 @@ impl App {
     /// Итог валидации: факт (число .wav) показывается в попапе, старт —
     /// повторным Enter; ошибка — остаёмся в попапе с сообщением. Пока шла
     /// проверка, попап могли закрыть — устаревший результат игнорируется.
-    fn on_validation_finished(&mut self, _spec: RunSpec, error: Option<String>, wav_count: usize) {
-        self.pending_start = None;
+    fn on_validation_finished(
+        &mut self,
+        spec: RunSpec,
+        error: Option<String>,
+        wav_count: usize,
+        single_file: bool,
+    ) {
         if self.state != State::Config {
             return;
         }
         let Some(cfg) = self.config.as_mut() else {
             return;
         };
+        if cfg.validation != ValidationStatus::Checking || cfg.to_spec() != spec {
+            return;
+        }
+        self.pending_start = None;
         match error {
             Some(message) => {
                 cfg.validation = ValidationStatus::Failed {
@@ -1715,7 +1987,12 @@ impl App {
                     field: None,
                 };
             }
-            None => cfg.validation = ValidationStatus::Ok { wav_count },
+            None => {
+                cfg.validation = ValidationStatus::Ok {
+                    wav_count,
+                    single_file,
+                }
+            }
         }
     }
 }
@@ -1729,9 +2006,15 @@ fn skipped_view(name: &str, reason: SkipReason) -> FileView {
     }
 }
 
-/// Paste из ФМ может нести перевод строки — в путь он не нужен.
-fn sanitize_paste(text: &str) -> String {
-    text.chars().filter(|c| *c != '\n' && *c != '\r').collect()
+/// Терминал может окружить перетаскиваемый путь с пробелами кавычками.
+fn unquote_path(text: &str) -> &str {
+    let path = text.trim();
+    for quote in ['\'', '"'] {
+        if let Some(inner) = path.strip_prefix(quote).and_then(|s| s.strip_suffix(quote)) {
+            return inner;
+        }
+    }
+    path
 }
 
 /// Снимок nvidia-smi → view шапки (MiB → GiB; утилизация — `None` если n/a).
@@ -1839,19 +2122,240 @@ mod tests {
     }
 
     #[test]
+    fn auto_preview_names_the_card_without_changing_the_setting() {
+        let mut app = App::new();
+        app.open_config(TuiSettings::default());
+        app.set_gpu_options(crate::tui::gpu::menu_options(
+            "0, GTX 1050 Ti, GPU-small, 3000, 4096\n1, NVIDIA GeForce RTX 3060 Laptop GPU, GPU-big, 5801, 6144",
+            &["small".into(), "big".into()],
+        ));
+        let view = app.popup_view().unwrap();
+        assert!(view.device.contains("Авто") && view.device.contains("RTX 3060"));
+        assert_eq!(app.config().unwrap().to_spec().device, "auto");
+        assert_eq!(view.hint.as_deref(), Some("Свободно VRAM: 5801 / 6144 МиБ"));
+        app.config.as_mut().unwrap().cycle_device(true);
+        assert_eq!(app.config().unwrap().to_spec().device, "GPU-small");
+        assert_eq!(app.popup_view().unwrap().device, "#0 GTX 1050 Ti");
+        app.set_lang(Lang::En);
+        app.set_gpu_options(vec![]);
+        assert!(app.popup_view().unwrap().device.contains("GPU unavailable"));
+        assert_eq!(app.config().unwrap().to_spec().device, "GPU-small");
+    }
+
+    #[test]
+    fn dropped_local_folder_uses_local_mode_and_keeps_work_folder() {
+        let mut app = App::new();
+        app.open_config(TuiSettings {
+            local_dir: "/work".into(),
+            ..TuiSettings::default()
+        });
+        app.prefill_remote_dir("'/music/Новая папка' ");
+        let cfg = app.config.as_mut().unwrap();
+        assert!(cfg.local_mode);
+        assert_eq!(cfg.remote_dir.as_str(), "/music/Новая папка");
+        assert_eq!(cfg.local_dir.as_str(), "/work");
+        cfg.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(cfg.focus, Focus::LocalMode);
+        cfg.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(cfg.focus, Focus::RemoteDir);
+        cfg.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        cfg.on_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        cfg.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(cfg.focus, Focus::Host);
+    }
+
+    #[test]
+    fn luciole_file_uri_selects_a_local_folder_or_file_even_with_an_smb_preset() {
+        let root = crate::local_fs::StagedDir::new(&std::env::temp_dir()).unwrap();
+        let folder = root.path().join("Микс 1");
+        std::fs::create_dir(&folder).unwrap();
+        let file = folder.join("100%20.wav");
+        std::fs::write(&file, b"fixture").unwrap();
+        for path in [&folder, &file] {
+            let uri = format!(
+                "file://{}/%D0%9C%D0%B8%D0%BA%D1%81%201{}\r\n",
+                root.path().display(),
+                if path == &folder {
+                    "/"
+                } else {
+                    "/100%2520.wav"
+                }
+            );
+            for focus in [None, Some(Focus::RemoteDir), Some(Focus::Device)] {
+                let mut app = App::new();
+                let event = AppEvent::Paste { text: uri.clone() };
+                if focus.is_none() {
+                    app.handle(&event);
+                } else {
+                    app.handle(&press(KeyCode::Enter));
+                }
+                app.open_config(TuiSettings {
+                    host: "nas".into(),
+                    share: "public".into(),
+                    remote_dir: "old".into(),
+                    ..Default::default()
+                });
+                if let Some(focus) = focus {
+                    app.config.as_mut().unwrap().focus = focus;
+                    app.handle(&event);
+                } else {
+                    let text = app.take_paste_prefill().unwrap();
+                    app.prefill_remote_dir(&text);
+                }
+                let cfg = app.config().unwrap();
+                assert_eq!(cfg.focus, Focus::RemoteDir);
+                let spec = cfg.to_spec();
+                assert!(spec.local_mode, "{spec:?}");
+                assert_eq!(&spec.remote_dir, path);
+                assert_eq!(spec.local_dir, folder.join(".hexastem-work"));
+                assert_eq!(crate::tui::validate_spec(&spec, Lang::Ru), Ok(1));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_file_uri_cannot_confirm_previous_source() {
+        let mut cfg = ConfigState::from_preset(&TuiSettings {
+            remote_dir: "/old".into(),
+            ..Default::default()
+        });
+        cfg.validation = ValidationStatus::Ok {
+            wav_count: 1,
+            single_file: true,
+        };
+        cfg.paste_text("file://other/track.wav", "network");
+        assert_eq!(cfg.validation, ValidationStatus::Idle);
+        assert_eq!(cfg.local_error(), Some(FieldError::RemoteDir));
+    }
+
+    #[test]
+    fn kitty_plain_drop_while_on_a_toggle_updates_source_and_keeps_custom_work() {
+        let mut cfg = ConfigState::from_preset(&TuiSettings {
+            local_dir: "/custom".into(),
+            ..Default::default()
+        });
+        cfg.focus = Focus::Normalize;
+        cfg.paste_text("/tmp/Audio Session", "network");
+        assert_eq!(cfg.remote_dir.as_str(), "/tmp/Audio Session");
+        assert_eq!(cfg.local_dir.as_str(), "/custom");
+        assert!(cfg.local_mode);
+    }
+
+    #[test]
+    fn smb_drop_replaces_local_source_before_and_after_opening_setup() {
+        for (text, expected) in [
+            ("'smb://nas/Studio%20A/%D0%9C%D0%B8%D0%BA%D1%81%201/' ", "Микс 1"),
+            ("file:///run/user/1000/gvfs/smb-share%3Aserver%3Dnas%2Cshare%3DStudio%20A/Take%202/\r\n", "Take 2"),
+            ("/run/user/1000/gvfs/smb-share:server=nas,share=Studio A/Take 3", "Take 3"),
+            ("smb://nas/Studio%20A/", "."),
+        ] {
+            for already_open in [false, true] {
+                let mut app = App::new();
+                let paste = AppEvent::Paste { text: text.into() };
+                if already_open {
+                    app.handle(&press(KeyCode::Enter));
+                } else {
+                    app.handle(&paste);
+                }
+                app.open_config(TuiSettings {
+                    local_mode: true,
+                    remote_dir: "/music/old".into(),
+                    local_dir: "/work".into(),
+                    ..Default::default()
+                });
+                if already_open {
+                    app.handle(&paste);
+                } else {
+                    let dir = app.take_paste_prefill().unwrap();
+                    app.prefill_remote_dir(&dir);
+                }
+                app.handle(&press(KeyCode::Enter));
+                let spec = app.take_start_request().expect("SMB validation requested");
+                assert!(!spec.local_mode, "{text}");
+                assert_eq!(spec.host, "nas");
+                assert_eq!(spec.share, "Studio A");
+                assert_eq!(spec.remote_dir, Path::new(expected));
+                assert_eq!(spec.local_dir, Path::new("/work"));
+            }
+        }
+    }
+
+    #[test]
+    fn drop_suggests_separate_work_dir_and_ignores_stale_validation() {
+        for work in ["", "/rec/"] {
+            let mut app = App::new();
+            app.handle(&AppEvent::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )));
+            app.open_config(TuiSettings {
+                local_dir: work.into(),
+                ..TuiSettings::default()
+            });
+            app.handle(&AppEvent::Paste {
+                text: "'/rec' ".into(),
+            });
+            app.begin_start();
+            let spec = app.take_start_request().unwrap();
+            assert_eq!(spec.local_dir, Path::new("/rec/.hexastem-work"));
+            app.handle(&AppEvent::Paste {
+                text: "/new".into(),
+            });
+            app.handle(&AppEvent::ValidationFinished {
+                spec,
+                error: None,
+                wav_count: 7,
+                single_file: false,
+            });
+            assert_eq!(app.config().unwrap().validation, ValidationStatus::Idle);
+            assert_eq!(app.config().unwrap().remote_dir.as_str(), "/new");
+        }
+    }
+
+    #[test]
+    fn next_drop_moves_only_the_suggested_work_folder() {
+        let mut app = App::new();
+        app.open_config(TuiSettings::default());
+        app.prefill_remote_dir("/music/old");
+        app.prefill_remote_dir("/music/new");
+        assert_eq!(
+            app.config().unwrap().local_dir.as_str(),
+            "/music/new/.hexastem-work"
+        );
+    }
+
+    #[test]
+    fn normalization_toggle_invalidates_validation_and_changes_run_spec() {
+        let mut cfg = ConfigState::from_preset(&TuiSettings::default());
+        cfg.focus = Focus::Device.next();
+        assert_eq!(cfg.focus, Focus::Normalize);
+        assert!(cfg.to_spec().normalize);
+        cfg.validation = ValidationStatus::Ok {
+            wav_count: 1,
+            single_file: false,
+        };
+        cfg.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert!(!cfg.to_spec().normalize);
+        assert_eq!(cfg.validation, ValidationStatus::Idle);
+        cfg.on_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert!(cfg.to_spec().normalize);
+    }
+
+    #[test]
     fn device_keys_use_popup_snapshot_without_overwriting_pending_choice() {
         let mut app = App::new();
         app.open_config(TuiSettings::default());
         app.config.as_mut().unwrap().cycle_device(true);
         assert_eq!(app.config().unwrap().device, "cpu");
-        app.set_gpu_options(crate::engine::device::parse_gpu_list(
-            "0, Test, GPU-abcd, 100",
+        app.set_gpu_options(crate::tui::gpu::menu_options(
+            "0, Test, GPU-abcd, 100, 200",
+            &["abcd".into()],
         ));
         let cfg = app.config.as_mut().unwrap();
         assert_eq!(cfg.device, "cpu");
-        cfg.cycle_device(true);
+        cfg.cycle_device(false);
         assert_eq!(cfg.device, "GPU-abcd");
-        cfg.cycle_device(true);
+        cfg.cycle_device(false);
         assert_eq!(cfg.device, "auto");
     }
 
@@ -2037,6 +2541,60 @@ mod tests {
     }
 
     #[test]
+    fn retry_reopens_only_the_failed_row_and_model_load_hides_file_progress() {
+        let mut app = App::new();
+        start_run(&mut app);
+        app.handle(&AppEvent::BatchFinished {
+            outcome: outcome_fixture(),
+        });
+        for name in ["a.wav", "b.wav"] {
+            app.handle(&AppEvent::FileStage {
+                name: name.into(),
+                stage: Stage::Download,
+            });
+            if name == "a.wav" {
+                assert_eq!(app.state(), State::Finished);
+            }
+        }
+        assert_eq!(app.state(), State::Running);
+        assert_eq!(app.current_index(), Some(1));
+        assert_eq!(app.files()[0].outcome, Some(FileOutcome::Ok));
+        assert!(app.files()[1].outcome.is_none() && app.files()[1].pct.is_none());
+        app.handle(&AppEvent::ModelProgress { pct: 0.0 });
+        assert_eq!(app.current_index(), None);
+        app.handle(&AppEvent::ModelProgress { pct: 100.0 });
+        app.handle(&AppEvent::FileProgress {
+            name: "b.wav".into(),
+            stage: Stage::Separate,
+            pct: 20.0,
+            estimated: false,
+        });
+        assert_eq!(app.current_index(), Some(1));
+        assert_eq!(app.files()[1].pct, Some(20.0));
+    }
+
+    #[test]
+    fn queue_ignores_late_download_and_capped_estimates() {
+        let mut app = App::new();
+        start_run(&mut app);
+        for (stage, pct, estimated) in [
+            (Stage::Separate, 97.0, false),
+            (Stage::Download, 100.0, false),
+            (Stage::Separate, 95.0, true),
+        ] {
+            app.handle(&AppEvent::FileProgress {
+                name: "a.wav".into(),
+                stage,
+                pct,
+                estimated,
+            });
+        }
+        assert_eq!(app.files()[0].stage, Stage::Separate);
+        assert_eq!(app.files()[0].pct, Some(97.0));
+        assert!(!app.files()[0].estimated);
+    }
+
+    #[test]
     fn model_progress_is_global() {
         let mut app = App::new();
         start_run(&mut app);
@@ -2124,7 +2682,7 @@ mod tests {
         };
         app.handle(&sample(70));
         app.open_config(TuiSettings::default());
-        app.confirm_start();
+        app.confirm_start(false);
         assert!(app.gpu().is_none());
         app.handle(&sample(10));
         start_run(&mut app);
@@ -2367,8 +2925,10 @@ mod tests {
         app.handle(&press(KeyCode::Char('t'))); // 2
         app.handle(&press(KeyCode::Char('T'))); // 1
         app.handle(&press(KeyCode::Char('T'))); // 0
-        app.handle(&press(KeyCode::Char('T'))); // 9 (wrap)
-        assert_eq!(app.theme_index(), 9);
+        app.handle(&press(KeyCode::Char('T'))); // system (wrap)
+        assert_eq!(app.theme_index(), crate::tui::theme::SYSTEM_INDEX);
+        app.handle(&press(KeyCode::Char('t')));
+        assert_eq!(app.theme_index(), 0);
         assert!(app.take_theme_dirty());
     }
 
@@ -2440,14 +3000,11 @@ mod tests {
     fn field_error_messages_in_both_locales() {
         let ru = tr(Lang::Ru);
         let en = tr(Lang::En);
-        assert_eq!(FieldError::RemoteDir.message(ru), "укажите исходную папку");
+        assert_eq!(FieldError::RemoteDir.message(ru), "укажите источник");
         assert_eq!(FieldError::LocalDir.message(ru), "укажите рабочую папку");
         assert_eq!(FieldError::Host.message(ru), "укажите хост");
         assert_eq!(FieldError::Share.message(ru), "укажите шару");
-        assert_eq!(
-            FieldError::RemoteDir.message(en),
-            "specify the source directory"
-        );
+        assert_eq!(FieldError::RemoteDir.message(en), "specify the source");
         assert_eq!(
             FieldError::LocalDir.message(en),
             "specify the working directory"
@@ -2478,7 +3035,7 @@ mod tests {
         assert_eq!(
             validation,
             ValidationStatus::Failed {
-                message: "укажите исходную папку".into(),
+                message: "укажите источник".into(),
                 field: Some(FieldError::RemoteDir),
             }
         );
@@ -2624,7 +3181,7 @@ mod tests {
         let mut app = App::new();
         app.handle(&AppEvent::Device { name: "RTX".into() });
         app.open_config(TuiSettings::default());
-        app.confirm_start();
+        app.confirm_start(false);
         app.handle(&AppEvent::RunFailed {
             error: "выбранная карта недоступна".into(),
         });
@@ -3057,6 +3614,7 @@ mod tests {
     /// Мок-снимок устройств для тестов событий (CPU+GPU+CUDA+модель).
     fn device_snapshot_fixture() -> DeviceSnapshot {
         DeviceSnapshot {
+            cards: vec![],
             cpu: CpuInfo {
                 model: Some("Test CPU".into()),
                 cores: 8,

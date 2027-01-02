@@ -51,7 +51,7 @@ pub struct PlanSummary {
 }
 
 impl PlanSummary {
-    /// План без единого файла: в директории не нашлось .wav (проверь remote-dir).
+    /// План без единого файла: в папке нет поддерживаемого аудио.
     pub fn is_empty(&self) -> bool {
         self.pending.is_empty()
             && self.skipped_converted.is_empty()
@@ -93,7 +93,7 @@ impl From<&BatchResult> for BatchOutcome {
 
 /// Подсказка при пустом плане/итоге: «отработало», не сделав ничего —
 /// причина почти всегда в remote-dir. Одна формулировка для Log и футера.
-pub const EMPTY_PLAN_HINT: &str = "0 .wav в директории — проверь remote-dir";
+pub const EMPTY_PLAN_HINT: &str = "Аудиофайлы не найдены — проверьте папку";
 
 /// Спецификация старта из попапа: значения полей на момент Enter.
 ///
@@ -106,12 +106,14 @@ pub struct RunSpec {
     pub host: String,
     /// Имя шары (в `local_mode` не используется).
     pub share: String,
-    /// Исходная директория на шаре/диске.
+    /// Папка на шаре или локальный путь к папке/одному файлу.
     pub remote_dir: PathBuf,
     /// Локальная рабочая директория.
     pub local_dir: PathBuf,
     /// Дедупликация включена.
     pub dedup: bool,
+    /// Нормализация громкости на входе модели.
+    pub normalize: bool,
     /// Локальная папка вместо SMB: бэкенд — [`crate::local_fs::LocalFs`].
     pub local_mode: bool,
     /// Выбранное устройство: `auto` | `cpu` | `GPU-<uuid>` (то же множество,
@@ -141,12 +143,14 @@ pub enum AppEvent {
     /// `Box` — не раздуваем перечисление (снимок не нужен в hot path).
     DevicesScanned { snapshot: Box<DeviceSnapshot> },
     /// Валидация полей попапа завершена (spawn_blocking): `None` — все
-    /// проверки пройдены (`wav_count` — найдено .wav листингом), спека ждёт
+    /// проверки пройдены (`wav_count` — число аудиофайлов), спека ждёт
     /// подтверждения старта повторным Enter.
     ValidationFinished {
         spec: RunSpec,
         error: Option<String>,
         wav_count: usize,
+        /// Не расширять проверенный файл до всей папки при запуске.
+        single_file: bool,
     },
     /// Runner собрал план прогона: засев таблицы файлов, Running.
     RunStarted { plan: PlanSummary },
@@ -321,6 +325,7 @@ mod tests {
             remote_dir: PathBuf::from("/rec"),
             local_dir: PathBuf::from("/tmp/w"),
             dedup: false,
+            normalize: true,
             local_mode: true,
             device: "auto".to_string(),
         };

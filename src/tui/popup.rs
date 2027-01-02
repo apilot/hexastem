@@ -23,22 +23,21 @@ use crossterm::event::KeyCode;
 
 use ratatui::layout::Position;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::tui::app::{FieldError, Focus, ValidationStatus};
 use crate::tui::i18n::StrTable;
 use crate::tui::theme::Theme;
-use crate::tui::widgets::{accent, border, dim, error, filled, hint};
+use crate::tui::widgets::{
+    accent, commands, error, filled, header, hint, icon, modal_area, modal_frame, visible_tail,
+};
 
-/// Ширина колонки подписей: «Исходная папка:*» (с маркером обязательности)
-/// — самая длинная в ru, плюс ровно один пробел до значения.
-const LABEL_WIDTH: usize = 17;
-/// Размер попапа (обрезается по размеру терминала).
-const POPUP_WIDTH: u16 = 68;
-const POPUP_HEIGHT: u16 = 13;
+const LABEL_WIDTH: usize = 21;
+const POPUP_WIDTH: u16 = 96;
+const POPUP_HEIGHT: u16 = 20;
 
 /// Значение текстового поля (снимок из [`crate::tui::app::TextField`]).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -58,55 +57,51 @@ pub struct PopupView {
     pub local_dir: TextFieldView,
     /// Дедупликация включена.
     pub dedup: bool,
+    pub normalize: bool,
     /// Локальная папка вместо SMB.
     pub local_mode: bool,
-    /// Выбранное устройство: `auto` | `cpu` | `GPU-<uuid>` (цикл пробелом).
+    /// Локализованная подпись устройства, не идентификатор пресета.
     pub device: String,
     /// Активный элемент попапа.
     pub focus: Focus,
     /// Статус валидации.
     pub validation: ValidationStatus,
-    /// Статус-строка распознанного SMB/GVFS-paste (`None` — нет).
+    /// Сведения о VRAM или подсказка распознанного SMB/GVFS-пути.
     pub hint: Option<String>,
 }
 
 /// Прямоугольник попапа: по центру экрана, не больше [`POPUP_WIDTH`]×[`POPUP_HEIGHT`].
 pub fn popup_area(area: Rect) -> Rect {
-    let width = POPUP_WIDTH.min(area.width);
-    let height = POPUP_HEIGHT.min(area.height);
-    Rect {
-        x: area.x + (area.width.saturating_sub(width)) / 2,
-        y: area.y + (area.height.saturating_sub(height)) / 2,
-        width,
-        height,
-    }
+    modal_area(area, POPUP_WIDTH, POPUP_HEIGHT)
 }
 
 /// Рендер попапа поверх экрана: очистка фона, рамка, поля, статус, курсор.
 pub fn render_popup(frame: &mut Frame, area: Rect, view: &PopupView, t: &Theme, tr: &StrTable) {
     let popup = popup_area(area);
-    frame.render_widget(Clear, popup);
-    let block = Block::bordered()
-        .title(tr.popup_title)
-        .style(Style::new().bg(t.bg).fg(t.fg))
-        .border_style(border(t));
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
+    let inner = modal_frame(frame, popup, tr.popup_title, " \u{f1de} ", t);
     if inner.is_empty() {
         return;
     }
-    let rows = field_rows(inner, view, t, tr);
-    for (row, line) in rows.iter().enumerate() {
+    let active = field_row(view.focus, view.local_mode);
+    for (row, line) in field_rows(inner, view, t, tr).into_iter().enumerate() {
         let y = inner.y + row as u16;
         if y >= inner.y + inner.height {
             break;
         }
+        if row == active {
+            frame.render_widget(
+                Paragraph::new("▸").style(header(t)),
+                Rect::new(inner.x.saturating_sub(2), y, 1, 1),
+            );
+        }
+        let style = if row == active {
+            Style::new().bg(crate::tui::theme::surface(t))
+        } else {
+            Style::new()
+        };
         frame.render_widget(
-            Paragraph::new(line.clone()),
-            Rect {
-                height: 1,
-                ..strip_y(inner, y)
-            },
+            Paragraph::new(line).style(style),
+            Rect::new(inner.x, y, inner.width, 1),
         );
     }
     if let Some(position) = cursor_position(inner, view) {
@@ -114,131 +109,165 @@ pub fn render_popup(frame: &mut Frame, area: Rect, view: &PopupView, t: &Theme, 
     }
 }
 
-fn strip_y(inner: Rect, y: u16) -> Rect {
-    Rect {
-        x: inner.x,
-        y,
-        width: inner.width,
-        height: 1,
+/// Общие координаты для полей, фокуса и терминального курсора.
+fn field_row(focus: Focus, local: bool) -> usize {
+    let (disk, smb) = match focus {
+        Focus::Host => (1, 1),
+        Focus::Share => (2, 2),
+        Focus::RemoteDir => (2, 5),
+        Focus::LocalDir => (5, 8),
+        Focus::Device => (7, 9),
+        Focus::Normalize => (10, 11),
+        Focus::Dedup => (11, 12),
+        Focus::LocalMode => (12, 13),
+    };
+    if local {
+        disk
+    } else {
+        smb
     }
 }
 
-/// Строки попапа: поля, пустая строка (или статус SMB/GVFS-paste), статус
-/// валидации, две строки подсказок. Обязательные поля помечены `*` по режиму;
-/// поле, привязанное к ошибке валидации, рисуется красным.
+fn navigation(focus: Focus, width: u16, t: &Theme, tr: &StrTable) -> Line<'static> {
+    let (key, action) = match focus {
+        Focus::Device => ("← →", tr.popup_device),
+        Focus::Normalize | Focus::Dedup | Focus::LocalMode => ("Space", tr.popup_toggle),
+        Focus::Host | Focus::Share | Focus::RemoteDir | Focus::LocalDir => ("← →", tr.popup_cursor),
+    };
+    let mut fields = commands::shortcut("Tab", tr.popup_next, t);
+    fields.spans.push(Span::raw("      "));
+    fields
+        .spans
+        .extend(commands::shortcut("Shift+Tab", tr.popup_previous, t).spans);
+    commands::edges(fields, commands::shortcut(key, action, t), width)
+}
+
+/// Поля, результат проверки, навигация и отдельная строка действий.
 fn field_rows(inner: Rect, view: &PopupView, t: &Theme, tr: &StrTable) -> Vec<Line<'static>> {
     let value_width = (inner.width as usize).saturating_sub(LABEL_WIDTH);
     let hint_row = view
         .hint
         .as_ref()
-        .map(|text| Line::from(Span::styled(text.clone(), accent(t))))
+        .map(|text| {
+            let indent = if text.chars().count() <= value_width {
+                LABEL_WIDTH
+            } else {
+                0
+            };
+            Line::from(Span::styled(format!("{:indent$}{text}", ""), accent(t)))
+        })
         .unwrap_or_default();
     let failed = view.validation.failed_field();
-    let host_share_required = !view.local_mode;
-    let mut rows = vec![
-        text_row(
-            required_label(tr.label_host, host_share_required),
-            &view.host,
-            view.focus == Focus::Host,
-            failed == Some(FieldError::Host),
-            value_width,
-            t,
-        ),
-        text_row(
-            required_label(tr.label_share, host_share_required),
-            &view.share,
-            view.focus == Focus::Share,
-            failed == Some(FieldError::Share),
-            value_width,
-            t,
-        ),
-        text_row(
-            required_label(tr.label_remote_dir, true),
+    let row = |focus| field_row(focus, view.local_mode);
+    let mut rows = vec![Line::default(); usize::from(POPUP_HEIGHT - 2)];
+    if !view.local_mode {
+        for (focus, label, field, err) in [
+            (Focus::Host, tr.label_host, &view.host, FieldError::Host),
+            (Focus::Share, tr.label_share, &view.share, FieldError::Share),
+        ] {
+            let style = if failed == Some(err) {
+                error(t)
+            } else {
+                hint(t)
+            };
+            rows[row(focus)] = Line::from(vec![
+                Span::styled(format!("{:<LABEL_WIDTH$}", format!("{label}*")), style),
+                Span::styled(
+                    visible_value(field, value_width).0,
+                    if failed == Some(err) {
+                        error(t)
+                    } else {
+                        Style::new()
+                    },
+                ),
+            ]);
+        }
+    }
+    for (focus, glyph, label, field, err) in [
+        (
+            Focus::RemoteDir,
+            "\u{f07c}  ",
+            tr.label_remote_dir,
             &view.remote_dir,
-            view.focus == Focus::RemoteDir,
-            failed == Some(FieldError::RemoteDir),
-            value_width,
-            t,
+            FieldError::RemoteDir,
         ),
-        text_row(
-            required_label(tr.label_local_dir, true),
+        (
+            Focus::LocalDir,
+            "\u{f0a0}  ",
+            tr.label_local_dir,
             &view.local_dir,
-            view.focus == Focus::LocalDir,
-            failed == Some(FieldError::LocalDir),
-            value_width,
-            t,
+            FieldError::LocalDir,
         ),
-        device_row(
-            tr.label_device,
-            &view.device,
-            view.focus == Focus::Device,
-            t,
-        ),
-        toggle_row(
-            tr.label_dedup,
-            view.dedup,
-            tr.toggle_on,
-            tr.toggle_off,
-            view.focus == Focus::Dedup,
-            t,
-        ),
-        toggle_row(
-            tr.label_local_mode,
-            view.local_mode,
-            tr.local_mode_desc,
-            tr.smb_mode_desc,
-            view.focus == Focus::LocalMode,
-            t,
-        ),
-        hint_row,
-        status_row(&view.validation, t, tr),
-        Line::from(Span::styled(tr.popup_focus_hints.to_string(), hint(t))),
-        Line::from(Span::styled(
-            format!("{} · {}", tr.popup_action_hints, tr.popup_required_hint),
-            hint(t),
-        )),
-    ];
+    ] {
+        let invalid = failed == Some(err);
+        let y = row(focus);
+        let title = Line::styled(
+            format!("{}{label}*", icon(glyph)),
+            if invalid { error(t) } else { header(t) },
+        );
+        rows[y - 1] = if focus == Focus::RemoteDir {
+            commands::edges(
+                title,
+                Line::styled(tr.popup_required_hint, hint(t)),
+                inner.width,
+            )
+        } else {
+            title
+        };
+        rows[y] = Line::from(Span::styled(
+            visible_value(field, inner.width.into()).0,
+            if invalid { error(t) } else { Style::new() },
+        ));
+    }
+    rows[row(Focus::Device)] = device_row(
+        tr.label_device,
+        &view.device,
+        view.focus == Focus::Device,
+        t,
+    );
+    rows[row(Focus::Device) + 1] = hint_row;
+    rows[row(Focus::Normalize)] = toggle_row(
+        tr.label_normalize,
+        view.normalize,
+        &format!("{} · −18 LUFS / −1 dBTP", tr.device_auto),
+        tr.toggle_off,
+        view.focus == Focus::Normalize,
+        t,
+    );
+    rows[row(Focus::Dedup)] = toggle_row(
+        tr.label_dedup,
+        view.dedup,
+        tr.toggle_on,
+        tr.toggle_off,
+        view.focus == Focus::Dedup,
+        t,
+    );
+    rows[row(Focus::LocalMode)] = toggle_row(
+        tr.label_local_mode,
+        view.local_mode,
+        if crate::local_fs::is_gvfs(std::path::Path::new(&view.remote_dir.value)) {
+            "GVFS"
+        } else {
+            tr.local_mode_desc
+        },
+        tr.smb_mode_desc,
+        view.focus == Focus::LocalMode,
+        t,
+    );
+    rows[14] = status_row(&view.validation, inner.width.into(), t, tr).centered();
+    rows[15] = navigation(view.focus, inner.width, t, tr);
+    rows[16] = commands::divider(inner.width, t);
+    let enter = match view.validation {
+        ValidationStatus::Checking => None,
+        ValidationStatus::Ok { .. } => Some(tr.popup_start),
+        ValidationStatus::Idle | ValidationStatus::Failed { .. } => Some(tr.popup_check),
+    };
+    rows[17] = commands::actions(inner.width, enter, tr.popup_cancel, t);
     rows.truncate(inner.height as usize);
     rows
 }
 
-/// Подпись поля с маркером обязательности (`*` до выравнивания — колонка
-/// подписей не разъезжается).
-fn required_label(label: &str, required: bool) -> String {
-    if required {
-        format!("{label}*")
-    } else {
-        label.to_string()
-    }
-}
-
-/// Строка текстового поля: подпись + значение (горизонтальный скролл до
-/// курсора); сфокусированное поле — реверс, поле с ошибкой валидации —
-/// красным (лейбл и значение; приоритетнее реверса фокуса).
-fn text_row(
-    label: String,
-    field: &TextFieldView,
-    focused: bool,
-    errored: bool,
-    width: usize,
-    t: &Theme,
-) -> Line<'static> {
-    let (visible, _) = visible_value(field, width);
-    let value_style = if errored {
-        error(t)
-    } else if focused {
-        Style::new().add_modifier(Modifier::REVERSED)
-    } else {
-        Style::new()
-    };
-    let label_style = if errored { error(t) } else { dim(t) };
-    Line::from(vec![
-        Span::styled(format!("{label:<LABEL_WIDTH$}"), label_style),
-        Span::styled(visible, value_style),
-    ])
-}
-
-/// Переключатель: `[x]/[ ]` + подпись состояния; сфокусированный — жёлтый.
+/// Переключатель: маркер и явное текстовое состояние.
 fn toggle_row(
     label: &str,
     on: bool,
@@ -247,42 +276,51 @@ fn toggle_row(
     focused: bool,
     t: &Theme,
 ) -> Line<'static> {
-    let mark = if on { "x" } else { " " };
-    let (mark_style, text) = if focused {
-        (filled(t), if on { on_text } else { off_text })
+    let (mark, mark_style, text) = if on {
+        ("●", filled(t), on_text)
     } else {
-        (dim(t), if on { on_text } else { off_text })
+        ("○", hint(t), off_text)
     };
     Line::from(vec![
-        Span::styled(format!("{label:<LABEL_WIDTH$}"), dim(t)),
-        Span::styled(format!("[{mark}] "), mark_style),
+        Span::styled(
+            format!("{label:<LABEL_WIDTH$}"),
+            if focused { header(t) } else { hint(t) },
+        ),
+        Span::styled(format!("{mark} "), mark_style),
         Span::raw(text.to_string()),
     ])
 }
 
-/// Строка выбора устройства: значение циклится (`auto`/`cpu`/`GPU-<uuid>`);
-/// сфокусированное — реверс (как текстовое поле, но без курсора).
+/// Строка выбора устройства: Авто, видимые карты и CPU;
+/// активное значение выделено акцентом.
 fn device_row(label: &str, value: &str, focused: bool, t: &Theme) -> Line<'static> {
-    let value_style = if focused {
-        Style::new().add_modifier(Modifier::REVERSED)
-    } else {
-        Style::new()
-    };
+    let value_style = if focused { header(t) } else { filled(t) };
     Line::from(vec![
-        Span::styled(format!("{label:<LABEL_WIDTH$}"), dim(t)),
-        Span::styled(value.to_string(), value_style),
+        Span::styled(
+            format!("{label:<LABEL_WIDTH$}"),
+            if focused { header(t) } else { hint(t) },
+        ),
+        Span::styled(format!("‹ {value} ›"), value_style),
     ])
 }
 
-/// Строка статуса валидации: после успешного листинга — факт (сколько .wav
+/// Строка статуса валидации: после успешного листинга — факт (сколько аудиофайлов
 /// найдено); ноль — жёлтый варнинг (старт не блокируется, но путь под вопросом).
-fn status_row(validation: &ValidationStatus, t: &Theme, tr: &StrTable) -> Line<'static> {
+fn status_row(
+    validation: &ValidationStatus,
+    width: usize,
+    t: &Theme,
+    tr: &StrTable,
+) -> Line<'static> {
     match validation {
         ValidationStatus::Idle => Line::default(),
         ValidationStatus::Checking => {
             Line::from(Span::styled(tr.checking_dirs.to_string(), accent(t)))
         }
-        ValidationStatus::Ok { wav_count } if *wav_count > 0 => Line::from(Span::styled(
+        ValidationStatus::Ok {
+            single_file: true, ..
+        } => Line::from(Span::styled(tr.validation_single, Style::new().fg(t.ok))),
+        ValidationStatus::Ok { wav_count, .. } if *wav_count > 0 => Line::from(Span::styled(
             (tr.validation_ok)(*wav_count),
             Style::new().fg(t.ok),
         )),
@@ -290,36 +328,40 @@ fn status_row(validation: &ValidationStatus, t: &Theme, tr: &StrTable) -> Line<'
             Line::from(Span::styled(tr.validation_ok_zero.to_string(), filled(t)))
         }
         ValidationStatus::Failed { message, .. } => {
-            Line::from(Span::styled(format!("✗ {message}"), error(t)))
+            let text = message.replace(['\n', '\r', '\t'], " ");
+            let reason = visible_tail(&text, width.saturating_sub(2));
+            Line::from(Span::styled(format!("✗ {reason}"), error(t)))
         }
     }
 }
 
 /// Видимое значение и колонка курсора: окно скроллится, курсор всегда в кадре.
 fn visible_value(field: &TextFieldView, width: usize) -> (String, usize) {
-    let width = width.max(1);
-    let offset = field.cursor.saturating_sub(width - 1);
-    let visible: String = field.value.chars().skip(offset).take(width).collect();
-    let cursor_col = (field.cursor - offset).min(width - 1);
+    let split = field
+        .value
+        .char_indices()
+        .nth(field.cursor)
+        .map_or(field.value.len(), |(i, _)| i);
+    let mut visible = visible_tail(&field.value[..split], width.saturating_sub(1));
+    let cursor_col = Span::raw(&visible).width();
+    visible.push_str(&field.value[split..]);
     (visible, cursor_col)
 }
 
 /// Позиция терминального курсора для сфокусированного текстового поля.
 fn cursor_position(inner: Rect, view: &PopupView) -> Option<Position> {
-    if !view.focus.is_text() || inner.width as usize <= LABEL_WIDTH {
-        return None;
-    }
-    let (field, row) = match view.focus {
-        Focus::Host => (&view.host, 0_u16),
-        Focus::Share => (&view.share, 1),
-        Focus::RemoteDir => (&view.remote_dir, 2),
-        Focus::LocalDir => (&view.local_dir, 3),
-        Focus::Device | Focus::Dedup | Focus::LocalMode => return None,
+    let (field, indent) = match view.focus {
+        Focus::Host if !view.local_mode => (&view.host, LABEL_WIDTH),
+        Focus::Share if !view.local_mode => (&view.share, LABEL_WIDTH),
+        Focus::Host | Focus::Share => return None,
+        Focus::RemoteDir => (&view.remote_dir, 0),
+        Focus::LocalDir => (&view.local_dir, 0),
+        Focus::Device | Focus::Normalize | Focus::Dedup | Focus::LocalMode => return None,
     };
-    let value_width = inner.width as usize - LABEL_WIDTH;
+    let value_width = (inner.width as usize).checked_sub(indent)?;
     let (_, cursor_col) = visible_value(field, value_width);
-    let x = inner.x + LABEL_WIDTH as u16 + cursor_col as u16;
-    let y = inner.y + row;
+    let x = inner.x + indent as u16 + cursor_col as u16;
+    let y = inner.y + field_row(view.focus, view.local_mode) as u16;
     (x < inner.x + inner.width && y < inner.y + inner.height).then_some(Position { x, y })
 }
 
@@ -382,6 +424,7 @@ mod tests {
             share: field("media"),
             remote_dir: field("/recordings"),
             local_dir: field("/tmp/work"),
+            normalize: true,
             dedup: true,
             local_mode: false,
             device: "auto".to_string(),
@@ -396,7 +439,7 @@ mod tests {
     #[test]
     fn popup_area_is_centered_and_capped() {
         let area = popup_area(Rect::new(0, 0, 100, 30));
-        assert_eq!(area, Rect::new(16, 8, POPUP_WIDTH, POPUP_HEIGHT));
+        assert_eq!(area, Rect::new(2, 5, POPUP_WIDTH, POPUP_HEIGHT));
 
         let small = popup_area(Rect::new(0, 0, 40, 10));
         assert_eq!((small.width, small.height), (40, 10), "не больше экрана");
@@ -411,13 +454,51 @@ mod tests {
         assert!(text.contains("Запуск прогона"));
         assert!(text.contains("Хост:"));
         assert!(text.contains("Шара:"));
-        assert!(text.contains("Исходная папка:"));
+        assert!(text.contains("Источник:"));
         assert!(text.contains("Рабочая папка:"));
         assert!(text.contains("nas.local"));
         assert!(text.contains("/recordings"));
         assert!(text.contains("/tmp/work"));
-        assert!(text.contains("Enter — проверить и старт"));
-        assert!(text.contains("Esc — отмена"));
+        assert!(text.contains("Enter  Проверить"));
+        assert!(text.contains("Esc  Отмена"));
+    }
+
+    #[test]
+    fn shortcuts_match_the_focused_field_at_minimum_size() {
+        for (focus, shortcut) in [
+            (Focus::RemoteDir, "← →  Курсор"),
+            (Focus::Device, "← →  Выбрать"),
+            (Focus::Normalize, "Space  Переключить"),
+            (Focus::Dedup, "Space  Переключить"),
+            (Focus::LocalMode, "Space  Переключить"),
+        ] {
+            let terminal = render_popup_frame(80, 24, &PopupView { focus, ..view() });
+            let buffer = terminal.backend().buffer();
+            let lines: Vec<String> = buffer
+                .content()
+                .chunks(80)
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+                .collect();
+            let navigation = lines
+                .iter()
+                .position(|line| line.contains("Shift+Tab"))
+                .unwrap();
+            let actions = lines
+                .iter()
+                .position(|line| line.contains("Enter"))
+                .unwrap();
+            assert!(
+                lines[navigation].contains("Tab  Следующее поле")
+                    && lines[navigation].contains("Shift+Tab  Предыдущее поле")
+                    && lines[navigation].contains(&format!("    {shortcut}")),
+                "{lines:#?}"
+            );
+            assert!(actions > navigation + 1);
+            assert!(lines[actions].contains("Проверить") && lines[actions].contains("Esc  Отмена"));
+            assert!(lines
+                .iter()
+                .any(|line| line.contains("Источник:*") && line.contains("* — обязательные поля")));
+        }
     }
 
     #[test]
@@ -426,20 +507,26 @@ mod tests {
         local.local_mode = true;
         local.dedup = false;
         let text = buffer_text(&render_popup_frame(100, 30, &local));
-        assert!(text.contains("[x] локальная папка"));
-        assert!(text.contains("[ ] выкл"), "dedup выключен");
+        assert!(text.contains("● локальный файл или папка"));
+        assert!(text.contains("○ выкл"), "dedup выключен");
+        assert!(!text.contains("Хост:") && !text.contains("Шара:"));
+        assert!(!text.contains("nas.local"));
 
         let text = buffer_text(&render_popup_frame(100, 30, &view()));
-        assert!(text.contains("[x] вкл"));
-        assert!(text.contains("[ ] smb-шара"));
+        assert!(text.contains("● Авто · −18 LUFS / −1 dBTP"));
+        assert!(text.contains("● вкл"));
+        assert!(text.contains("○ smb-шара"));
     }
 
     #[test]
     fn status_row_shows_checking_ok_and_error() {
         let mut checking = view();
         checking.validation = ValidationStatus::Checking;
+        let text = buffer_text(&render_popup_frame(100, 30, &checking));
+        assert!(text.contains("проверка источника…") && text.contains("Esc  Отмена"));
         assert!(
-            buffer_text(&render_popup_frame(100, 30, &checking)).contains("проверка директорий…")
+            !text.contains("Enter"),
+            "повторный Enter недоступен: {text}"
         );
 
         let mut failed = view();
@@ -451,7 +538,10 @@ mod tests {
         assert!(text.contains("✗ NT_STATUS_LOGON_FAILURE"));
 
         let mut ok = view();
-        ok.validation = ValidationStatus::Ok { wav_count: 1 };
+        ok.validation = ValidationStatus::Ok {
+            wav_count: 1,
+            single_file: false,
+        };
         assert!(buffer_text(&render_popup_frame(100, 30, &ok)).contains("директория доступна"));
 
         // Idle — строка статуса пуста (подсказки на месте).
@@ -463,19 +553,32 @@ mod tests {
     #[test]
     fn status_row_reports_wav_count_after_validation() {
         let mut ok = view();
-        ok.validation = ValidationStatus::Ok { wav_count: 47 };
+        ok.validation = ValidationStatus::Ok {
+            wav_count: 47,
+            single_file: false,
+        };
         let text = buffer_text(&render_popup_frame(100, 30, &ok));
-        assert!(text.contains("✓ директория доступна · .wav: 47"), "{text}");
+        assert!(
+            text.contains("✓ директория доступна · аудиофайлов: 47"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Enter  Запустить") && text.contains("Esc  Отмена"),
+            "{text}"
+        );
     }
 
     /// Ноль .wav — жёлтый варнинг до запуска: путь, скорее всего, неверный.
     #[test]
     fn status_row_warns_when_no_wav_found() {
         let mut empty = view();
-        empty.validation = ValidationStatus::Ok { wav_count: 0 };
+        empty.validation = ValidationStatus::Ok {
+            wav_count: 0,
+            single_file: false,
+        };
         let text = buffer_text(&render_popup_frame(100, 30, &empty));
-        assert!(text.contains(".wav: 0"), "{text}");
-        assert!(text.contains(".wav не найдены — проверь путь"), "{text}");
+        assert!(text.contains("Аудиофайлов: 0"), "{text}");
+        assert!(text.contains("проверьте папку"), "{text}");
     }
 
     /// Распознанный SMB/GVFS-paste виден статус-строкой (на месте пустой
@@ -486,35 +589,41 @@ mod tests {
         hinted.hint = Some("Распознан SMB/GVFS путь — host/share/папка заполнены".into());
         let text = buffer_text(&render_popup_frame(100, 30, &hinted));
         assert!(text.contains("Распознан SMB/GVFS путь"), "{text}");
-        assert!(text.contains("Enter — проверить и старт"), "{text}");
+        assert!(
+            text.contains("Enter  Проверить") && text.contains("Esc  Отмена"),
+            "{text}"
+        );
 
         let text = buffer_text(&render_popup_frame(100, 30, &view()));
         assert!(!text.contains("Распознан"), "без hint строки нет");
     }
 
     #[test]
-    fn focused_field_is_reversed_and_unfocused_are_not() {
-        let terminal = render_popup_frame(100, 30, &view());
-        // Remote dir — 3-я строка контента: inner.y = 9 (попап с y=8) + 2.
-        let remote_value_x = (16 + LABEL_WIDTH + 1) as u16;
-        let remote_cell = terminal.backend().buffer()[(remote_value_x, 11)].clone();
-        assert!(
-            remote_cell.modifier.contains(Modifier::REVERSED),
-            "фокус подсвечен"
-        );
-        let host_cell = terminal.backend().buffer()[(remote_value_x, 9)].clone();
-        assert!(
-            !host_cell.modifier.contains(Modifier::REVERSED),
-            "не-фокус без реверса"
-        );
+    fn focus_marker_tracks_path_in_both_modes_at_minimum_size() {
+        for (local_mode, y) in [(true, 7), (false, 10)] {
+            let terminal = render_popup_frame(
+                80,
+                24,
+                &PopupView {
+                    local_mode,
+                    ..view()
+                },
+            );
+            let buf = terminal.backend().buffer();
+            assert_eq!(buf[(1, y)].symbol(), "▸");
+            assert_eq!(buf[(3, y)].symbol(), "/");
+            assert_eq!(buf[(1, y + 3)].symbol(), " ");
+            let text = buffer_text(&terminal);
+            assert!(text.contains("Enter  Проверить") && text.contains("Esc  Отмена"));
+        }
     }
 
     /// Обязательные поля помечены `*` по режиму (SMB — все четыре, локальный
-    /// — только папки); легенда обязательности — в строке подсказок.
+    /// — только папки); легенда обязательности — рядом с источником.
     #[test]
     fn required_marks_follow_mode_and_legend_is_in_hints() {
         let text = buffer_text(&render_popup_frame(100, 30, &view()));
-        for label in ["Хост:*", "Шара:*", "Исходная папка:*", "Рабочая папка:*"]
+        for label in ["Хост:*", "Шара:*", "Источник:*", "Рабочая папка:*"]
         {
             assert!(text.contains(label), "{label}: {text}");
         }
@@ -526,10 +635,7 @@ mod tests {
         let mut local = view();
         local.local_mode = true;
         let text = buffer_text(&render_popup_frame(100, 30, &local));
-        assert!(
-            text.contains("Исходная папка:*"),
-            "исходная обязательна: {text}"
-        );
+        assert!(text.contains("Источник:*"), "исходная обязательна: {text}");
         assert!(
             text.contains("Рабочая папка:*"),
             "рабочая обязательна: {text}"
@@ -550,21 +656,15 @@ mod tests {
     fn failed_field_label_and_value_are_red() {
         let mut failed = view();
         failed.validation = ValidationStatus::Failed {
-            message: "укажите исходную папку".into(),
+            message: "укажите источник".into(),
             field: Some(FieldError::RemoteDir),
         };
         let terminal = render_popup_frame(100, 30, &failed);
-        // Remote dir — 3-я строка контента: inner.y = 9 (попап с y=8) + 2.
-        let remote_value_x = (16 + LABEL_WIDTH + 1) as u16;
-        let label_cell = terminal.backend().buffer()[(17, 11)].clone();
-        assert_eq!(label_cell.fg, t().err, "лейбл «Исходная папка:*» красный");
-        let value_cell = terminal.backend().buffer()[(remote_value_x, 11)].clone();
+        let label_cell = terminal.backend().buffer()[(8, 10)].clone();
+        assert_eq!(label_cell.fg, t().err, "лейбл «Источник:*» красный");
+        let value_cell = terminal.backend().buffer()[(5, 11)].clone();
         assert_eq!(value_cell.fg, t().err, "значение поля красное");
-        assert!(
-            !value_cell.modifier.contains(Modifier::REVERSED),
-            "ошибка важнее реверса фокуса"
-        );
-        let host_cell = terminal.backend().buffer()[(remote_value_x, 9)].clone();
+        let host_cell = terminal.backend().buffer()[(26, 7)].clone();
         assert_ne!(host_cell.fg, t().err, "соседнее поле не красится");
     }
 
@@ -574,9 +674,8 @@ mod tests {
 
         let mut terminal = render_popup_frame(100, 30, &view());
         let position = terminal.backend_mut().get_cursor_position().unwrap();
-        // inner.x = 17, значение с колонки 17+17 (LABEL_WIDTH с маркером
-        // обязательности), курсор в конце "/recordings" (+11).
-        assert_eq!(position, Position { x: 45, y: 11 });
+        // Путь занимает всю строку с x=5, курсор после /recordings.
+        assert_eq!(position, Position { x: 16, y: 11 });
 
         // Фокус на переключателе — курсор не рисуется.
         let mut toggles = view();
@@ -604,6 +703,29 @@ mod tests {
     }
 
     #[test]
+    fn wide_path_and_error_keep_their_end_at_minimum_size() {
+        let path = format!("/music/{}финал.m4a", "｜界".repeat(50));
+        let mut popup = view();
+        popup.local_mode = true;
+        popup.remote_dir = field(&path);
+        for (lang, reason) in [(Lang::Ru, "Нет доступа"), (Lang::En, "Permission denied")]
+        {
+            popup.validation = ValidationStatus::Failed {
+                message: format!("{path}: {reason}"),
+                field: None,
+            };
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            terminal
+                .draw(|f| render_popup(f, f.area(), &popup, t(), i18n::tr(lang)))
+                .unwrap();
+            let text = buffer_text(&terminal);
+            assert!(text.contains("✗ …") && text.contains(reason), "{text}");
+            assert_eq!(text.matches("финал.m4a").count(), 2, "{text}");
+            assert!(text.contains("Enter"));
+        }
+    }
+
+    #[test]
     fn popup_overlays_screen_keeping_surrounding_content() {
         let screen = ScreenView {
             header: HeaderView::default(),
@@ -611,10 +733,7 @@ mod tests {
             files: Vec::new(),
             selected: None,
             details: None,
-            footer: FooterView {
-                summary: String::new(),
-                theme_name: String::new(),
-            },
+            footer: FooterView::default(),
             ..Default::default()
         };
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
@@ -626,8 +745,8 @@ mod tests {
             .unwrap();
         let text = buffer_text(&terminal);
         assert!(text.contains("Хост:"), "попап поверх экрана");
-        assert!(text.contains("[1]Файлы"), "экран за пределами попапа жив");
-        assert!(text.contains("[?]справка"), "footer виден");
+        assert!(text.contains("1 Файлы"), "экран за пределами попапа жив");
+        assert!(text.contains("?  Справка"), "footer виден");
     }
 
     #[test]
@@ -642,7 +761,7 @@ mod tests {
     #[test]
     fn visible_value_keeps_cursor_inside_window() {
         let (visible, cursor) = visible_value(&field("abcdef"), 4);
-        assert_eq!(visible, "def", "окно показывает хвост до курсора");
+        assert_eq!(visible, "…ef", "окно обозначает скрытую часть пути");
         assert_eq!(cursor, 3, "курсор в последней колонке окна");
 
         let (_, cursor) = visible_value(

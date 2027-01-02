@@ -1,9 +1,9 @@
 [package]
 name = "hexastem"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.99"
-description = "Batch AI stem separation (6-stem BS-Roformer): native CUDA engine via ONNX Runtime, SMB pipeline, ratatui TUI"
+description = "Split local or SMB audio into six FLAC stems with BS-Roformer and ONNX Runtime. CLI and terminal UI for CUDA or CPU."
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/apilot/hexastem"
@@ -37,6 +37,8 @@ rubato = "5.0.1"
 ort = { version = "=2.0.0-rc.14", features = ["load-dynamic", "cuda", "api-30"] }
 # FLAC-энкодер стемов нативного движка (чистый Rust; 24-bit через i32-сэмплы).
 flacenc = "0.5.1"
+# Потоковая проверка декодирования и CRC перед публикацией стемов.
+claxon = "0.4.3"
 # Установщик CUDA-зависимостей (install.rs): HTTPS-скачивание редист-тарболлов
 # NVIDIA (rustls, БЕЗ openssl — default-features off), распаковка .tar.xz,
 # preload .so в движке (libloading вынесен из транзитивных ort в прямые).
@@ -52,8 +54,6 @@ ring = "0.17.14"
 # Golden-тесты: чтение reference.npz (PyTorch-фикстуры из bs-roformer-sw-6stem-onnx)
 ndarray = "0.17"
 ndarray-npy = { version = "0.10", features = ["npz", "compressed_npz"] }
-# Тесты FLAC-записи нативного движка: чтение/проверка 24-bit стемов
-claxon = "0.4.3"
 
 [[bin]]
 name = "hexastem_tui"

@@ -118,6 +118,8 @@ fn stereo_frames(
 pub struct WavBlockReader {
     path: PathBuf,
     sample_rate: u32,
+    pub(super) channels: u16,
+    pub(super) bits: u16,
     num_frames: usize,
     frames: Box<dyn Iterator<Item = hound::Result<[f32; 2]>> + Send>,
 }
@@ -130,6 +132,8 @@ impl WavBlockReader {
         Ok(Self {
             path: path.to_path_buf(),
             sample_rate: spec.sample_rate,
+            channels: spec.channels,
+            bits: spec.bits_per_sample,
             num_frames: reader.duration() as usize,
             frames: stereo_frames(reader),
         })

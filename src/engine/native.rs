@@ -37,6 +37,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::engine::flac_stream::FlacStreamWriter;
+use crate::engine::loudness::{input_gain, StemSpool};
 
 use crate::engine::chunker::num_chunks;
 use crate::engine::device::{self, DeviceChoice, DevicePlan};
@@ -320,6 +321,7 @@ const SOURCE_BLOCK_FRAMES: usize = 16_384;
 /// трека.
 struct WavChunkSource {
     reader: WavBlockReader,
+    gain: f64,
     /// `None` — вход исчерпан, `finish()` ресемплера уже в окне.
     resampler: Option<StereoResampler>,
     /// Кадры частоты модели, начиная с `window_start`.
@@ -335,6 +337,7 @@ impl WavChunkSource {
             expected_len(reader.num_frames(), reader.sample_rate(), MODEL_SAMPLE_RATE);
         Ok(Self {
             resampler: Some(resampler),
+            gain: 1.0,
             num_samples,
             window: [Vec::new(), Vec::new()],
             window_start: 0,
@@ -376,7 +379,13 @@ impl WavChunkSource {
             let Some(mut resampler) = self.resampler.take() else {
                 break; // вход исчерпан, `finish()` уже в окне
             };
-            let block = self.reader.read_block(SOURCE_BLOCK_FRAMES)?;
+            let mut block = self.reader.read_block(SOURCE_BLOCK_FRAMES)?;
+            // Один раз на входной кадр, до ресемплинга и перекрытия чанков.
+            if self.gain != 1.0 {
+                for sample in block.iter_mut().flatten() {
+                    *sample = (f64::from(*sample) * self.gain) as f32;
+                }
+            }
             let frames = if block.is_empty() {
                 resampler.finish()?
             } else {
@@ -650,10 +659,11 @@ fn write_stem_flac(
 /// Потоковый приёмник стемов — production sink для [`separate_signal_stream`]:
 /// по [`FlacStreamWriter`] на стем (24-bit, ровно `num_frames` кадров:
 /// излишек обрезан, недостающее — тишина) и, если частота источника отлична
-/// от частоты модели, по [`StereoResampler`] на стем. Каждая порция сразу
-/// уходит в файлы: в памяти только буферы писателей и pending ресемплеров.
+/// от частоты модели, по [`StereoResampler`] на стем. Порция уходит на диск
+/// сразу: в FLAC или во временный float32 для общей проверки пиков.
 struct StemSink {
     writers: Vec<FlacStreamWriter>,
+    spool: Option<StemSpool>,
     /// `None` — частота источника совпадает с частотой модели (без ресемплера).
     resamplers: Option<Vec<StereoResampler>>,
 }
@@ -663,7 +673,7 @@ impl StemSink {
     ///
     /// # Errors
     /// [`AppError::Io`]: каталог или файл не создаются; [`AppError::Dsp`]:
-    /// инициализация FLAC или ресемплера (частота вне 44100/48000).
+    /// ошибка инициализации FLAC или неподдерживаемая частота источника.
     fn new(dir: &Path, source_rate: u32, num_frames: usize) -> Result<Self, AppError> {
         let paths = stem_output_paths(dir);
         let writers = paths
@@ -682,6 +692,7 @@ impl StemSink {
         };
         Ok(Self {
             writers,
+            spool: None,
             resamplers,
         })
     }
@@ -704,16 +715,21 @@ impl StemSink {
 
     /// Хвосты ресемплеров и финализация каждого писателя (заголовок, MD5):
     /// `Ok` — только после успешного `finish` всех файлов.
-    fn finish(mut self) -> Result<(), AppError> {
+    fn finish(mut self, cancel: &AtomicBool) -> Result<u64, AppError> {
         if let Some(resamplers) = self.resamplers.take() {
-            for (resampler, writer) in resamplers.into_iter().zip(&mut self.writers) {
-                let tail = resampler.finish()?;
-                writer.push(&tail[0], &tail[1])?;
-            }
+            let tails = resamplers
+                .into_iter()
+                .map(StereoResampler::finish)
+                .collect::<Result<_, _>>()?;
+            self.write(tails)?;
+        }
+        if let Some(spool) = self.spool.take() {
+            spool.encode(&mut self.writers, cancel)?;
         }
         self.writers
             .into_iter()
-            .try_for_each(FlacStreamWriter::finish)
+            .map(FlacStreamWriter::finish_stem)
+            .sum()
     }
 
     fn write(&mut self, portion: StemPortion) -> Result<(), AppError> {
@@ -722,6 +738,9 @@ impl StemSink {
             self.writers.len(),
             "separate_signal_stream обязан выдать по фрагменту на каждый стем"
         );
+        if let Some(spool) = &mut self.spool {
+            return spool.push(&portion);
+        }
         for (writer, part) in self.writers.iter_mut().zip(portion) {
             writer.push(&part[0], &part[1])?;
         }
@@ -819,6 +838,8 @@ pub struct NativeEngine {
     /// Путь к ONNX-модели (граф bs_roformer_sw_6stem_fp32).
     model_path: PathBuf,
     source: BackendSource,
+    per_file_progress: bool,
+    normalize: bool,
     /// Флаг мягкой отмены (взводится `kill_current_engine`).
     cancelled: Arc<AtomicBool>,
     /// Приёмник `[engine]`-строк (диагностика ретраев). По умолчанию
@@ -850,6 +871,8 @@ impl NativeEngine {
         Self {
             model_path: model_path.to_path_buf(),
             source,
+            per_file_progress: false,
+            normalize: false,
             cancelled: Arc::new(AtomicBool::new(false)),
             on_stderr: eprintln_sink(),
         }
@@ -871,6 +894,18 @@ impl NativeEngine {
     /// Builder: подмена фабрики бэкенда (тесты — моки без GPU).
     pub fn with_backend_factory(mut self, factory: BackendFactory) -> Self {
         self.source = BackendSource::Custom(factory);
+        self
+    }
+
+    /// Один коэффициент на запись до разделения; баланс стемов сохраняется.
+    pub fn with_normalization(mut self, enabled: bool) -> Self {
+        self.normalize = enabled;
+        self
+    }
+
+    /// В очереди TUI шкала относится к строке, а не ко всему батчу CLI.
+    pub(crate) fn with_file_progress(mut self) -> Self {
+        self.per_file_progress = true;
         self
     }
 
@@ -934,13 +969,18 @@ impl EngineOps for NativeEngine {
             }
             let path = file.to_string_lossy().into_owned();
             on_event(progress(&path, "separate", 0.0, false));
+            let (completed, total) = if self.per_file_progress {
+                (0, 1)
+            } else {
+                (index, files.len())
+            };
             let (done, last_error) = self.separate_file_with_retry(
                 &built.backend,
                 &stft,
                 file,
                 &path,
-                index,
-                files.len(),
+                completed,
+                total,
                 output_dir,
                 on_event,
             );
@@ -997,7 +1037,7 @@ impl NativeEngine {
         on_event: &mut dyn FnMut(EngineEvent),
     ) -> (bool, String) {
         let Some(stem) = file.file_stem() else {
-            return (false, format!("некорректное имя WAV: {path}"));
+            return (false, format!("некорректное имя аудиофайла: {path}"));
         };
         let target = output_dir.join(stem);
         match target.symlink_metadata() {
@@ -1016,6 +1056,29 @@ impl NativeEngine {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return (false, format!("{}: {e}", target.display())),
         }
+        // Один временный PCM на текущий файл, в том числе при ретрае.
+        let decoded = match super::input::decode(file, output_dir, self.normalize, &self.cancelled)
+        {
+            Ok(decoded) => decoded,
+            Err(err) => return (false, err.to_string()),
+        };
+        let pcm = if let Some(decoded) = &decoded {
+            on_event(EngineEvent::Decoded {
+                file: file.into(),
+                pcm: decoded.path.clone(),
+            });
+            decoded.path.as_path()
+        } else {
+            file
+        };
+        let gain = if self.normalize {
+            match input_gain(pcm, output_dir, &self.cancelled, &self.on_stderr) {
+                Ok(gain) => gain,
+                Err(err) => return (false, err.to_string()),
+            }
+        } else {
+            1.0
+        };
         let mut last_error = "unknown error".to_string();
         for attempt in 1..=ATTEMPTS_PER_FILE {
             if self.cancelled.load(Ordering::Relaxed) {
@@ -1024,7 +1087,9 @@ impl NativeEngine {
             match self.separate_one(
                 backend,
                 stft,
-                file,
+                pcm,
+                gain,
+                path,
                 files_done,
                 total_files,
                 &target,
@@ -1054,43 +1119,84 @@ impl NativeEngine {
     /// (воркер-поток + est-тикер) с потоковой записью 6 FLAC 24-bit (ресемпл
     /// обратно — по стему в sink, без накопления выходов).
     /// Возвращает (пути стемов, секунды попытки).
-    // 8 аргументов — плоский контекст файл+прогресс+колбэк; спрямлять нечего.
     #[allow(clippy::too_many_arguments)]
     fn separate_one(
         &self,
         backend: &Arc<dyn InferenceBackend>,
         stft: &Stft,
-        file: &Path,
+        pcm: &Path,
+        gain: f64,
+        original: &str,
         files_done: usize,
         total_files: usize,
         target: &Path,
         on_event: &mut dyn FnMut(EngineEvent),
     ) -> Result<(Vec<String>, f64), AppError> {
         let started = Instant::now();
-        // 1. Открытие WAV; не-WAV/битый заголовок — внятная Dsp-ошибка (реальные
-        //    записи — WAV). Данные дальше читаются блоками — весь трек в памяти
-        //    не лежит.
-        let reader = WavBlockReader::open(file).map_err(|err| match err {
-            AppError::Dsp(msg) => AppError::Dsp(format!(
-                "{msg} (native-движок поддерживает только WAV: PCM 16/24/32 бит или float32)"
-            )),
+        // 1. Исходный или декодированный WAV читается блоками.
+        let reader = WavBlockReader::open(pcm).map_err(|err| match err {
+            AppError::Dsp(msg) => {
+                AppError::Dsp(format!("{msg} (WAV: PCM 16/24/32 бит или float32)"))
+            }
             other => other,
         })?;
-        let source_rate = reader.sample_rate();
-        let num_frames = reader.num_frames();
-        // 2. Ресемпл в частоту модели (44.1k — passthrough) — потоково, по блокам.
-        let source = WavChunkSource::new(reader)?;
+        // 2. Из любой поддерживаемой частоты сразу в частоту модели.
+        // Частоту выхода выбираем отдельно, длину считаем по исходным кадрам.
+        let input_rate = reader.sample_rate();
+        let mut source = WavChunkSource::new(reader)?;
+        source.gain = gain;
+        let stem_rate = match input_rate {
+            48_000 | 96_000 | 192_000 => 48_000,
+            _ => MODEL_SAMPLE_RATE,
+        };
+        let stem_frames = expected_len(source.reader.num_frames(), input_rate, stem_rate);
+        let seconds = source.reader.num_frames() as f64 / f64::from(input_rate);
+        let name = Path::new(original)
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        (self.on_stderr)(&format!(
+            "[engine] preflight: {name} · {seconds:.2} s · PCM {} ch / {} bit · {input_rate} Hz → model {MODEL_SAMPLE_RATE} Hz → FLAC {stem_rate} Hz / 24 bit",
+            source.reader.channels, source.reader.bits
+        ));
 
         // 3. Чанк-луп в воркер-потоке; главный поток тикает прогресс
         // (on_event не Send — события эмитятся только из вызывающего потока).
-        // Стемы пишутся в FLAC по ходу (44.1k — напрямую, иначе через ресемплер
-        // на стем), длина — ровно num_frames исходника; выходы не копятся.
-        let stage = StagedDir::new(target.parent().expect("путь построен из каталога и имени"))?;
-        let sink = StemSink::new(stage.path(), source_rate, num_frames)?;
+        // Длина стемов берётся до округления в частоте модели.
+        let work = target.parent().expect("путь построен из каталога и имени");
+        let stage = StagedDir::new(work)?;
+        // Не блокируем сжимаемое аудио по наихудшей оценке размера FLAC.
+        let pcm_bytes = stem_frames as u64 * 6 * NUM_STEMS as u64;
+        let available = crate::local_fs::available_bytes(stage.path())?;
+        (self.on_stderr)(&format!(
+            "[engine] {}work: {} MiB free · PCM estimate for 6 stems: {} MiB · output: lossless FLAC",
+            if available < pcm_bytes {
+                "warning: "
+            } else {
+                ""
+            },
+            available >> 20,
+            pcm_bytes.div_ceil(1 << 20)
+        ));
+        let mut sink = StemSink::new(stage.path(), stem_rate, stem_frames)?;
+        if self.normalize {
+            let scratch = stem_frames as u64 * 8 * NUM_STEMS as u64;
+            crate::local_fs::check_space(work, scratch + stem_frames as u64 * 6, available)?;
+            (self.on_stderr)(&format!(
+                "[engine] Auto · temporary float stems: {} MiB",
+                scratch.div_ceil(1 << 20)
+            ));
+            sink.spool = Some(StemSpool::new(
+                work,
+                stem_rate,
+                stem_frames,
+                Arc::clone(&self.on_stderr),
+            )?);
+        }
         let state = Arc::new(Mutex::new(ChunkState::new(num_chunks(
             source.num_samples(),
         ))));
-        run_with_progress(
+        let clipped = run_with_progress(
             backend,
             stft,
             source,
@@ -1099,15 +1205,38 @@ impl NativeEngine {
             state,
             files_done,
             total_files,
-            &file.to_string_lossy(),
+            original,
             on_event,
         )?;
 
-        // Последняя граница отмены — после finish всех шести, до rename.
-        if self.cancelled.load(Ordering::Relaxed) {
-            return Err(AppError::Dsp(CANCELLED.into()));
+        let check = || {
+            if self.cancelled.load(Ordering::Relaxed) {
+                Err(AppError::Dsp(CANCELLED.into()))
+            } else {
+                Ok(())
+            }
+        };
+        if self.normalize && clipped != 0 {
+            return Err(AppError::Dsp(format!("Auto: {clipped} clipped samples")));
         }
+        (self.on_stderr)(&format!(
+            "[engine] {}{name} · clipped samples: {clipped} · verifying FLAC",
+            if clipped > 0 { "warning: " } else { "" }
+        ));
+        for path in stem_output_paths(stage.path()) {
+            check()?;
+            if super::flac_stream::verify_flac(&path, &check)? != (stem_rate, stem_frames as u64) {
+                return Err(AppError::Dsp(format!(
+                    "`{}`: неверная частота или длительность FLAC",
+                    path.display()
+                )));
+            }
+        }
+        check()?;
         stage.publish(target)?;
+        (self.on_stderr)(&format!(
+            "[engine] {name} · 6 FLAC verified · {stem_frames} frames"
+        ));
         let seconds = (started.elapsed().as_secs_f64() * 100.0).round() / 100.0;
         Ok((
             stem_output_paths(target)
@@ -1121,7 +1250,7 @@ impl NativeEngine {
 
 /// Чанк-луп в воркер-потоке + тикер прогресса в главном потоке: `source` читает
 /// WAV блоками и подаёт чанки частоты модели по одному, готовые порции стемов
-/// сразу уходят в `sink` (FLAC по ходу, без накопления выходов), после
+/// сразу уходят в `sink` (без накопления выходов в памяти), после
 /// последнего чанка — `sink.finish()`. `Ok` — только если и конвейер, и `finish`
 /// успешны.
 #[allow(clippy::too_many_arguments)]
@@ -1136,7 +1265,7 @@ fn run_with_progress(
     total_files: usize,
     file: &str,
     on_event: &mut dyn FnMut(EngineEvent),
-) -> Result<(), AppError> {
+) -> Result<u64, AppError> {
     let (tx, rx) = std::sync::mpsc::channel();
     let worker_state = Arc::clone(&state);
     // `move` обязателен: tx уходит воркеру — при его панике channel рвётся
@@ -1157,7 +1286,7 @@ fn run_with_progress(
                 },
             );
             // FileDone (выше по стеку) — только после finish всех писателей.
-            let result = result.and_then(|()| sink.finish());
+            let result = result.and_then(|()| sink.finish(cancel));
             let _ = tx.send(result);
         });
         let mut emitted_chunks = 0usize;
@@ -1184,7 +1313,8 @@ fn run_with_progress(
                             total_files,
                         );
                         on_event(progress(file, "separate", pct, false));
-                    } else {
+                    } else if snapshot.chunks_done < snapshot.total_chunks {
+                        // После последнего чанка идёт запись FLAC, не откатываем 100% к 95%.
                         // Оценка между чанками по скользящему среднему (est, кап 95%).
                         let pct = (files_done as f64 + snapshot.estimated_file_frac())
                             / total_files as f64
@@ -2265,6 +2395,69 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires FFmpeg with ebur128"]
+    fn normalization_reaches_model_before_separation_and_preserves_stem_balance() {
+        let root = StagedDir::new(&std::env::temp_dir()).unwrap();
+        let wav = root.path().join("quiet.wav");
+        let mut tone = sine_stereo(48_000, 1.0, 1000.0);
+        for sample in &mut tone {
+            *sample *= 0.05;
+        }
+        write_wav(&wav, 48_000, &tone);
+        let original = fs::read(&wav).unwrap();
+        let backend = Arc::new(MockBackend::responding(|real, imag| {
+            let scale = |spec: &[f32]| {
+                [1.0, 10.0, 0.0, 0.0, 0.0, 0.0]
+                    .into_iter()
+                    .flat_map(|gain| spec.iter().map(move |x| x * gain))
+                    .collect()
+            };
+            (scale(real), scale(imag))
+        }));
+        let engine = NativeEngine::new(Path::new("/unused.onnx"), DeviceChoice::Auto)
+            .with_backend_factory(factory_of(backend.clone()))
+            .with_normalization(true);
+        let events = collect_events(&engine, std::slice::from_ref(&wav), root.path());
+        assert!(
+            matches!(
+                events.last(),
+                Some(EngineEvent::BatchDone { ok: 1, failed: 0 })
+            ),
+            "{events:?}"
+        );
+        let seen = backend.seen_inputs.lock().unwrap();
+        let max = seen[0]
+            .0
+            .iter()
+            .chain(&seen[0].1)
+            .map(|v| v.abs())
+            .fold(0.0, f32::max);
+        // 1 kHz stereo sine at −18 LUFS: amplitude ≈ 0.126, not 0.02.
+        let reference = sine_stereo(44_100, 1.0, 1000.0);
+        let mut padded = reference;
+        padded.resize(CHUNK_SAMPLES, 0.0);
+        let (re, im) = Stft::new().forward(&padded).unwrap();
+        let reference_max = re.iter().chain(&im).map(|v| v.abs()).fold(0.0, f32::max);
+        assert!(
+            (max / reference_max - 0.315).abs() < 0.025,
+            "{max} / {reference_max}"
+        );
+        let peak = |name: &str| {
+            claxon::FlacReader::open(root.path().join("quiet").join(name))
+                .unwrap()
+                .samples()
+                .map(|s| s.unwrap().abs())
+                .max()
+                .unwrap() as f64
+                / 8_388_607.0
+        };
+        let loud = peak("drums.flac");
+        assert!((0.84..=0.892).contains(&loud), "{loud}");
+        assert!((loud / peak("bass.flac") - 10.0).abs() < 0.001);
+        assert_eq!(fs::read(wav).unwrap(), original);
+    }
+
+    #[test]
     fn engine_e2e_44100_passthrough_writes_six_flacs_and_protocol_events() {
         let dir = temp_dir("e2e44k");
         let wav = dir.join("song.wav");
@@ -2383,7 +2576,7 @@ mod tests {
     /// Production-путь (потоковый sink) против офлайн-эталона для WAV ровно
     /// из `n` кадров в `rate`: сценарий обязан пересекать границу чанков
     /// (2 чанка), каждый из 6 FLAC — байт-в-байт с эталоном, streaminfo =
-    /// (rate источника, 24 bit, ровно n кадров).
+    /// (частота и длина после подготовки входа, 24 bit).
     fn assert_streamed_flacs_match_offline(tag: &str, rate: u32, n: usize) {
         let dir = temp_dir(tag);
         let wav = dir.join("song.wav");
@@ -2421,12 +2614,17 @@ mod tests {
         let offline = separate_signal(&*backend, &stft, &down, &AtomicBool::new(false), |_, _| {})
             .expect("offline separate");
 
+        let (rate, n) = if rate == 96_000 {
+            (48_000, n.div_ceil(2))
+        } else {
+            (rate, n)
+        };
         for (stem, (produced, reference)) in stems.iter().zip(&offline).enumerate() {
             let reference_path = dir.join(format!("offline_{stem}.flac"));
             offline_stem_flac(&reference_path, rate, reference, n);
-            assert_eq!(
-                fs::read(produced).expect("produced flac"),
-                fs::read(&reference_path).expect("reference flac"),
+            assert!(
+                fs::read(produced).expect("produced flac")
+                    == fs::read(&reference_path).expect("reference flac"),
                 "стем {stem}: потоковый FLAC байт-в-байт с офлайн"
             );
             let info = claxon::FlacReader::open(produced)
@@ -2435,7 +2633,7 @@ mod tests {
             assert_eq!(
                 (info.sample_rate, info.bits_per_sample),
                 (rate, 24),
-                "частота источника, 24-bit"
+                "частота после подготовки, 24-bit"
             );
             assert_eq!(info.samples, Some(n as u64), "ровно n кадров");
         }
@@ -2453,6 +2651,12 @@ mod tests {
         // 287_999 = 160·1799 + 159: офлайн-ресемпл даёт 288_000 кадров — хвост
         // в 1 кадр обрезается писателем; даунсэмпл → 264_600 = 2 чанка.
         assert_streamed_flacs_match_offline("stream48k", 48_000, 287_999);
+    }
+
+    #[test]
+    fn engine_stream_96000_goes_directly_to_model_and_writes_48000() {
+        // 575_997 → 264_599 → 287_999. Через 48 кГц на входе вышло бы 264_600 кадров модели.
+        assert_streamed_flacs_match_offline("stream96k", 96_000, 575_997);
     }
 
     #[test]
@@ -2696,7 +2900,7 @@ mod tests {
         assert!(
             matches!(
                 events.iter().find(|e| matches!(e, EngineEvent::FileError { .. })),
-                Some(EngineEvent::FileError { error, .. }) if error.contains("только WAV")
+                Some(EngineEvent::FileError { error, .. }) if error.contains("WAV: PCM")
             ),
             "внятное сообщение про WAV: {events:?}"
         );
@@ -2716,6 +2920,8 @@ mod tests {
     #[test]
     fn engine_emits_exact_progress_at_chunk_boundaries() {
         let dir = temp_dir("progress");
+        let first = dir.join("first.wav");
+        write_wav(&first, 44_100, &sine_stereo(44_100, 1.0, 220.0));
         let wav = dir.join("p.wav");
         write_wav(&wav, 44_100, &sine_stereo(44_100, 5.0, 220.0)); // 2 чанка
 
@@ -2724,14 +2930,15 @@ mod tests {
         let call = Arc::new(AtomicUsize::new(0));
         let call_in_backend = Arc::clone(&call);
         let backend = Arc::new(MockBackend::responding(move |_, _| {
-            if call_in_backend.fetch_add(1, Ordering::SeqCst) == 1 {
+            if call_in_backend.fetch_add(1, Ordering::SeqCst) == 2 {
                 thread::sleep(Duration::from_millis(1500));
             }
             (vec![0.0f32; OUT_LEN], vec![0.0f32; OUT_LEN])
         }));
         let engine = NativeEngine::new(Path::new("/unused.onnx"), DeviceChoice::Auto)
-            .with_backend_factory(factory_of(backend));
-        let events = collect_events(&engine, &[wav], &dir);
+            .with_backend_factory(factory_of(backend))
+            .with_file_progress();
+        let events = collect_events(&engine, &[first, wav], &dir);
         let separate: Vec<(f64, bool)> = events
             .iter()
             .filter_map(|e| match e {
@@ -2739,8 +2946,8 @@ mod tests {
                     stage,
                     pct,
                     estimated,
-                    ..
-                } if stage == "separate" => Some((*pct, *estimated)),
+                    file,
+                } if stage == "separate" && file.ends_with("p.wav") => Some((*pct, *estimated)),
                 _ => None,
             })
             .collect();
@@ -2841,6 +3048,13 @@ mod tests {
         let sizes = [24_000, 287_999, 480_001];
         for n in sizes {
             assert_wav_source_matches_offline(&format!("src48k{n}"), 48_000, n);
+        }
+    }
+
+    #[test]
+    fn wav_source_normalizes_other_rates_directly_to_model() {
+        for rate in [8_000, 11_025, 22_050, 32_000, 88_200, 96_000, 192_000] {
+            assert_wav_source_matches_offline(&format!("src{rate}"), rate, rate as usize + 1);
         }
     }
 

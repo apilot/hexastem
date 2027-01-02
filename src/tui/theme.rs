@@ -1,4 +1,4 @@
-//! Темы оформления TUI: 10 палитр + авто-детект темы kitty.
+//! Темы оформления TUI: системная палитра Noctalia/kitty и 10 встроенных.
 //!
 //! Состав слотов выведен из фактического использования цветов рендерами
 //! (задача T2): хардкод `Color::*` в `widgets.rs`/`popup.rs` запрещён —
@@ -224,7 +224,7 @@ pub static EVERFOREST: Theme = Theme {
     dup: Color::Rgb(0xd6, 0x99, 0xb6),        // purple
 };
 
-/// Все темы в порядке цикла (клавиши `t`/`T`).
+/// Встроенные темы. Последняя позиция в цикле — динамическая система.
 pub static ALL: [&Theme; 10] = [
     &TERMINAL_DEFAULT,
     &CATPPUCCIN_MOCHA,
@@ -243,19 +243,64 @@ pub fn by_name(name: &str) -> Option<&'static Theme> {
     ALL.into_iter().find(|t| t.name == name)
 }
 
-/// Индекс темы в [`ALL`] (для цикла `t`/`T`).
+pub const SYSTEM_INDEX: usize = ALL.len();
+
 pub fn index_of(name: &str) -> Option<usize> {
+    if name == "system" {
+        return Some(SYSTEM_INDEX);
+    }
     ALL.iter().position(|t| t.name == name)
 }
 
-/// Стартовая тема: пресет → kitty-детект → terminal-default.
-///
-/// Неизвестное имя в пресете — fallback на terminal-default (не паниковать).
-pub fn resolve_initial(settings: &TuiSettings) -> Theme {
-    if let Some(name) = &settings.theme {
-        return by_name(name).copied().unwrap_or(TERMINAL_DEFAULT);
+/// Системные файлы читаются при старте и выборе темы, не при перерисовке.
+pub fn at_index(index: usize) -> Theme {
+    if index == SYSTEM_INDEX {
+        let base = kitty_theme().unwrap_or(TERMINAL_DEFAULT);
+        let palette = std::env::home_dir()
+            .and_then(|home| fs::read_to_string(home.join(".config/noctalia/colors.json")).ok())
+            .and_then(|text| from_noctalia(&text, base))
+            .unwrap_or(base);
+        return Theme {
+            name: "system",
+            ..palette
+        };
     }
-    kitty_theme().unwrap_or(TERMINAL_DEFAULT)
+    *ALL[index]
+}
+
+/// Старые версии сохраняли вычисленное имя `kitty` вместо автоматического режима.
+pub fn resolve_initial(settings: &TuiSettings) -> Theme {
+    match settings.theme.as_deref() {
+        None | Some("system" | "kitty") => at_index(SYSTEM_INDEX),
+        Some(name) => by_name(name).copied().unwrap_or(TERMINAL_DEFAULT),
+    }
+}
+
+fn from_noctalia(text: &str, base: Theme) -> Option<Theme> {
+    let colors: serde_json::Value = serde_json::from_str(text).ok()?;
+    let color = |key: &str| parse_hex(colors.get(key)?.as_str()?);
+    Some(Theme {
+        bg: color("mSurface")?,
+        fg: color("mOnSurface")?,
+        accent: color("mPrimary")?,
+        hint: color("mOnSurfaceVariant")?,
+        highlight: color("mTertiary")?,
+        selection: color("mHover")?,
+        dup: color("mSecondary")?,
+        err: color("mError")?,
+        border: color("mOutline")?,
+        border_dim: color("mSurfaceVariant")?,
+        ..base
+    })
+}
+
+/// Подложка выделения: в ANSI-режиме не предполагаем цвет фона терминала.
+pub(crate) fn surface(t: &Theme) -> Color {
+    if t.bg == Color::Reset {
+        t.bg
+    } else {
+        t.border_dim
+    }
 }
 
 /// Тема из `~/.config/kitty/current-theme.conf`; нет файла или он не
@@ -499,6 +544,20 @@ color13 #bb9af7
 color14 #0db9d7
 color15 #c0caf5
 ";
+
+    #[test]
+    fn system_palette_maps_semantic_roles_and_rejects_broken_input() {
+        let json = r##"{"mSurface":"#1e1e2e","mOnSurface":"#cdd6f4","mPrimary":"#b4befe",
+            "mOnSurfaceVariant":"#a3b4eb","mTertiary":"#c6a0f6","mHover":"#c6a0f6",
+            "mSecondary":"#f5bde6","mError":"#f38ba8","mOutline":"#4c4f69","mSurfaceVariant":"#313244"}"##;
+        let t = from_noctalia(json, CATPPUCCIN_MOCHA).unwrap();
+        assert_eq!(t.accent, Color::Rgb(180, 190, 254));
+        assert_eq!(surface(&t), Color::Rgb(49, 50, 68));
+        assert_eq!(t.ok, CATPPUCCIN_MOCHA.ok);
+        assert!(from_noctalia("{}", NORD).is_none());
+        assert!(from_noctalia(&json.replace("#b4befe", "bad"), NORD).is_none());
+        assert_eq!(index_of(at_index(SYSTEM_INDEX).name), Some(SYSTEM_INDEX));
+    }
 
     #[test]
     fn kitty_parser_reads_full_palette() {

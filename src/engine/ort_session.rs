@@ -442,11 +442,11 @@ impl OrtSession {
             .lock()
             .map_err(|e| AppError::Dsp(format!("ort session lock poisoned: {e}")))?;
 
-        // from_array требует owned-данные — копия неизбежна (контракт ort).
+        // Синхронный run заимствует оба спектра, без двух копий на каждый чанк.
         let t_real =
-            ort::value::Tensor::from_array((SHAPE_IN, spec_real.to_vec())).map_err(ort_err)?;
+            ort::value::TensorRef::from_array_view((SHAPE_IN, spec_real)).map_err(ort_err)?;
         let t_imag =
-            ort::value::Tensor::from_array((SHAPE_IN, spec_imag.to_vec())).map_err(ort_err)?;
+            ort::value::TensorRef::from_array_view((SHAPE_IN, spec_imag)).map_err(ort_err)?;
 
         let outputs = session
             .run(ort::inputs![INPUT_REAL => t_real, INPUT_IMAG => t_imag])
@@ -487,7 +487,10 @@ fn ort_err<R>(e: ort::Error<R>) -> AppError {
 /// исполняемым файлом (установка/крейт), а не в текущем каталоге.
 /// Пустая строка = не задано (ort при пустом значении тихо ищет дефолтное
 /// имя и паникует позже). Второй элемент — признак явного override.
-fn dylib_path(explicit: Option<&str>, exe_dir: Option<&Path>) -> Result<(PathBuf, bool), AppError> {
+pub(crate) fn dylib_path(
+    explicit: Option<&str>,
+    exe_dir: Option<&Path>,
+) -> Result<(PathBuf, bool), AppError> {
     if let Some(path) = explicit.filter(|p| !p.is_empty()) {
         return Ok((PathBuf::from(path), true));
     }

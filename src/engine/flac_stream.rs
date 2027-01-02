@@ -79,6 +79,7 @@ pub struct FlacStreamWriter {
     block_size: usize,
     total_frames: usize,
     written_frames: usize,
+    clipped: u64,
     /// Interleaved L/R samples of the block being accumulated (< `block_size` frames).
     pending: Vec<i32>,
     framebuf: FrameBuf,
@@ -108,6 +109,7 @@ impl FlacStreamWriter {
             block_size,
             total_frames,
             written_frames: 0,
+            clipped: 0,
             pending: Vec::with_capacity(block_size * CHANNELS),
             framebuf: FrameBuf::with_size(CHANNELS, block_size)
                 .map_err(|e| AppError::Dsp(format!("flac frame buffer: {e}")))?,
@@ -134,6 +136,21 @@ impl FlacStreamWriter {
                 .zip(&right[..take])
                 .map(|(l, r)| (*l, *r)),
         )
+    }
+
+    /// Production must not hide an incomplete stream by padding it with silence.
+    pub(super) fn finish_stem(self) -> Result<u64, AppError> {
+        if self.written_frames != self.total_frames {
+            return Err(AppError::Dsp(format!(
+                "`{}`: FLAC: {} / {} кадров",
+                self.path.display(),
+                self.written_frames,
+                self.total_frames
+            )));
+        }
+        let clipped = self.clipped;
+        self.finish()?;
+        Ok(clipped)
     }
 
     /// Pads the remaining tail with silence, flushes the last partial block
@@ -170,6 +187,14 @@ impl FlacStreamWriter {
 
     fn feed<I: Iterator<Item = (f32, f32)>>(&mut self, samples: I) -> Result<(), AppError> {
         for (l, r) in samples {
+            if !l.is_finite() || !r.is_finite() {
+                return Err(AppError::Dsp(format!(
+                    "`{}`: NaN/Inf в кадре {}",
+                    self.path.display(),
+                    self.written_frames
+                )));
+            }
+            self.clipped += u64::from(l.abs() > 1.0) + u64::from(r.abs() > 1.0);
             self.pending.extend([quantize(l), quantize(r)]);
             self.written_frames += 1;
             if self.pending.len() == self.block_size * CHANNELS {
@@ -240,6 +265,59 @@ impl FlacStreamWriter {
             source,
         }
     }
+}
+
+/// Read back one block at a time. CRC checks each frame; STREAMINFO MD5 also
+/// catches reordered or replaced frames with valid individual checksums.
+pub(crate) fn verify_flac(
+    path: &Path,
+    check: &dyn Fn() -> Result<(), AppError>,
+) -> Result<(u32, u64), AppError> {
+    let invalid = |reason: &str| AppError::Dsp(format!("FLAC `{}`: {reason}", path.display()));
+    let meta = path.symlink_metadata().map_err(|source| AppError::Io {
+        path: path.into(),
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(invalid("не обычный файл"));
+    }
+    let mut reader = claxon::FlacReader::open(path).map_err(|e| invalid(&e.to_string()))?;
+    let info = reader.streaminfo();
+    if info.channels != 2
+        || info.bits_per_sample != 24
+        || !matches!(info.sample_rate, 44_100 | 48_000)
+    {
+        return Err(invalid("ожидается стерео 24 бит, 44100/48000 Гц"));
+    }
+    let mut blocks = reader.blocks();
+    let mut buf = Vec::new();
+    let mut pcm = Vec::new();
+    let mut ctx = Context::new(BITS_PER_SAMPLE, CHANNELS);
+    let mut frames = 0u64;
+    while let Some(block) = blocks
+        .read_next_or_eof(buf)
+        .map_err(|e| invalid(&e.to_string()))?
+    {
+        check()?;
+        if block.channels() != 2 {
+            return Err(invalid("изменилось число каналов"));
+        }
+        frames += u64::from(block.duration());
+        pcm.clear();
+        for (&l, &r) in block.channel(0).iter().zip(block.channel(1)) {
+            pcm.extend([l, r]);
+        }
+        ctx.fill_interleaved(&pcm)
+            .map_err(|e| invalid(&e.to_string()))?;
+        buf = block.into_buffer();
+    }
+    if frames == 0 || info.samples != Some(frames) {
+        return Err(invalid("неверное число кадров"));
+    }
+    if info.md5sum != ctx.md5_digest() {
+        return Err(invalid("не совпадает MD5 звука"));
+    }
+    Ok((info.sample_rate, frames))
 }
 
 #[cfg(test)]
@@ -404,6 +482,38 @@ mod tests {
             ),
             (RATE, 2, 24, Some(total as u64), bs as u16, bs as u16)
         );
+    }
+
+    #[test]
+    fn verification_rejects_damaged_audio_and_false_header() {
+        let dir = crate::local_fs::StagedDir::new(&std::env::temp_dir()).unwrap();
+        let path = dir.path().join("check.flac");
+        let n = block_size() + 7;
+        let (left, right) = lcg_signal(n);
+        write_segmented(&path, n, &left, &right, &[100]);
+        let verify = || verify_flac(&path, &|| Ok(()));
+        assert_eq!(verify().unwrap(), (RATE, n as u64));
+        let bytes = std::fs::read(&path).unwrap();
+        for index in [25, 26, bytes.len() - 1] {
+            // total frames, MD5, final CRC
+            let mut bad = bytes.clone();
+            bad[index] ^= 1;
+            std::fs::write(&path, bad).unwrap();
+            assert!(verify().is_err(), "byte {index}");
+        }
+        std::fs::write(&path, &bytes[..bytes.len() - 3]).unwrap();
+        assert!(verify().is_err());
+    }
+
+    #[test]
+    fn production_detects_clipping_nonfinite_and_short_output() {
+        let dir = crate::local_fs::StagedDir::new(&std::env::temp_dir()).unwrap();
+        let mut writer = FlacStreamWriter::new(&dir.path().join("peak.flac"), RATE, 2).unwrap();
+        writer.push(&[1., -1.1], &[1.2, -1.]).unwrap();
+        assert_eq!(writer.finish_stem().unwrap(), 2);
+        let mut writer = FlacStreamWriter::new(&dir.path().join("short.flac"), RATE, 2).unwrap();
+        assert!(writer.push(&[f32::NAN], &[0.]).is_err());
+        assert!(writer.finish_stem().is_err());
     }
 
     #[test]

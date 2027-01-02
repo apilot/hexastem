@@ -43,7 +43,7 @@ pub struct CpuInfo {
 /// Статическая карточка NVIDIA GPU: имя + объём VRAM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceGpu {
-    /// Имя GPU (первая строка вывода nvidia-smi).
+    /// Имя GPU для аппаратной рекомендации.
     pub name: String,
     /// Всего VRAM, MiB; `None` — драйвер не дал число (`[N/A]`, мусор).
     pub vram_mib: Option<u32>,
@@ -100,6 +100,8 @@ pub struct DeviceSnapshot {
     pub cpu: CpuInfo,
     /// `None` — NVIDIA GPU не обнаружена (нет nvidia-smi/ошибка/пустой вывод).
     pub gpu: Option<DeviceGpu>,
+    /// Видимые CUDA-карты из того же источника, что и в окне запуска.
+    pub cards: Vec<super::gpu::GpuOption>,
     /// Драйвер CUDA (`libcuda.so*` в системе) — без него CUDA EP не поднимется.
     pub cuda_driver: bool,
     /// Системные CUDA-библиотеки с soname-мажором 12 (пригодны провайдеру).
@@ -215,6 +217,30 @@ impl DeviceSource for SystemSource {
 /// Один скан устройств: сбор всех фактов из источника (blocking — вызывать
 /// из `spawn_blocking`).
 pub fn collect(source: &dyn DeviceSource) -> DeviceSnapshot {
+    collect_snapshot(source, source.nvidia_gpu(), Vec::new())
+}
+
+/// Повторно nvidia-smi не запускаем: рекомендация относится к карте Auto.
+pub(super) fn collect_with_cards(
+    source: &dyn DeviceSource,
+    cards: Vec<super::gpu::GpuOption>,
+) -> DeviceSnapshot {
+    let gpu = cards
+        .iter()
+        .find(|c| c.automatic)
+        .or_else(|| cards.first())
+        .map(|card| DeviceGpu {
+            name: card.gpu.name.clone(),
+            vram_mib: card.total_mib.and_then(|mib| mib.try_into().ok()),
+        });
+    collect_snapshot(source, gpu, cards)
+}
+
+fn collect_snapshot(
+    source: &dyn DeviceSource,
+    gpu: Option<DeviceGpu>,
+    cards: Vec<super::gpu::GpuOption>,
+) -> DeviceSnapshot {
     // Нет /proc/cpuinfo (не-Linux) → дефолт: «неизвестно», 0 ядер.
     let cpu = source
         .cpuinfo()
@@ -223,7 +249,8 @@ pub fn collect(source: &dyn DeviceSource) -> DeviceSnapshot {
     let system_libs = source.cuda_system_libs();
     DeviceSnapshot {
         cpu,
-        gpu: source.nvidia_gpu(),
+        gpu,
+        cards,
         cuda_driver: source.cuda_driver(),
         cuda_libs_system: system_libs == CudaSystemLibs::Major12,
         cuda_libs_system_mismatch: system_libs == CudaSystemLibs::OtherMajor,
@@ -735,6 +762,7 @@ flags\t\t: fpu vme";
                 cores: 8,
             },
             gpu,
+            cards: vec![],
             cuda_driver: driver,
             cuda_libs_system: false,
             cuda_libs_system_mismatch: false,

@@ -30,7 +30,12 @@ pub fn default_onnx_model_with(exe_dir: Option<&std::path::Path>) -> PathBuf {
 
 /// Настройки одного прогона пайплайна.
 #[derive(Debug, Clone, Parser)]
-#[command(name = "hexastem", about = "SMB batch stem-separation pipeline")]
+#[command(
+    name = "hexastem",
+    bin_name = "hexastem",
+    version,
+    about = "Split WAV, M4A, MP3 and FLAC recordings from a local or SMB folder into six FLAC stems"
+)]
 pub struct Config {
     /// Хост SMB-сервера (сервис будет //host/share).
     #[arg(long)]
@@ -40,7 +45,7 @@ pub struct Config {
     #[arg(long)]
     pub share: String,
 
-    /// Исходная директория с записями на шаре.
+    /// Папка с записями на SMB-сервере или на диске (с --local).
     #[arg(long)]
     pub remote_dir: PathBuf,
 
@@ -61,8 +66,7 @@ pub struct Config {
     #[arg(long)]
     pub smb_creds_file: Option<PathBuf>,
 
-    /// Локальная папка вместо SMB: remote_dir читается прямо с диска (тот же
-    /// трейт SmbOps) — smoke-тесты и отладка пайплайна без сети.
+    /// Читать --remote-dir с диска вместо SMB. Укажите --host local --share local.
     #[arg(long)]
     pub local: bool,
 
@@ -72,9 +76,7 @@ pub struct Config {
     pub no_dedup: bool,
 
     /// Устройство вычислений: `auto` (максимум свободной VRAM среди видимых CUDA-карт),
-    /// `cpu` (только явно) или `gpu:<UUID>` — UUID из
-    /// `nvidia-smi --query-gpu=uuid` (стабильная идентификация карты,
-    /// не зависящая от порядка CUDA).
+    /// `cpu` (только явно) или `GPU-<UUID>` из `nvidia-smi --query-gpu=uuid --format=csv`.
     #[arg(long, default_value = "auto")]
     pub device: String,
 }
